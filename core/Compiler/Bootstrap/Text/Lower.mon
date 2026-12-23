@@ -46,35 +46,42 @@ signed64-literal? value = fits-signed-width? 8 value
 
 ;;; II. Lexical parameter environment; binder IDs use a separate namespace
 
-| The resolver has already rejected every other spelling.
+| Lowering compares source types by their spelling, which keeps every data
+| type distinct. The resolver has rejected undeclared spellings, and the
+| remaining ones, enumerations, travel as Signed64 constructor positions.
 runtime-type-named : String → RuntimeType
 runtime-type-named name =
   (if (name-equal? name "Boolean64") Boolean64 Signed64)
 
 | A declaration's type chain is its parameter types, then its result.
-argument-types : List String → List RuntimeType
+argument-types : List String → List String
 argument-types [] = []
 argument-types (_ ∷ []) = []
-argument-types (typ ∷ rest) = runtime-type-named typ ∷ argument-types rest
+argument-types (typ ∷ rest) = typ ∷ argument-types rest
 
-result-type : List String → RuntimeType
-result-type [] = Signed64
-result-type (typ ∷ []) = runtime-type-named typ
+result-type : List String → String
+result-type [] = "Signed64"
+result-type (typ ∷ []) = typ
 result-type (_ ∷ rest) = result-type rest
 
-parameters-from : List RuntimeType → Nat → List RuntimeParameter
+runtime-types-named : List String → List RuntimeType
+runtime-types-named [] = []
+runtime-types-named (typ ∷ rest) =
+  runtime-type-named typ ∷ runtime-types-named rest
+
+parameters-from : List String → Nat → List RuntimeParameter
 parameters-from [] _ = []
 parameters-from (typ ∷ rest) next =
-  RuntimeParam next typ ∷ parameters-from rest (S next)
+  RuntimeParam next (runtime-type-named typ) ∷ parameters-from rest (S next)
 
 text-parameters : TextDefinition → List RuntimeParameter
 text-parameters definition =
   parameters-from (argument-types (definition-type-chain definition)) 0
 
-parameter-type : Nat → List RuntimeParameter → RuntimeType
-parameter-type _ [] = Signed64
-parameter-type wanted (RuntimeParam name typ ∷ rest) =
-  (if (nat-equal? wanted name) typ (parameter-type wanted rest))
+parameter-type : Nat → List String → String
+parameter-type _ [] = "Signed64"
+parameter-type zero (typ ∷ _) = typ
+parameter-type (S index) (_ ∷ rest) = parameter-type index rest
 
 comparison? : Operation → Bool
 comparison? Less = True
@@ -82,14 +89,14 @@ comparison? Equal = True
 comparison? _ = False
 
 | Every primitive in this fragment takes Signed64 operands.
-operation-result : Operation → RuntimeType
+operation-result : Operation → String
 operation-result operation =
-  (if (comparison? operation) Boolean64 Signed64)
+  (if (comparison? operation) "Boolean64" "Signed64")
 
-expect-type : TextSpan → RuntimeType → RuntimeType →
+expect-type : TextSpan → String → String →
               Either TextFrontendError ()
 expect-type span wanted actual =
-  (if (runtime-type=? wanted actual) (Right ())
+  (if (name-equal? wanted actual) (Right ())
     (Left (MismatchedRuntimeType span)))
 
 
@@ -98,7 +105,7 @@ expect-type span wanted actual =
 | A value that code still to be lowered will use: an operand already
 | evaluated for an enclosing call, or a let binding with its source name.
 data HeldValue :: Set
-  Holding : Maybe String → RuntimeType → RuntimeAtom → HeldValue
+  Holding : Maybe String → String → RuntimeAtom → HeldValue
 
 | One open block under construction, with the finished blocks before it.
 | Fields: finished blocks, open block name, its parameters, its code, the
@@ -110,7 +117,7 @@ data TextEmission :: Set
              List HeldValue → TextEmission
 
 data BuiltExpression :: Set
-  Built : TextEmission → RuntimeType → RuntimeAtom → BuiltExpression
+  Built : TextEmission → String → RuntimeAtom → BuiltExpression
 
 data BuiltArguments :: Set
   ArgumentsBuilt : TextEmission → List RuntimeAtom → BuiltArguments
@@ -118,27 +125,27 @@ data BuiltArguments :: Set
 emission-start : TextEmission
 emission-start = Emitting [] 0 [] [] 0 1 [] []
 
-built-parameter : TextEmission → Nat → List RuntimeParameter →
+built-parameter : TextEmission → Nat → List String →
                   BuiltExpression
 built-parameter state identity parameters =
   Built state (parameter-type identity parameters) (ParamAtom identity)
 
-emit-primitive : TextEmission → RuntimeType → Operation →
+emit-primitive : TextEmission → String → Operation →
                  List RuntimeAtom → BuiltExpression
 emit-primitive (Emitting done name params code local block calls held)
-  representation operation atoms =
+  typ operation atoms =
   Built (Emitting done name params
     (Builtin.List._++_ code
-      (HPrimitive (RuntimeBind local representation) operation atoms ∷ []))
-    (S local) block calls held) representation (LocalAtom local)
+      (HPrimitive (RuntimeBind local (runtime-type-named typ)) operation atoms ∷ []))
+    (S local) block calls held) typ (LocalAtom local)
 
-emit-call : TextEmission → RuntimeType → String → List RuntimeAtom →
+emit-call : TextEmission → String → String → List RuntimeAtom →
             BuiltExpression
 emit-call (Emitting done name params code local block calls held) typ target
   atoms =
   Built (Emitting done name params
     (Builtin.List._++_ code
-      (HCall (RuntimeBind local typ) target atoms ∷ []))
+      (HCall (RuntimeBind local (runtime-type-named typ)) target atoms ∷ []))
     (S local) block (Builtin.List._++_ calls (target ∷ [])) held)
     typ
     (LocalAtom local)
@@ -172,7 +179,7 @@ hold-built name (Built state typ atom) =
   hold-value state (Holding name typ atom)
 
 data HeldLookup :: Set
-  Held : RuntimeType → RuntimeAtom → HeldLookup
+  Held : String → RuntimeAtom → HeldLookup
 
 release-operand : TextEmission → List RuntimeAtom → BuiltArguments
 release-operand state atoms =
@@ -209,7 +216,7 @@ held-locals (_ ∷ rest) = held-locals rest
 held-binders : List HeldValue → Nat → List RuntimeBinder
 held-binders [] _ = []
 held-binders (Holding _ typ (LocalAtom _) ∷ rest) next =
-  RuntimeBind next typ ∷ held-binders rest (S next)
+  RuntimeBind next (runtime-type-named typ) ∷ held-binders rest (S next)
 held-binders (_ ∷ rest) next = held-binders rest next
 
 rename-held : List HeldValue → Nat → List HeldValue
@@ -237,11 +244,11 @@ jump-with : BlockId → RuntimeAtom → TextEmission → RuntimeTerminator
 jump-with target atom state =
   HJump (HTarget target (atom ∷ held-locals (emission-held state)))
 
-join-emission : TextEmission → RuntimeType → RuntimeAtom → BlockId →
+join-emission : TextEmission → String → RuntimeAtom → BlockId →
                 BuiltExpression
 join-emission state typ atom join =
   Built (open-block (finish-emission state (jump-with join atom state)) join
-    (RuntimeBind (emission-local state) typ ∷ [])
+    (RuntimeBind (emission-local state) (runtime-type-named typ) ∷ [])
     (emission-held state) (S (emission-local state)) state)
     typ
     (LocalAtom (emission-local state))
@@ -257,12 +264,12 @@ lower-expression : TextDefinition → List TextDefinition → TextEmission →
                    TextExpression → Either TextFrontendError BuiltExpression
 lower-expression caller declarations state (NumberExpression value span) =
   if signed64-literal? value
-  then Right (Built state Signed64 (LiteralAtom value))
+  then Right (Built state "Signed64" (LiteralAtom value))
   else Left (LiteralOutOfRange span)
 lower-expression caller declarations state (BooleanExpression True _) =
-  Right (Built state Boolean64 (LiteralAtom (pos 1)))
+  Right (Built state "Boolean64" (LiteralAtom (pos 1)))
 lower-expression caller declarations state (BooleanExpression False _) =
-  Right (Built state Boolean64 (LiteralAtom (pos 0)))
+  Right (Built state "Boolean64" (LiteralAtom (pos 0)))
 lower-expression caller declarations state (VariableExpression name _) =
   lookup-held name (emission-held state)
     | Just (Held typ atom) = Right (Built state typ atom)
@@ -270,7 +277,7 @@ lower-expression caller declarations state (VariableExpression name _) =
         lookup-binder name (definition-parameters caller) 0
           | Nothing = Left (UnboundTextVariable (definition-name caller) name)
           | Just identity =
-              Right (built-parameter state identity (text-parameters caller))
+              Right (built-parameter state identity (argument-types (definition-type-chain caller)))
 lower-expression caller declarations state
   (PrimitiveExpression operation arguments _) =
   if not (nat-equal? (length arguments) (operation-arity operation))
@@ -286,7 +293,7 @@ lower-expression caller declarations state
           (definition-type-chain callee) arguments
 lower-expression caller declarations state
   (ConditionalExpression test consequent alternative span) =
-  lower-typed caller declarations state Boolean64 test
+  lower-typed caller declarations state "Boolean64" test
     | Left err = Left err
     | Right (Built tested _ atom) =
         lower-branches caller declarations tested atom
@@ -299,6 +306,17 @@ lower-expression caller declarations state (LetExpression name value body _) =
           | Left err = Left err
           | Right bound = lower-let-body caller declarations name bound body
 
+lower-expression caller declarations state (ConstructorExpression typ value _) =
+  Right (Built state typ (LiteralAtom value))
+lower-expression caller declarations state (TestExpression name value span) =
+  lower-expression caller declarations state (VariableExpression name span)
+    | Left err = Left err
+    | Right (Built ready typ subject) =
+        lower-typed caller declarations ready typ value
+          | Left err = Left err
+          | Right (Built final _ wanted) =
+              Right (emit-primitive final "Boolean64" Equal [subject, wanted])
+
 lower-let-body : TextDefinition → List TextDefinition → String →
                  BuiltExpression → TextExpression →
                  Either TextFrontendError BuiltExpression
@@ -309,7 +327,7 @@ lower-let-body caller declarations name bound body =
 
 | Lower an expression where only one type is meaningful.
 lower-typed : TextDefinition → List TextDefinition → TextEmission →
-              RuntimeType → TextExpression →
+              String → TextExpression →
               Either TextFrontendError BuiltExpression
 lower-typed caller declarations state wanted expression =
   lower-expression caller declarations state expression
@@ -390,7 +408,7 @@ branch-with test first atoms =
 | Each operand is held while its successors are evaluated, then released in
 | reverse, so a conditional among them renames every earlier operand.
 lower-arguments : TextDefinition → List TextDefinition → TextEmission →
-                  List RuntimeType → List TextExpression →
+                  List String → List TextExpression →
                   Either TextFrontendError BuiltArguments
 lower-arguments caller declarations state (typ ∷ types) (first ∷ rest) =
   lower-typed caller declarations state typ first
@@ -403,9 +421,9 @@ lower-arguments caller declarations state (typ ∷ types) (first ∷ rest) =
               Right (release-operand final atoms)
 lower-arguments _ _ state _ _ = Right (ArgumentsBuilt state [])
 
-signed-types : Nat → List RuntimeType
+signed-types : Nat → List String
 signed-types zero = []
-signed-types (S count) = Signed64 ∷ signed-types count
+signed-types (S count) = "Signed64" ∷ signed-types count
 
 
 ;;; V. Source-derived foreign signature without host-world permission
@@ -431,8 +449,10 @@ foreign-from-name definitions name =
     | Nothing = Nothing
     | Just definition =
         Just (ForeignWord name
-          (argument-types (definition-type-chain definition))
-          (result-type (definition-type-chain definition)))
+          (runtime-types-named
+            (argument-types (definition-type-chain definition)))
+          (runtime-type-named
+            (result-type (definition-type-chain definition))))
 
 foreign-from-names : List TextDefinition → List String →
                      List RuntimeForeign
@@ -457,7 +477,7 @@ lower-definition declarations definition =
           (text-parameters definition)
           (foreign-from-names declarations
             (unique-first-occurrences (emission-calls final)))
-          typ
+          (runtime-type-named typ)
           (finish-emission final (HReturn atom)))
 
 

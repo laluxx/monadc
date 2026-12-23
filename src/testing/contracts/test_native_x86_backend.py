@@ -389,6 +389,104 @@ main = if and(or(true, spin(0)), not(and(false, spin(0)))) then 7 else 9
                     self.assertEqual(
                         subprocess.run([str(output)], timeout=10).returncode, status)
 
+    COLOURS = """module Colour where
+data Colour :: Set
+  Red : Colour
+  Green : Colour
+  Blue : Colour
+data Shape :: Set
+  Round : Shape
+  Square : Shape
+"""
+
+    def test_enumerations_and_clauses_run_natively(self):
+        programs = {
+            "colour": (34, self.COLOURS + """next : Colour -> Colour
+next Red = Green
+next Green = Blue
+next Blue = Red
+same : Colour -> Colour -> Boolean64
+same Red Red = true
+same Green Green = true
+same Blue Blue = true
+same _ _ = false
+weight : Colour -> Shape -> Signed64
+weight Red Round = 1
+weight c Square = if same(c, Blue) then 20 else 7
+weight _ Round = 3
+fact : Signed64 -> Signed64
+fact 0 = 1
+fact n = mul(n, fact(sub(n, 1)))
+both : Boolean64 -> Boolean64 -> Boolean64
+both true b = b
+both false _ = false
+main : Signed64
+main = let c = next(next(next(Blue))) in if both(same(c, Blue), true) then add(fact(3), add(weight(c, Square), add(weight(next(c), Round), weight(Green, if same(c, Red) then Round else Square)))) else 0
+"""),
+            "literals": (0b1011, """module Literals where
+sign : Signed64 -> Signed64
+sign -9223372036854775808 = 1
+sign -1 = 2
+sign 0 = 4
+sign _ = 8
+main : Signed64
+main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
+"""),
+        }
+        # First-match order, checked for every argument pair at once.
+        colours, shapes = ("Red", "Green", "Blue"), ("Round", "Square")
+        clauses = [("Green", "_", 1), ("_", "Round", 0), ("Blue", "Square", 1), ("Red", "_", 0)]
+        expected, terms = 0, "0"
+        for bit, (c, s) in enumerate((c, s) for c in colours for s in shapes):
+            value = next(v for p, q, v in clauses if p in ("_", c) and q in ("_", s))
+            expected |= value << bit
+            terms = f"add(mul(pick({c}, {s}), {1 << bit}), {terms})"
+        programs["order"] = (expected, self.COLOURS + "pick : Colour -> Shape -> Signed64\n" + "".join(
+            f"pick {p} {q} = {v}\n" for p, q, v in clauses) + f"main : Signed64\nmain = {terms}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-data-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_unsound_clauses_are_rejected(self):
+        shape = "f : Shape -> Signed64\n"
+        number = "f : Signed64 -> Signed64\n"
+        rejected = {
+            "missing": (shape + "f Round = 1\n", "f(Round)", "unmatched"),
+            "missingNumber": (number + "f 0 = 1\n", "f(0)", "unmatched"),
+            "unreachable": (shape + "f _ = 1\nf Round = 2\n", "f(Round)", "already cover"),
+            "repeated": (shape + "f Round = 1\nf Square = 2\nf _ = 3\n", "f(Round)", "already cover"),
+            "unknown": (shape + "f Rounded = 1\nf _ = 2\n", "f(Round)", "no constructor"),
+            "foreign": (shape + "f Red = 1\nf _ = 2\n", "f(Round)", "different type"),
+            "numberForData": (shape + "f 0 = 1\nf _ = 2\n", "f(Round)", "different type"),
+            "wrongArgument": (shape + "f _ = 1\n", "f(Red)", "different type"),
+            "dataAsNumber": (number + "f n = n\n", "f(Red)", "different type"),
+            "numberAsData": (shape + "f _ = 1\n", "f(0)", "different type"),
+            "dataArithmetic": (number + "f n = n\n", "add(Red, 1)", "different type"),
+            "dataResult": ("", "Red", "different type"),
+            "mixedArms": (shape + "f _ = 1\n", "f(if less(1, 2) then Round else Red)", "different type"),
+            "arity": (shape + "f Round 1 = 1\n", "f(Round)", "takes 1 argument"),
+            "twice": ("f : Shape -> Shape -> Signed64\nf a a = 1\n", "f(Round, Round)", "already bound"),
+            "twiceMatched": ("f : Shape -> Shape -> Shape -> Signed64\nf a a Round = 1\nf _ _ _ = 2\n",
+                             "f(Round, Round, Round)", "already bound"),
+            "bound": ("", "let Red = 1 in 2", "not allowed"),
+            "clash": ("data Other :: Set\n  Red : Other\n", "1", "declared twice"),
+            "empty": ("data Empty :: Set\n", "1", "Empty"),
+            "field": ("data Box :: Set\n  Boxed : Signed64 -> Box\n", "1", "expected Box"),
+            "undeclared": ("f : Shade -> Signed64\nf _ = 1\n", "1", "'f'"),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-clauses-") as td:
+            for name, (declarations, body, reason) in rejected.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"{self.COLOURS}{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
     def test_word_operations_run_natively(self):
         # Exit statuses keep the low byte, enough to tell these patterns apart.
         cases = {"bitAnd(same(-6), 251)": -6 & 251, "bitOr(same(6), 9)": 6 | 9,

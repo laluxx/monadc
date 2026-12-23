@@ -8,8 +8,11 @@
 
 | The grammar is a genuine subset of Monad declarations:
 |   module-name := 'module' name 'where'
-|   definition := name ':' type ('->' type)*
-|                 name binder* '=' expression ';'?
+|   declaration := data | definition
+|   data := 'data' name '::' 'Set' (name ':' name)*
+|   definition := name ':' type ('->' type)* clause+
+|   clause := name pattern* '=' expression ';'?
+|   pattern := name | '_' | 'true' | 'false' | decimal | '-' decimal
 |   expression := decimal | '-' decimal | identifier
 |               | identifier '(' expressions-separated-by-comma ')'
 |               | 'if' comparison 'then' expression 'else' expression
@@ -25,6 +28,7 @@
 ;;; Code:
 
 import Builtin.Nat
+import Data.Nat
 import Builtin.Int
 import Builtin.Bool
 import Builtin.List
@@ -33,6 +37,7 @@ import Builtin.String
 import Data.Either
 import Compiler.IR.Operation
 import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Match
 
 module Compiler.Bootstrap.Text.Parse where
 
@@ -119,6 +124,7 @@ reserved-identifier? name =
   primStringEquality name "where" or
   primStringEquality name "Signed64" or
   primStringEquality name "Boolean64" or
+  primStringEquality name "_" or
   primStringEquality name "data" or
   primStringEquality name "import" or
   primStringEquality name "open" or
@@ -332,24 +338,68 @@ parse-type-tail reversed remaining =
   Right (TypeChainRead (reverse-bootstrap-list reversed) remaining)
 
 
-data ParsedBinders :: Set
-  BindersRead : List String → List TextToken → ParsedBinders
+data ParsedPatterns :: Set
+  PatternsRead : List TextPattern → List TextToken → ParsedPatterns
 
-parse-binders : List String → List TextToken →
-                Either TextFrontendError ParsedBinders
-parse-binders reversed (Token (PunctuationToken Equals) _ ∷ rest) =
-  Right (BindersRead (reverse-bootstrap-list reversed) rest)
-parse-binders reversed (Token (WordToken name) _ ∷ rest) =
-  parse-binders (name ∷ reversed) rest
-parse-binders _ (token ∷ _) =
-  Left (UnexpectedToken (token-span token) "argument name or =")
-parse-binders _ [] = Left (MissingToken (At 0 1 1) "=")
+parse-patterns : List TextPattern → List TextToken →
+                 Either TextFrontendError ParsedPatterns
+parse-patterns reversed (Token (PunctuationToken Equals) _ ∷ rest) =
+  Right (PatternsRead (reverse-bootstrap-list reversed) rest)
+parse-patterns reversed (Token (WordToken name) span ∷ rest) =
+  parse-patterns (word-pattern name span ∷ reversed) rest
+parse-patterns reversed (Token (NumberToken value) span ∷ rest) =
+  parse-patterns (NumberPattern (pos value) span ∷ reversed) rest
+parse-patterns reversed (Token MinusToken leading ∷
+                         Token (NumberToken value) trailing ∷ rest) =
+  parse-patterns
+    (NumberPattern (negate (pos value))
+      (Between (span-start leading) (span-end trailing)) ∷ reversed) rest
+parse-patterns _ (token ∷ _) =
+  Left (UnexpectedToken (token-span token) "pattern or =")
+parse-patterns _ [] = Left (MissingToken (At 0 1 1) "=")
+
+word-pattern : String → TextSpan → TextPattern
+word-pattern name span =
+  if primStringEquality name "_" then WildcardPattern span
+  else if primStringEquality name "true" then BooleanPattern True span
+  else if primStringEquality name "false" then BooleanPattern False span
+  else NamePattern name span
 
 
 ;;; V. Full declarations; no error recovery and no unconsumed text
 
+data ParsedClauses :: Set
+  ClausesRead : List TextClause → TextPosition → List TextToken →
+                ParsedClauses
+
+| Every clause repeats the declared name. The first other token ends the
+| function, and the next declaration must then account for it.
+parse-clauses : Nat → String → List TextClause → TextPosition →
+                List TextToken → Either TextFrontendError ParsedClauses
+parse-clauses fuel name reversed finish (Token (WordToken word) start ∷ rest) =
+  if primStringEquality name word
+  then parse-clause fuel name reversed start rest
+  else Right (ClausesRead (reverse-bootstrap-list reversed) finish
+    (Token (WordToken word) start ∷ rest))
+parse-clauses _ _ reversed finish tokens =
+  Right (ClausesRead (reverse-bootstrap-list reversed) finish tokens)
+
+parse-clause : Nat → String → List TextClause → TextSpan →
+               List TextToken → Either TextFrontendError ParsedClauses
+parse-clause fuel name reversed start tokens =
+  parse-patterns [] tokens
+    | Left error = Left error
+    | Right (PatternsRead patterns afterEquals) =
+        parse-expression fuel afterEquals
+          | Left error = Left error
+          | Right (ExpressionRead body remainder) =
+              let finish = span-end (expression-span body) in
+              parse-clauses fuel name
+                (Clause patterns body (Between (span-start start) finish) ∷ reversed)
+                finish (consume-semicolon remainder)
+
 data ParsedDefinition :: Set
-  DefinitionRead : TextDefinition → List TextToken → ParsedDefinition
+  DefinitionRead : TextFunction → List TextToken → ParsedDefinition
 
 parse-definition : Nat → List TextToken →
                    Either TextFrontendError ParsedDefinition
@@ -363,38 +413,91 @@ parse-definition fuel tokens =
               parse-type-chain afterColon
                 | Left error = Left error
                 | Right (TypeChainRead types afterTypes) =
-                    read-word afterTypes "matching definition name"
+                    parse-clauses fuel name [] (span-end start) afterTypes
                       | Left error = Left error
-                      | Right (WordRead implementation _ afterName) =
-                          if not (primStringEquality name implementation)
-                          then Left (UnexpectedToken start
+                      | Right (ClausesRead [] _ _) =
+                          Left (UnexpectedToken start
                             "type declaration must match the definition")
-                          else parse-binders [] afterName
-                            | Left error = Left error
-                            | Right (BindersRead binders afterEquals) =
-                                parse-expression fuel afterEquals
-                                  | Left error = Left error
-                                  | Right (ExpressionRead body remainder) =
-                                      Right (DefinitionRead
-                                        (Definition name binders types body
-                                          (Between (span-start start)
-                                            (span-end (expression-span body))))
-                                        (consume-semicolon remainder))
+                      | Right (ClausesRead clauses finish remainder) =
+                          Right (DefinitionRead
+                            (Function name types clauses
+                              (Between (span-start start) finish))
+                            remainder)
 
 consume-semicolon : List TextToken → List TextToken
 consume-semicolon (Token (PunctuationToken Semicolon) _ ∷ rest) = rest
 consume-semicolon rest = rest
 
-parse-definitions : Nat → List TextToken →
-                    Either TextFrontendError (List TextDefinition)
-parse-definitions _ [] = Right []
-parse-definitions fuel tokens =
-  parse-definition fuel tokens
+data ParsedConstructors :: Set
+  ConstructorsRead : List String → List TextToken → ParsedConstructors
+
+| Constructors are indented past `data`, as in any Monad source, which is
+| what separates them from the function declarations that follow.
+parse-constructors : Nat → String → List String → List TextToken →
+                     Either TextFrontendError ParsedConstructors
+parse-constructors margin typ reversed
+    (Token (WordToken name) span ∷ rest) =
+  if nat-leq? (position-column (span-start span)) margin
+  then Right (ConstructorsRead (reverse-bootstrap-list reversed)
+    (Token (WordToken name) span ∷ rest))
+  else expect-punctuation Colon ":" rest
     | Left error = Left error
-    | Right (DefinitionRead definition rest) =
-        parse-definitions fuel rest
+    | Right afterColon =
+        expect-word typ afterColon
           | Left error = Left error
-          | Right definitions = Right (definition ∷ definitions)
+          | Right remaining =
+              parse-constructors margin typ (name ∷ reversed) remaining
+parse-constructors _ _ reversed tokens =
+  Right (ConstructorsRead (reverse-bootstrap-list reversed) tokens)
+
+data ParsedData :: Set
+  DataRead : TextData → List TextToken → ParsedData
+
+parse-data : TextSpan → List TextToken → Either TextFrontendError ParsedData
+parse-data start tokens =
+  read-word tokens "data type name"
+    | Left error = Left error
+    | Right (WordRead name finish afterName) =
+        parse-data-kind afterName
+          | Left error = Left error
+          | Right afterKind =
+              parse-constructors (position-column (span-start start)) name []
+                afterKind
+                | Left error = Left error
+                | Right (ConstructorsRead constructors remaining) =
+                    Right (DataRead
+                      (Data name constructors
+                        (Between (span-start start) (span-end finish)))
+                      remaining)
+
+parse-data-kind : List TextToken → Either TextFrontendError (List TextToken)
+parse-data-kind tokens =
+  expect-punctuation Colon ":: Set" tokens
+    | Left error = Left error
+    | Right afterFirst =
+        expect-punctuation Colon ":: Set" afterFirst
+          | Left error = Left error
+          | Right afterSecond = expect-word "Set" afterSecond
+
+data ParsedDeclarations :: Set
+  DeclarationsRead : List TextData → List TextFunction → ParsedDeclarations
+
+parse-declarations : Nat → List TextData → List TextFunction →
+                     List TextToken →
+                     Either TextFrontendError ParsedDeclarations
+parse-declarations _ types functions [] =
+  Right (DeclarationsRead (reverse-bootstrap-list types)
+    (reverse-bootstrap-list functions))
+parse-declarations fuel types functions (first ∷ rest) =
+  if token-word? "data" first
+  then parse-data (token-span first) rest
+    | Left error = Left error
+    | Right (DataRead typ remaining) =
+        parse-declarations fuel (typ ∷ types) functions remaining
+  else parse-definition fuel (first ∷ rest)
+    | Left error = Left error
+    | Right (DefinitionRead function remaining) =
+        parse-declarations fuel types (function ∷ functions) remaining
 
 parse-monad-module : Nat → List TextToken →
                      Either TextFrontendError TextModule
@@ -408,8 +511,10 @@ parse-monad-module fuel tokens =
               expect-word "where" afterName
                 | Left error = Left error
                 | Right body =
-                    parse-definitions fuel body
+                    parse-declarations fuel [] [] body
                       | Left error = Left error
-                      | Right [] = Left (ForbiddenSourceFeature
-                        "empty compiler bootstrap module")
-                      | Right declarations = Right (Module name declarations)
+                      | Right (DeclarationsRead _ []) =
+                          Left (ForbiddenSourceFeature
+                            "empty compiler bootstrap module")
+                      | Right (DeclarationsRead types functions) =
+                          elaborate-module name types functions
