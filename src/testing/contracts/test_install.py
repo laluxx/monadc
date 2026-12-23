@@ -26,6 +26,7 @@ def load_make_tool():
 
 
 class InstallContractTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows locks the file of a running program")
     def test_atomic_install_can_replace_a_running_executable(self):
         make_tool = load_make_tool()
         with tempfile.TemporaryDirectory(prefix="monadc-install-running-") as td:

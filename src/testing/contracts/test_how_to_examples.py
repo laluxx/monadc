@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import pty
 import re
 import select
 import signal
@@ -10,6 +9,11 @@ import subprocess
 import tempfile
 import time
 import unittest
+
+try:
+    import pty
+except ImportError:  # Windows has no pseudo-terminals.
+    pty = None
 from pathlib import Path
 
 from src.testing.monad_binary import resolve_monad_binary, resolve_runtime_archive
@@ -1124,6 +1128,8 @@ show continued
             self.assertIn("scm> 8\n", run.stdout)
             self.assertIn("scm> λ\n", run.stdout)
 
+            if pty is None:
+                return  # The line editor needs a pseudo-terminal.
             pid, descriptor = pty.fork()
             if pid == 0:
                 os.execve(str(output), [str(output)], env)
