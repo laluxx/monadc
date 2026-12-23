@@ -57,14 +57,19 @@ text-parameters definition =
 
 ;;; III. Pure intermediate construction state; no mutable compiler globals
 
+| A value that code still to be lowered will use: an operand already
+| evaluated for an enclosing call, or a let binding with its source name.
+data HeldValue :: Set
+  Holding : Maybe String → RuntimeAtom → HeldValue
+
 | One open block under construction, with the finished blocks before it.
 | Fields: finished blocks, open block name, its parameters, its code, the
-| next local, the next block name, the calls made so far, and the operands
-| already evaluated for an enclosing call, newest first.
+| next local, the next block name, the calls made so far, and the held
+| values, newest first.
 data TextEmission :: Set
   Emitting : List RuntimeBlock → BlockId → List RuntimeBinder →
              List RuntimeInstruction → Nat → Nat → List String →
-             List RuntimeAtom → TextEmission
+             List HeldValue → TextEmission
 
 data BuiltExpression :: Set
   Built : TextEmission → RuntimeAtom → BuiltExpression
@@ -106,24 +111,37 @@ emission-local (Emitting _ _ _ _ local _ _ _) = local
 emission-block : TextEmission → Nat
 emission-block (Emitting _ _ _ _ _ block _ _) = block
 
-emission-held : TextEmission → List RuntimeAtom
+emission-held : TextEmission → List HeldValue
 emission-held (Emitting _ _ _ _ _ _ _ held) = held
 
 reserve-blocks : TextEmission → Nat → TextEmission
 reserve-blocks (Emitting done name params code local block calls held) count =
   Emitting done name params code local (nat-add block count) calls held
 
-hold-operand : TextEmission → RuntimeAtom → TextEmission
-hold-operand (Emitting done name params code local block calls held) atom =
-  Emitting done name params code local block calls (atom ∷ held)
+hold-value : TextEmission → HeldValue → TextEmission
+hold-value (Emitting done name params code local block calls held) value =
+  Emitting done name params code local block calls (value ∷ held)
 
 release-operand : TextEmission → List RuntimeAtom → BuiltArguments
 release-operand state atoms =
   emission-held state
     | [] = ArgumentsBuilt state atoms
-    | (atom ∷ held) = ArgumentsBuilt (replace-held state held) (atom ∷ atoms)
+    | (Holding _ atom ∷ held) = ArgumentsBuilt (replace-held state held) (atom ∷ atoms)
 
-replace-held : TextEmission → List RuntimeAtom → TextEmission
+| A let binding goes out of scope after its body.
+release-binding : TextEmission → TextEmission
+release-binding state =
+  emission-held state
+    | [] = state
+    | (_ ∷ held) = replace-held state held
+
+lookup-held : String → List HeldValue → Maybe RuntimeAtom
+lookup-held _ [] = Nothing
+lookup-held name (Holding (Just bound) atom ∷ rest) =
+  (if (name-equal? name bound) (Just atom) (lookup-held name rest))
+lookup-held name (_ ∷ rest) = lookup-held name rest
+
+replace-held : TextEmission → List HeldValue → TextEmission
 replace-held (Emitting done name params code local block calls _) held =
   Emitting done name params code local block calls held
 
@@ -131,32 +149,32 @@ replace-held (Emitting done name params code local block calls _) held =
 | RuntimeHIR locals are visible only in their own block. A held local must
 | therefore enter each new block as a parameter with a fresh identity;
 | literals and function parameters are visible everywhere.
-held-locals : List RuntimeAtom → List RuntimeAtom
+held-locals : List HeldValue → List RuntimeAtom
 held-locals [] = []
-held-locals (LocalAtom name ∷ rest) = LocalAtom name ∷ held-locals rest
+held-locals (Holding _ (LocalAtom name) ∷ rest) = LocalAtom name ∷ held-locals rest
 held-locals (_ ∷ rest) = held-locals rest
 
-held-binders : List RuntimeAtom → Nat → List RuntimeBinder
+held-binders : List HeldValue → Nat → List RuntimeBinder
 held-binders [] _ = []
-held-binders (LocalAtom _ ∷ rest) next =
+held-binders (Holding _ (LocalAtom _) ∷ rest) next =
   RuntimeBind next Signed64 ∷ held-binders rest (S next)
 held-binders (_ ∷ rest) next = held-binders rest next
 
-rename-held : List RuntimeAtom → Nat → List RuntimeAtom
+rename-held : List HeldValue → Nat → List HeldValue
 rename-held [] _ = []
-rename-held (LocalAtom _ ∷ rest) next =
-  LocalAtom next ∷ rename-held rest (S next)
-rename-held (atom ∷ rest) next = atom ∷ rename-held rest next
+rename-held (Holding name (LocalAtom _) ∷ rest) next =
+  Holding name (LocalAtom next) ∷ rename-held rest (S next)
+rename-held (value ∷ rest) next = value ∷ rename-held rest next
 
 | Close the open block, then open another that receives the held operands.
 emit-block : TextEmission → RuntimeTerminator → BlockId →
-             List RuntimeAtom → TextEmission
+             List HeldValue → TextEmission
 emit-block state terminator name held =
   open-block (finish-emission state terminator) name [] held
     (emission-local state) state
 
 open-block : List RuntimeBlock → BlockId → List RuntimeBinder →
-             List RuntimeAtom → Nat → TextEmission → TextEmission
+             List HeldValue → Nat → TextEmission → TextEmission
 open-block done name leading held local state =
   Emitting done name
     (Builtin.List._++_ leading (held-binders held local)) []
@@ -193,9 +211,12 @@ lower-expression caller declarations state (NumberExpression value span) =
   then Right (Built state (LiteralAtom value))
   else Left (LiteralOutOfRange span)
 lower-expression caller declarations state (VariableExpression name _) =
-  lookup-binder name (definition-parameters caller) 0
-    | Nothing = Left (UnboundTextVariable (definition-name caller) name)
-    | Just identity = Right (Built state (ParamAtom identity))
+  lookup-held name (emission-held state)
+    | Just atom = Right (Built state atom)
+    | Nothing =
+        lookup-binder name (definition-parameters caller) 0
+          | Nothing = Left (UnboundTextVariable (definition-name caller) name)
+          | Just identity = Right (Built state (ParamAtom identity))
 lower-expression caller declarations state
   (PrimitiveExpression operation arguments _) =
   lower-operation caller declarations state Signed64 operation arguments
@@ -217,6 +238,33 @@ lower-expression caller declarations state
     | Right (Built tested test) =
         lower-branches caller declarations tested test
           (emission-block tested) consequent alternative
+
+lower-expression caller declarations state (LetExpression name value body _) =
+  check-let-name caller state name
+    | Left err = Left err
+    | Right _ =
+        lower-expression caller declarations state value
+          | Left err = Left err
+          | Right (Built after atom) =
+              lower-expression caller declarations
+                (hold-value after (Holding (Just name) atom)) body
+                | Left err = Left err
+                | Right (Built final result) =
+                    Right (Built (release-binding final) result)
+
+| A let name obeys the parameter rules and may not shadow a visible binder.
+check-let-name : TextDefinition → TextEmission → String →
+                 Either TextFrontendError ()
+check-let-name caller state name =
+  bad-parameter (name ∷ [])
+    | Just bad = Left (ForbiddenSourceFeature bad)
+    | Nothing =
+        lookup-held name (emission-held state)
+          | Just _ = Left (DuplicateSourceBinder (definition-name caller) name)
+          | Nothing =
+              if in-names? name (definition-parameters caller)
+              then Left (DuplicateSourceBinder (definition-name caller) name)
+              else Right ()
 
 lower-operation : TextDefinition → List TextDefinition → TextEmission →
                   RuntimeType → Operation → List TextExpression →
@@ -264,7 +312,8 @@ lower-arguments caller declarations state (first ∷ rest) =
   lower-expression caller declarations state first
     | Left err = Left err
     | Right (Built after atom) =
-        lower-arguments caller declarations (hold-operand after atom) rest
+        lower-arguments caller declarations
+          (hold-value after (Holding Nothing atom)) rest
           | Left err = Left err
           | Right (ArgumentsBuilt final atoms) =
               Right (release-operand final atoms)

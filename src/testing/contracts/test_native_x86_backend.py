@@ -306,6 +306,45 @@ main = add(mul(clamp(0, 5, 99), 6), add(gcd(48, 36), add(clamp(-3, 5, -9), if eq
                     self.assertEqual(
                         subprocess.run([str(output)], timeout=10).returncode, status)
 
+    def test_let_bindings_run_natively(self):
+        programs = {
+            # Bindings stay live across branches, calls, and other bindings.
+            "live": (46, """module Live where
+gcd : Signed64 -> Signed64 -> Signed64
+gcd a b = if equal(a, b) then a else if less(a, b) then gcd(a, sub(b, a)) else gcd(sub(a, b), b)
+pick : Signed64 -> Signed64
+pick n = let twice = add(n, n) in let least = if less(twice, 10) then twice else 10 in add(twice, let step = if less(least, n) then 1 else 2 in mul(least, step))
+main : Signed64
+main = let shared = gcd(48, 36) in add(sub(shared, pick(3)), add(pick(6), let six = 6 in add(six, 14)))
+"""),
+            # Sibling scopes may reuse a name; each sees its own value.
+            "siblings": (31, """module Siblings where
+main : Signed64
+main = add(let x = 1 in x, if less(2, 1) then let x = 5 in x else let x = add(10, 20) in x)
+"""),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-let-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_let_scope_is_checked(self):
+        bodies = {"escape": "add(let x = 1 in x, x)", "itself": "let x = x in x",
+                  "shadow": "let x = 1 in let x = 2 in x", "parameter": "let n = 1 in n",
+                  "reserved": "let less = 1 in 2", "builtin": "let add = 1 in add",
+                  "body": "let x = 1", "comparison": "let x = less(1, 2) in 3"}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-scope-") as td:
+            for name, body in bodies.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), "module Bad where\nf : Signed64 -> Signed64\n"
+                        f"f n = {body}\nmain : Signed64\nmain = f(1)\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
     def test_comparisons_are_only_conditional_tests(self):
         bodies = {"value": "less(1, 2)", "arithmetic": "if add(1, 2) then 1 else 2",
                   "dangling": "if less(1, 2) then 1"}
