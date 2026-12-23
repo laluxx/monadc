@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import resource
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from src.testing.self_hosting import closure
+
+try:
+    import resource
+except ImportError:  # Windows fixes a program's stack when it is linked.
+    resource = None
 
 ROOT = Path(__file__).resolve().parents[3]
 MONAD = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
@@ -94,6 +98,7 @@ try-decls text = show-decls (declarations (trees text))
 """
 
 
+@unittest.skipIf(resource is None, "the largest sources need a stack limit raised at run time")
 class MonadReaderContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
