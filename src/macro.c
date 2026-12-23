@@ -2038,6 +2038,8 @@ ASTList macro_expand_all(AST **exprs, size_t count) {
       /* Also NULL out items[1] (the name symbol) to be safe */
       define_node->list.items[1] = NULL;
       ast_free(define_node);
+      /* Later macros still scan this array for the module's exports. */
+      exprs[i] = NULL;
     } else {
       kept[kept_count++] = exprs[i];
     }
