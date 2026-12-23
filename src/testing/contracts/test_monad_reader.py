@@ -72,7 +72,6 @@ import Builtin.String
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
-import Compiler.Reader.Block
 import Compiler.Reader.Declaration
 
 placed-of : Placement → List Placed
@@ -179,8 +178,7 @@ class MonadReaderContracts(unittest.TestCase):
         with ThreadPoolExecutor(min(3, os.cpu_count() or 1)) as pool:
             lines = [line for output in pool.map(run, groups) for line in output]
         faulty = [line for line in lines if ": faults " in line and ": faults 0 of " not in line]
-        # Producer.mon still has forms without a grammar; the list may only shrink.
-        self.assertEqual([line.split(":")[0].rsplit("/", 1)[-1] for line in faulty], ["Producer.mon"])
+        self.assertEqual([line.split(":")[0].rsplit("/", 1)[-1] for line in faulty], [])
         self.assertEqual(sum(": faults " in line for line in lines), len(modules))
 
 

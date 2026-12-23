@@ -70,7 +70,7 @@ word? text placed = primStringEquality text (word placed)
 | These end an expression that is not inside its own brackets.
 stops? : Placed → Bool
 stops? placed =
-  (or (word? "=" placed)
+  (or (or (word? "=" placed) (word? ";" placed))
       (or (word? "," placed)
           (or (word? "then" placed) (or (word? "else" placed) (word? "in" placed)))))
 
@@ -113,7 +113,7 @@ member-scalar? n (c ∷ rest) =
 | below follow those of the line above. Only a line that starts with `|`
 | stays whole, because its indentation says which subject it belongs to.
 spread : List Tree → List Tree
-spread trees = reverse-bootstrap-list (spread-onto [] trees)
+spread trees = reverse-bootstrap-list (spread-onto [] (without-prose (hold-guards trees)))
 
 spread-onto : List Tree → List Tree → List Tree
 spread-onto done [] = done
@@ -125,11 +125,103 @@ spread-line : List Tree → Nat → List Tree → List Tree → List Tree → Li
 spread-line done column items inner rest =
   (if (bar-first? items)
       (spread-onto (add-tree (Line column items inner) done) rest)
-      (spread-onto (spread-onto (spread-onto done items) inner) rest))
+      (spread-onto (spread-onto (spread-onto done items) (below items inner)) rest))
 
 bar-first? : List Tree → Bool
-bar-first? (Leaf placed ∷ _) = word? "|" placed
+bar-first? (Leaf placed ∷ _) = bar? placed
 bar-first? _ = False
+
+spread-line-parts : List Tree → List Tree → List Tree
+spread-line-parts items inner =
+  reverse-bootstrap-list (spread-onto (spread-onto [] items) (below items inner))
+
+| The lines below `items`, ready to be spread.
+below : List Tree → List Tree → List Tree
+below items inner =
+  (if (open-let? (divide let-word? items))
+      (separate-bindings inner)
+      (without-prose (hold-guards inner)))
+
+| A `let` whose `in` is still to come.
+open-let? : Division → Bool
+open-let? (Divide _ []) = False
+open-let? (Divide _ (_ ∷ rest)) = not (divided? (divide in-word? rest))
+
+in-word? : Placed → Bool
+in-word? placed = word? "in" placed
+
+divided? : Division → Bool
+divided? (Divide _ []) = False
+divided? _ = True
+
+let-word? : Placed → Bool
+let-word? placed = word? "let" placed
+
+| Below a `let` every line that has `=` starts another binding. A `;` marks
+| the place, since spreading forgets where lines began.
+separate-bindings : List Tree → List Tree
+separate-bindings [] = []
+separate-bindings (Line column (first ∷ items) inner ∷ rest) =
+  (if (and (divided? (divide equals? (add-tree first items))) (not (choice-tree? first)))
+      (add-tree (binding-mark column first) (add-tree (Line column (add-tree first items) inner) (separate-bindings rest)))
+      (add-tree (Line column (add-tree first items) inner) (separate-bindings rest)))
+separate-bindings (tree ∷ rest) = add-tree tree (separate-bindings rest)
+
+| A line that goes on with the binding above it, whatever it holds.
+choice-tree? : Tree → Bool
+choice-tree? (Leaf placed) =
+  (or (word? "in" placed) (or (word? "if" placed) (or (word? "then" placed) (or (word? "else" placed) (or (word? "let" placed) (bar? placed))))))
+choice-tree? _ = False
+
+binding-mark : Nat → Tree → Tree
+binding-mark column (Leaf (Place _ first line _ _)) =
+  Leaf (Place [] first line column (Lex Mark ";"))
+binding-mark column (Group (Place _ first line _ _) _ _) =
+  Leaf (Place [] first line column (Lex Mark ";"))
+binding-mark _ tree = tree
+
+| A bar line with neither an arrow, `=` nor guards below it is prose.
+without-prose : List Tree → List Tree
+without-prose [] = []
+without-prose (Line column items inner ∷ rest) =
+  (if (prose? items inner)
+      (without-prose rest)
+      (add-tree (Line column items inner) (without-prose rest)))
+without-prose (tree ∷ rest) = add-tree tree (without-prose rest)
+
+prose? : List Tree → List Tree → Bool
+prose? items inner =
+  (and (bar-first? items)
+    (and (not (divided? (divide-guard (without-first items)))) (not (bar-line? inner))))
+
+bar-line? : List Tree → Bool
+bar-line? (Line _ items _ ∷ _) = bar-first? items
+bar-line? _ = False
+
+| A guard that ends in its arrow holds the lines after it, even where they
+| are indented less than its bar.
+hold-guards : List Tree → List Tree
+hold-guards [] = []
+hold-guards (Line column items [] ∷ rest) =
+  (if (and (bar-first? items) (and (ends-in-arrow? items) (not (bar-line? rest))))
+      (add-tree (Line column items (before-bar rest)) (hold-guards (from-bar rest)))
+      (add-tree (Line column items []) (hold-guards rest)))
+hold-guards (tree ∷ rest) = add-tree tree (hold-guards rest)
+
+ends-in-arrow? : List Tree → Bool
+ends-in-arrow? [] = False
+ends-in-arrow? (Leaf placed ∷ []) = defines? placed
+ends-in-arrow? (_ ∷ rest) = ends-in-arrow? rest
+
+before-bar : List Tree → List Tree
+before-bar [] = []
+before-bar (tree ∷ rest) =
+  (if (bar-line? (add-tree tree [])) [] (add-tree tree (before-bar rest)))
+
+from-bar : List Tree → List Tree
+from-bar [] = []
+from-bar (tree ∷ rest) =
+  (if (bar-line? (add-tree tree [])) (add-tree tree rest) (from-bar rest))
 
 
 ;;; III. Reading
@@ -157,7 +249,7 @@ subject-of parts call = chained parts call
 read-alternatives : Expr → List Expr → List Tree → Reading
 read-alternatives subject done (Line _ items inner ∷ rest) =
   read-alternatives subject
-    (add-expr (alternative (without-first (spread-line-parts items inner))) done) rest
+    (add-expr (alternative (without-first items) inner) done) rest
 read-alternatives subject done rest =
   last-alternative subject done rest (divide-guard rest)
 
@@ -169,20 +261,31 @@ last-alternative subject done _ (Divide (tree ∷ before) (arrow ∷ value)) =
 last-alternative subject done rest _ =
   Read (Match subject (reverse-bootstrap-list done)) rest
 
-spread-line-parts : List Tree → List Tree → List Tree
-spread-line-parts items inner =
-  reverse-bootstrap-list (spread-onto (spread-onto [] items) inner)
 
 without-first : List Tree → List Tree
 without-first [] = []
 without-first (_ ∷ rest) = rest
 
-alternative : List Tree → Expr
-alternative trees = divided-alternative trees (divide-guard trees)
+alternative : List Tree → List Tree → Expr
+alternative items inner = divided-alternative items inner (divide-guard items)
 
-divided-alternative : List Tree → Division → Expr
-divided-alternative trees (Divide _ []) = guarded-alternative trees (expression trees)
-divided-alternative _ (Divide pattern (_ ∷ value)) =
+| The arrow `->` belongs to the dialect whose bodies are blocks.
+divided-alternative : List Tree → List Tree → Division → Expr
+divided-alternative items inner (Divide _ []) =
+  whole-alternative (spread-line-parts items inner)
+divided-alternative _ inner (Divide pattern (separator ∷ value)) =
+  Alternative (whole (read-equality pattern))
+    (if (next-word? "->" (add-tree separator []))
+        (body value inner)
+        (read-whole (spread-line-parts value inner)))
+
+| The separator may stand on a line below the pattern.
+whole-alternative : List Tree → Expr
+whole-alternative trees = spread-alternative trees (divide-guard trees)
+
+spread-alternative : List Tree → Division → Expr
+spread-alternative trees (Divide _ []) = guarded-alternative trees (expression trees)
+spread-alternative _ (Divide pattern (_ ∷ value)) =
   Alternative (whole (read-equality pattern)) (read-whole value)
 
 | `| x = y -> v` compares, and `| p = v` defines: an arrow separates if there
@@ -235,7 +338,7 @@ guards-onto done one (Line column items inner ∷ rest) =
 
 finish-guard : List Expr → List Tree → List Expr
 finish-guard done [] = done
-finish-guard done one = add-expr (alternative (reverse-bootstrap-list one)) done
+finish-guard done one = add-expr (alternative (reverse-bootstrap-list one) []) done
 
 finish-guards : List Expr → List Tree → List Expr
 finish-guards done one = reverse-bootstrap-list (finish-guard done one)
@@ -277,7 +380,7 @@ whole (Read _ rest) = Wrong "unexpected" rest
 | A reserved word names itself where nothing could end yet, as in `(= a b)`.
 read-word : List Expr → List Expr → Placed → List Tree → Reading
 read-word [] [] placed rest =
-  (if (and (stops? placed) (not (word? "," placed)))
+  (if (and (stops? placed) (not (or (word? "," placed) (word? ";" placed))))
       (read-chain [] (add-expr (Atom placed) []) rest)
       (read-stopping-word [] [] placed rest))
 read-word parts call placed rest = read-stopping-word parts call placed rest
@@ -372,6 +475,15 @@ binding-name (Read name trees) =
 
 binding-value : Expr → Reading → Reading
 binding-value name (Read value trees) =
+  (if (next-word? ";" trees)
+      (next-binding name value (binding-name (read-chain [] [] (without-first trees))))
+      (binding-end name value trees))
+
+next-binding : Expr → Expr → Reading → Reading
+next-binding name value (Read more rest) = Read (Binding name value more) rest
+
+binding-end : Expr → Expr → List Tree → Reading
+binding-end name value trees =
   (if (next-word? "in" trees)
       (binding-body name value (read-chain [] [] (without-first trees)))
       (missing "expected 'in'" trees))
@@ -383,6 +495,8 @@ missing : String → List Tree → Reading
 missing message trees = Read (Wrong message trees) []
 
 read-function : List Expr → List Tree → Reading
+read-function (Bracket bracket [] ∷ []) [] =
+  Read (Lambda (add-expr (Bracket bracket []) []) Empty) []
 read-function parameters [] = missing "expected '→'" []
 read-function parameters (Leaf placed ∷ rest) =
   (if (arrow? placed)
@@ -435,7 +549,101 @@ one-chain (only ∷ []) = only
 one-chain parts = Chain parts
 
 
-;;; IV. Showing what was read
+;;; IV. Blocks
+
+| In a block each line is an expression of its own. Whether the lines below
+| it are its arguments or a sequence depends on what the line calls, which
+| its text does not say. The reader keeps them as a `Block` and leaves that
+| question to the stage that knows the callee's arity.
+|
+| The parts of a choice may stand on lines of their own. They are the one
+| case where a line at the same column continues the line before it.
+
+then-word? : Placed → Bool
+then-word? placed = word? "then" placed
+
+else-word? : Placed → Bool
+else-word? placed = word? "else" placed
+
+block : List Tree → List Expr
+block lines = block-onto [] (without-prose (hold-guards lines))
+
+block-onto : List Expr → List Tree → List Expr
+block-onto done [] = reverse-bootstrap-list done
+block-onto done (Line _ items inner ∷ rest) =
+  block-next done (read-line items inner rest)
+block-onto done (tree ∷ rest) =
+  block-onto (add-expr (Wrong "expected a line" (add-tree tree [])) done) rest
+
+block-next : List Expr → Reading → List Expr
+block-next done (Read line rest) = block-onto (add-expr line done) rest
+
+| One line with the lines below it, and the following lines it continues on.
+read-line : List Tree → List Tree → List Tree → Reading
+read-line items inner rest =
+  (if (next-word? "if" items)
+      (read-condition (divide then-word? items) items inner rest)
+      (read-other-line items inner rest))
+
+| `let` reaches to the end of its block, which is where its body stands.
+read-other-line : List Tree → List Tree → List Tree → Reading
+read-other-line items inner rest =
+  (if (next-word? "let" items)
+      (Read (read-whole (spread-line-parts items (Builtin.List._++_ inner rest))) [])
+      (Read (body items inner) rest))
+
+| What follows an arrow or a `then`: words on the same line, lines below, or
+| both.
+body : List Tree → List Tree → Expr
+body items [] = whole (read-equality (spread items))
+body [] inner = sequence (block inner)
+body items inner =
+  (if (continues? inner)
+      (read-whole (spread-line-parts items inner))
+      (Block (whole (read-equality (spread items))) (block inner)))
+
+sequence : List Expr → Expr
+sequence (only ∷ []) = only
+sequence lines = Block Empty lines
+
+| Lines below that start with `|`, an operator or a word of a choice go on
+| with the expression above them.
+continues? : List Tree → Bool
+continues? (Line _ (Leaf placed ∷ _) _ ∷ _) =
+  (or (word? "|" placed) (or (stops? placed) (operator? placed)))
+continues? _ = False
+
+read-condition : Division → List Tree → List Tree → List Tree → Reading
+read-condition (Divide _ []) items inner rest = later-then items inner rest
+read-condition (Divide condition (_ ∷ yes)) items inner rest =
+  read-yes (divide else-word? yes) (whole (read-equality (spread (without-first condition)))) yes items inner rest
+
+| The `then` stands on the next line of the block.
+later-then : List Tree → List Tree → List Tree → Reading
+later-then items [] (Line column following below ∷ rest) =
+  (if (next-word? "then" following)
+      (read-line (Builtin.List._++_ items following) below rest)
+      (Read (read-whole items) (add-tree (Line column following below) rest)))
+later-then items inner rest = Read (read-whole (spread-line-parts items inner)) rest
+
+read-yes : Division → Expr → List Tree → List Tree → List Tree → List Tree → Reading
+read-yes (Divide _ []) condition yes _ inner rest =
+  read-no condition (body yes inner) rest
+read-yes (Divide yes (_ ∷ no)) condition _ _ inner rest =
+  finish-no condition (read-whole yes) (read-line no inner rest)
+
+read-no : Expr → Expr → List Tree → Reading
+read-no condition yes (Line column items inner ∷ rest) =
+  (if (next-word? "else" items)
+      (finish-no condition yes (read-line (without-first items) inner rest))
+      (Read (Choice condition yes Empty) (add-tree (Line column items inner) rest)))
+read-no condition yes rest = Read (Choice condition yes Empty) rest
+
+finish-no : Expr → Expr → Reading → Reading
+finish-no condition yes (Read no rest) = Read (Choice condition yes no) rest
+
+
+;;; V. Showing what was read
 
 join : List String → String
 join [] = ""

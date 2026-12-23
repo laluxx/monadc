@@ -23,7 +23,6 @@ import Compiler.Bootstrap.Text.Syntax
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
-import Compiler.Reader.Block
 
 module Compiler.Reader.Declaration where
 
@@ -49,6 +48,10 @@ data Decl :: Set
   Marked : Placed → Decl → Decl
   Note : List Tree → Decl
   Statement : Expr → Decl
+  Record : Expr → Expr → List Decl → Decl
+  Fields : List Decl → Decl
+  Mutual : List Decl → Decl
+  Where : Decl → List Decl → Decl
   Unread : List Tree → Decl
 
 
@@ -88,6 +91,8 @@ data Opened :: Set
   OpensInclude : Opened
   OpensMarked : Opened
   OpensNote : Opened
+  OpensRecord : Opened
+  OpensMutual : Opened
   OpensOther : Opened
   OpensNothing : Opened
 
@@ -110,9 +115,9 @@ opened "pattern" = OpensMarked
 opened "opaque" = OpensMarked
 opened "law" = OpensMarked
 opened "|" = OpensNote
-opened "record" = OpensOther
+opened "record" = OpensRecord
 opened "layout" = OpensOther
-opened "mutual" = OpensOther
+opened "mutual" = OpensMutual
 opened "open" = OpensOther
 opened _ = OpensNothing
 
@@ -145,10 +150,71 @@ opened-line OpensMarked first items inner =
   marked first (read-marked items inner)
 opened-line OpensNote first items inner =
   note-or-guard (divide defines? items) (add-tree first (spread-line-parts items inner))
+opened-line OpensRecord _ items inner = read-record (divide typed-or-where? items) inner
+opened-line OpensMutual _ items inner = Mutual (declarations (with-line items inner))
 opened-line OpensOther first items inner =
   Unread (add-tree first (spread-line-parts items inner))
 opened-line OpensNothing first items inner =
-  plain-declaration (add-tree first (spread-line-parts items inner))
+  with-local (split-where [] (add-tree first items) inner)
+
+| A line, the lines below it, and the declarations under its `where`.
+data Local :: Set
+  Locals : List Tree → List Tree → List Tree → Local
+
+split-where : List Tree → List Tree → List Tree → Local
+split-where _ items inner = where-on-line (divide where? items) items inner
+
+where-on-line : Division → List Tree → List Tree → Local
+where-on-line (Divide before (_ ∷ after)) _ inner =
+  Locals before [] (with-line-before after inner)
+where-on-line _ items inner = where-below items [] inner
+
+where-below : List Tree → List Tree → List Tree → Local
+where-below items done [] = Locals items (reverse-bootstrap-list done) []
+where-below items done (Line column (Leaf placed ∷ after) inner ∷ rest) =
+  (if (where? placed)
+      (Locals items (reverse-bootstrap-list done)
+        (with-line-before after (Builtin.List._++_ inner rest)))
+      (where-below items (add-tree (Line column (add-tree (Leaf placed) after) inner) done) rest))
+where-below items done (tree ∷ rest) = where-below items (add-tree tree done) rest
+
+with-line-before : List Tree → List Tree → List Tree
+with-line-before [] inner = inner
+with-line-before items inner = add-tree (Line 1 items []) inner
+
+with-local : Local → Decl
+with-local (Locals items inner []) = plain-declaration (spread-line-parts items inner)
+with-local (Locals items inner locals) =
+  Where (plain-declaration (spread-line-parts items inner)) (declarations locals)
+
+typed-or-where? : Placed → Bool
+typed-or-where? placed = (or (types? placed) (where? placed))
+
+read-record : Division → List Tree → Decl
+read-record (Divide head []) inner = Record (read-whole head) Empty (record-lines inner)
+read-record (Divide head (separator ∷ kind)) inner =
+  Record (read-whole head)
+    (if (typing-word? separator) (read-head (before-where kind)) Empty)
+    (record-lines inner)
+
+| Inside a record `constructor` names it and `field` opens its fields.
+record-lines : List Tree → List Decl
+record-lines [] = []
+record-lines (Line column (Leaf placed ∷ items) inner ∷ rest) =
+  record-line placed (Line column (add-tree (Leaf placed) items) inner) items inner ∷ record-lines rest
+record-lines (tree ∷ rest) = declaration tree ∷ record-lines rest
+
+record-line : Placed → Tree → List Tree → List Tree → Decl
+record-line placed line items inner =
+  (if (word? "field" placed)
+      (Fields (declarations (with-line-before items inner)))
+      (record-constructor placed line items))
+
+record-constructor : Placed → Tree → List Tree → Decl
+record-constructor placed line items =
+  (if (word? "constructor" placed)
+      (Marked placed (Statement (read-whole items)))
+      (declaration line))
 
 | A marked declaration may have clauses below it, like a definition.
 read-marked : List Tree → List Tree → Decl
@@ -156,10 +222,6 @@ read-marked items inner =
   (if (or (empty-lines? inner) (and (continues? inner) (not (bar-line? inner))))
       (plain-declaration (spread-line-parts items inner))
       (read-definition (divide types? items) items inner))
-
-bar-line? : List Tree → Bool
-bar-line? (Line _ items _ ∷ _) = bar-first? items
-bar-line? _ = False
 
 empty-lines? : List Tree → Bool
 empty-lines? [] = True
@@ -211,8 +273,24 @@ clauses-only _ (Read expr rest) = Statement (whole (Read expr rest))
 | `define name :: type`, or `define [name :: type]`, with clauses below.
 read-definition : Division → List Tree → List Tree → Decl
 read-definition (Divide head (_ ∷ typ)) _ inner =
-  Procedure (read-whole head) (read-whole typ) (clauses inner)
+  typed-definition (read-whole head) typ inner
 read-definition _ items inner = Procedure (read-whole items) Empty (clauses inner)
+
+| The type may stand below the name, and goes on while lines start with an
+| arrow.
+typed-definition : Expr → List Tree → List Tree → Decl
+typed-definition head [] (line ∷ rest) =
+  typed-definition head (spread (add-tree line [])) rest
+typed-definition head typ (Line column items below ∷ rest) =
+  (if (arrow-first? items)
+      (typed-definition head
+        (Builtin.List._++_ typ (spread (add-tree (Line column items below) []))) rest)
+      (Procedure head (read-whole typ) (clauses (add-tree (Line column items below) rest))))
+typed-definition head typ inner = Procedure head (read-whole typ) (clauses inner)
+
+arrow-first? : List Tree → Bool
+arrow-first? (Leaf placed ∷ _) = (and (defines? placed) (not (equals? placed)))
+arrow-first? _ = False
 
 | A bar line with an arrow is a guard; without one it is prose.
 note-or-guard : Division → List Tree → Decl
@@ -267,7 +345,18 @@ with-line items inner = add-tree (Line 1 items inner) []
 ;;; IV. Data
 
 read-data : List Tree → List Tree → Decl
-read-data items inner = read-family inner (divide typed-or-equal? items)
+read-data items inner = data-head items inner (divide typed-or-equal? items)
+
+| The head may go on below until `::`.
+data-head : List Tree → List Tree → Division → Decl
+data-head items (Line _ more below ∷ rest) (Divide _ []) =
+  (if (divided? (divide double-colon? more))
+      (read-data (Builtin.List._++_ items more) (Builtin.List._++_ below rest))
+      (read-family (add-tree (Line 1 more below) rest) (Divide items [])))
+data-head _ inner division = read-family inner division
+
+double-colon? : Placed → Bool
+double-colon? placed = word? "::" placed
 
 read-family : List Tree → Division → Decl
 read-family inner (Divide head (separator ∷ kind)) =
@@ -332,6 +421,12 @@ show-decl (Marked mark decl) =
   join ("(" ∷ (word mark ∷ (" " ∷ (show-decl decl ∷ (")" ∷ [])))))
 show-decl (Note _) = "(note)"
 show-decl (Statement expr) = tagged "do" (add-expr expr [])
+show-decl (Record head kind lines) =
+  join ("(record " ∷ (show-expr head ∷ (" " ∷ (show-expr kind ∷ (show-decls lines ∷ (")" ∷ []))))))
+show-decl (Fields fields) = join ("(fields" ∷ (show-decls fields ∷ (")" ∷ [])))
+show-decl (Mutual decls) = join ("(mutual" ∷ (show-decls decls ∷ (")" ∷ [])))
+show-decl (Where decl locals) =
+  join ("(where " ∷ (show-decl decl ∷ (show-decls locals ∷ (")" ∷ []))))
 show-decl (Unread _) = "{unread}"
 
 tagged : String → List Expr → String
@@ -367,6 +462,11 @@ fault (Include _) = ""
 fault (Marked _ decl) = fault decl
 fault (Note _) = ""
 fault (Statement expr) = expr-fault expr
+fault (Record head kind lines) =
+  or-else (first-fault (add-expr head (add-expr kind []))) (decls-fault lines)
+fault (Fields fields) = decls-fault fields
+fault (Mutual decls) = decls-fault decls
+fault (Where decl locals) = or-else (fault decl) (decls-fault locals)
 
 decls-fault : List Decl → String
 decls-fault [] = ""
