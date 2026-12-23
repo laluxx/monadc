@@ -285,15 +285,17 @@ class CheckoutLocalPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-core-cache-race-") as td:
             temp = Path(td)
             cache = temp / "core"
-            source = temp / "main.mon"
-            source.write_text("(module Main)\n(import Data.Bool)\n(import Data.String)\n"
-                              "(show (not? False))\n", encoding="utf-8")
+            # Separate sources: only the core cache is shared.
+            sources = [temp / f"main{i}.mon" for i in range(4)]
+            for source in sources:
+                source.write_text("(module Main)\n(import Data.Bool)\n(import Data.String)\n"
+                                  "(show (not? False))\n", encoding="utf-8")
             env = {**os.environ, "MONAD_CORE": str(ROOT / "core"),
                    "MONAD_CORE_CACHE": str(cache)}
             compilers = [subprocess.Popen(
-                [str(MONAD), str(source), "-o", str(temp / f"program-{i}")],
+                [str(MONAD), str(source), "-o", str(source.with_suffix(""))],
                 cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT) for i in range(4)]
+                stderr=subprocess.STDOUT) for source in sources]
             for compiler in compilers:
                 output, _ = compiler.communicate(timeout=120)
                 self.assertEqual(compiler.returncode, 0, output)
