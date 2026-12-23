@@ -2091,17 +2091,34 @@ RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk) {
   return rt_coll_concat(head, tail);
 }
 
-/* Foreign functions such as primStringToList return a bare RuntimeList. Its
- * first word is a cell address, never a value tag, unless the list is empty. */
-static bool rt_is_bare_list(const RuntimeValue *value) {
+/* Values that reach a collection primitive without a tag. Foreign functions
+ * such as primStringToList return a bare RuntimeList, whose first word is the
+ * address of a cell. A String instance's `mempty` is a bare "". */
+static bool rt_is_untagged(const RuntimeValue *value) {
   int tag = (int)value->type;
   return tag < 0 || tag >= RT_VALUE_TYPE_COUNT;
+}
+
+static bool rt_is_bare_list(const RuntimeValue *value) {
+  if (!rt_is_untagged(value) || (uintptr_t)value % sizeof(void *) != 0)
+    return false;
+  uintptr_t cell = (uintptr_t)((const RuntimeList *)value)->cell;
+  return cell >= 0x10000 && cell >> 47 == 0 && cell % sizeof(void *) == 0;
+}
+
+static bool rt_is_bare_empty_text(const RuntimeValue *value) {
+  return rt_is_untagged(value) && !rt_is_bare_list(value) &&
+         *(const char *)value == '\0';
 }
 
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
   if (!a)
     return b;
   if (!b)
+    return a;
+  if (rt_is_bare_empty_text(a))
+    return b;
+  if (rt_is_bare_empty_text(b))
     return a;
   if (rt_is_bare_list(a))
     a = rt_value_list((RuntimeList *)a);
