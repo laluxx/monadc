@@ -1,37 +1,11 @@
 #include "completion.h"
 
-#if defined(_WIN32)
-
-#include <stdio.h>
-
-void print_usage(const char *prog) {
-  printf("Usage: %s <command> [options]\n", prog ? prog : "monad");
-  printf(
-      "\nCommands: new, build, run, clean, install, test, batch, check, "
-      "header, lint, format, eval, repl, connect, jit, debug, lsp, spirv, "
-      "emit-x86-64, help\n");
-  printf("Compiler backend: --backend=llvm, --backend=x86-64\n");
-  printf("Compiler output: --emit-ir, --emit-bc, --emit-asm, --emit-obj, "
-         "--emit-json, --emit-typst, --emit-bytecode\n");
-}
-
-void print_subcommand_menu(const char *subcmd) {
-  printf("Monad %s\n", subcmd ? subcmd : "commands");
-}
-
-#else
-
 #include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/select.h>
-#include <termios.h>
-#include <time.h>
-#include <unistd.h>
 
 #define RESET "\x1b[0m"
 #define BOLD "\x1b[1m"
@@ -1242,5 +1216,3 @@ int completion_menu_main(const char *prog)
 }
 
 #endif /* removed interactive menu */
-
-#endif
