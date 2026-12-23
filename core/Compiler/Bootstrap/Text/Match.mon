@@ -168,7 +168,17 @@ resolve-constructors types (LetExpression name value body span) =
   known-constructor name types
     | Just _ = Left (ForbiddenSourceFeature name)
     | Nothing = resolve-let types name value body span
+resolve-constructors types (GuardedExpression checks bodies span) =
+  resolve-guards span (resolve-constructor-list types checks) (resolve-constructor-list types bodies)
 resolve-constructors _ expression = Right expression
+
+resolve-guards : TextSpan → Either TextFrontendError (List TextExpression) →
+                 Either TextFrontendError (List TextExpression) → Either TextFrontendError TextExpression
+resolve-guards _ (Left err) _ = Left err
+resolve-guards span (Right checks) results =
+  results
+    | Left err = Left err
+    | Right bodies = Right (GuardedExpression checks bodies span)
 
 | A constructor without fields is its position; one with fields needs all.
 constructed : String → KnownConstructor → List TextExpression → TextSpan →
@@ -361,10 +371,46 @@ match-rows : String → TextSpan → List TextData → List MatchColumn → List
 match-rows owner span _ _ [] = Left (MissingClause owner span)
 match-rows owner span types columns (Row cells names body index place ∷ rest) =
   first-demand columns cells 0
-    | Nothing = Right (Tree (name-arguments names body place) [index])
+    | Nothing = match-body owner span types columns names body index place rest
     | Just (Demand position column value) =
         split-rows owner span types columns
           (Row cells names body index place ∷ rest) position column value
+
+| The clause fits. Its guards may still pass the arguments on to the rest.
+match-body : String → TextSpan → List TextData → List MatchColumn → List MatchName →
+             TextExpression → Nat → TextSpan → List MatchRow →
+             Either TextFrontendError MatchTree
+match-body owner span types columns names (GuardedExpression checks bodies _) index place rest =
+  (if (some-guard-holds? checks)
+      (Right (Tree (guard-chain names checks bodies place (NumberExpression (pos 0) span)) (index ∷ [])))
+      (match-after-guards names checks bodies index place (match-rows owner span types columns rest)))
+match-body _ _ _ _ names body index place _ =
+  Right (Tree (name-arguments names body place) (index ∷ []))
+
+match-after-guards : List MatchName → List TextExpression → List TextExpression → Nat → TextSpan →
+                     Either TextFrontendError MatchTree → Either TextFrontendError MatchTree
+match-after-guards _ _ _ _ _ (Left err) = Left err
+match-after-guards names checks bodies index place (Right (Tree otherwise-tree used)) =
+  Right (Tree (guard-chain names checks bodies place otherwise-tree) (index ∷ used))
+
+always? : TextExpression → Bool
+always? (BooleanExpression True _) = True
+always? _ = False
+
+some-guard-holds? : List TextExpression → Bool
+some-guard-holds? [] = False
+some-guard-holds? (first ∷ rest) = (or (always? first) (some-guard-holds? rest))
+
+| Each part binds the clause's names for itself, so that the clauses after it
+| do not see them.
+guard-chain : List MatchName → List TextExpression → List TextExpression → TextSpan →
+              TextExpression → TextExpression
+guard-chain names (test ∷ checks) (body ∷ bodies) place after =
+  (if (always? test)
+      (name-arguments names body place)
+      (ConditionalExpression (name-arguments names test place) (name-arguments names body place)
+        (guard-chain names checks bodies place after) place))
+guard-chain _ _ _ _ after = after
 
 | A value outside the remaining ones cannot occur here, so `split-rows` is
 | only reached with rows that agree with every earlier answer.
@@ -531,11 +577,19 @@ plain-parameters types (NamePattern name _ ∷ rest) =
           | Just names = Just (name ∷ names)
 plain-parameters _ _ = Nothing
 
+guarded-body? : TextExpression → Bool
+guarded-body? (GuardedExpression _ _ _) = True
+guarded-body? _ = False
+
+unguarded-parameters : List TextData → List TextPattern → TextExpression → Maybe (List String)
+unguarded-parameters types patterns body =
+  (if (guarded-body? body) Nothing (plain-parameters types patterns))
+
 | One clause that only names its parameters needs no matching.
 elaborate-function : List TextData → TextFunction →
                      Either TextFrontendError TextDefinition
 elaborate-function types (Function name chain (Clause patterns body at ∷ []) span) =
-  plain-parameters types patterns
+  unguarded-parameters types patterns body
     | Nothing =
         elaborate-clauses types name chain [(Clause patterns body at)] span
     | Just parameters =

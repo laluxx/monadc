@@ -96,16 +96,19 @@ chain-result (_ ∷ rest) = chain-result rest
 ;;; II. Inference
 
 | One use of a declaration with parameters.
+data LocalType :: Set
+  HasType : String → SourceType → LocalType
+
+| Or one match inside an expression: its result, its subject, and the names it
+| can see.
 data CopyUse :: Set
   UseCopy : String → List SourceType → CopyUse
+  UseMatch : SourceType → SourceType → List LocalType → CopyUse
 
 | The next open type, what is known of the earlier ones, the uses so far, last
 | first, and the first error.
 data Inference :: Set
   Inferring : Nat → List TypeSolution → List CopyUse → Maybe TextFrontendError → Inference
-
-data LocalType :: Set
-  HasType : String → SourceType → LocalType
 
 | A clause's names with their types.
 data MatchedTypes :: Set
@@ -180,7 +183,45 @@ infer declared owner locals wanted (ConditionalExpression test yes no _) inferen
 infer declared owner locals wanted (LetExpression name value body _) inference =
   infer-let declared owner locals wanted name (OpenType (next-open inference)) value body
     (skip-open 1 inference)
+infer declared owner locals wanted (MatchExpression subject clauses _) inference =
+  infer-match declared owner locals wanted (OpenType (next-open inference)) subject clauses
+    (skip-open 1 inference)
+infer declared owner locals wanted (GuardedExpression checks bodies _) inference =
+  infer-guards declared owner locals wanted checks bodies inference
 infer _ _ _ _ _ inference = inference
+
+infer-match : Declarations → String → List LocalType → SourceType → SourceType →
+              TextExpression → List TextClause → Inference → Inference
+infer-match declared owner locals wanted typ subject clauses inference =
+  infer-alternatives declared owner locals wanted typ clauses
+    (infer declared owner locals typ subject
+      (add-use (UseMatch wanted typ locals) inference))
+
+add-use : CopyUse → Inference → Inference
+add-use use (Inferring next solutions uses problem) =
+  Inferring next solutions (use ∷ uses) problem
+
+infer-alternatives : Declarations → String → List LocalType → SourceType → SourceType →
+                     List TextClause → Inference → Inference
+infer-alternatives _ _ _ _ _ [] inference = inference
+infer-alternatives declared owner locals wanted typ (Clause patterns body _ ∷ rest) inference =
+  infer-alternatives declared owner locals wanted typ rest
+    (infer-body declared owner wanted body
+      (infer-patterns declared (typ ∷ []) patterns (Matching locals inference)))
+
+| All guards, then all results: copying visits them in the same order.
+infer-guards : Declarations → String → List LocalType → SourceType → List TextExpression →
+               List TextExpression → Inference → Inference
+infer-guards declared owner locals wanted checks bodies inference =
+  infer-all-as declared owner locals wanted bodies
+    (infer-all-as declared owner locals (plain-type "Boolean64") checks inference)
+
+infer-all-as : Declarations → String → List LocalType → SourceType → List TextExpression →
+               Inference → Inference
+infer-all-as _ _ _ _ [] inference = inference
+infer-all-as declared owner locals wanted (first ∷ rest) inference =
+  infer-all-as declared owner locals wanted rest
+    (infer declared owner locals wanted first inference)
 
 infer-let : Declarations → String → List LocalType → SourceType → String → SourceType →
             TextExpression → TextExpression → Inference → Inference
@@ -296,9 +337,20 @@ known-uses (Inferring _ solutions uses _) = known-uses-onto solutions [] uses
 
 known-uses-onto : List TypeSolution → List CopyUse → List CopyUse → List CopyUse
 known-uses-onto _ done [] = done
-known-uses-onto solutions done (UseCopy name arguments ∷ rest) =
-  known-uses-onto solutions
-    (UseCopy name (closed-types (settled-all solutions arguments)) ∷ done) rest
+known-uses-onto solutions done (use ∷ rest) =
+  known-uses-onto solutions (known-use solutions use ∷ done) rest
+
+known-use : List TypeSolution → CopyUse → CopyUse
+known-use solutions (UseCopy name arguments) =
+  UseCopy name (closed-types (settled-all solutions arguments))
+known-use solutions (UseMatch wanted typ locals) =
+  UseMatch (closed-type (settled solutions wanted)) (closed-type (settled solutions typ))
+    (known-locals solutions locals)
+
+known-locals : List TypeSolution → List LocalType → List LocalType
+known-locals _ [] = []
+known-locals solutions (HasType name typ ∷ rest) =
+  (HasType name (closed-type (settled solutions typ)) ∷ known-locals solutions rest)
 
 closed-types : List SourceType → List SourceType
 closed-types [] = []
@@ -317,29 +369,37 @@ copy-name name arguments = type-spelling (NamedType name arguments)
 
 | Renaming meets the uses in the order in which inference met them. A name
 | without parameters has no use, so the next use is of this name or of a later.
+|
+| A match inside an expression becomes a function of its own on the way.
+data CopyState :: Set
+  Copying : List CopyUse → String → List TextFunction → CopyState
+
+data CopiedClauses :: Set
+  CopiedCases : List TextClause → CopyState → CopiedClauses
+
 data CopiedExpression :: Set
-  CopiedBody : TextExpression → List CopyUse → CopiedExpression
+  CopiedBody : TextExpression → CopyState → CopiedExpression
 
 data CopiedExpressions :: Set
-  CopiedBodies : List TextExpression → List CopyUse → CopiedExpressions
+  CopiedBodies : List TextExpression → CopyState → CopiedExpressions
 
 data CopiedPattern :: Set
-  CopiedMatch : TextPattern → List CopyUse → CopiedPattern
+  CopiedMatch : TextPattern → CopyState → CopiedPattern
 
 data CopiedPatterns :: Set
-  CopiedMatches : List TextPattern → List CopyUse → CopiedPatterns
+  CopiedMatches : List TextPattern → CopyState → CopiedPatterns
 
 data CopiedName :: Set
-  CopiedTo : String → List CopyUse → CopiedName
+  CopiedTo : String → CopyState → CopiedName
 
-copied-name : String → List CopyUse → CopiedName
-copied-name name [] = CopiedTo name []
-copied-name name (UseCopy used arguments ∷ rest) =
+copied-name : String → CopyState → CopiedName
+copied-name name (Copying (UseCopy used arguments ∷ rest) owner made) =
   (if (primStringEquality name used)
-      (CopiedTo (copy-name name arguments) rest)
-      (CopiedTo name (UseCopy used arguments ∷ rest)))
+      (CopiedTo (copy-name name arguments) (Copying rest owner made))
+      (CopiedTo name (Copying (UseCopy used arguments ∷ rest) owner made)))
+copied-name name state = CopiedTo name state
 
-copy-expression : List String → TextExpression → List CopyUse → CopiedExpression
+copy-expression : List String → TextExpression → CopyState → CopiedExpression
 copy-expression bound (VariableExpression name span) uses =
   (if (type-name-in? name bound)
       (CopiedBody (VariableExpression name span) uses)
@@ -352,7 +412,116 @@ copy-expression bound (ConditionalExpression test yes no span) uses =
   copied-conditional span (copy-expressions bound (test ∷ (yes ∷ (no ∷ []))) uses)
 copy-expression bound (LetExpression name value body span) uses =
   copied-let bound name body span (copy-expression bound value uses)
+copy-expression bound (GuardedExpression checks bodies span) uses =
+  copy-guards bound bodies span (copy-expressions bound checks uses)
+copy-expression bound (MatchExpression subject clauses span) (Copying (UseMatch wanted typ locals ∷ uses) owner made) =
+  copy-match (match-locals (clauses-names clauses) [] locals) wanted typ span clauses
+    (copy-expression bound subject (Copying uses owner made))
 copy-expression _ expression uses = CopiedBody expression uses
+
+copy-guards : List String → List TextExpression → TextSpan → CopiedExpressions → CopiedExpression
+copy-guards bound bodies span (CopiedBodies checks uses) =
+  copied-guards checks span (copy-expressions bound bodies uses)
+
+copied-guards : List TextExpression → TextSpan → CopiedExpressions → CopiedExpression
+copied-guards checks span (CopiedBodies bodies uses) =
+  CopiedBody (GuardedExpression checks bodies span) uses
+
+| The function takes the names that the alternatives use, then the subject.
+copy-match : List LocalType → SourceType → SourceType → TextSpan → List TextClause →
+             CopiedExpression → CopiedExpression
+copy-match locals wanted typ span clauses (CopiedBody subject uses) =
+  copied-alternatives locals wanted typ span subject
+    (copy-alternatives (local-names locals) clauses [] uses)
+
+local-names : List LocalType → List String
+local-names [] = []
+local-names (HasType name _ ∷ rest) = (name ∷ local-names rest)
+
+local-types : List LocalType → List SourceType
+local-types [] = []
+local-types (HasType _ typ ∷ rest) = (typ ∷ local-types rest)
+
+copied-alternatives : List LocalType → SourceType → SourceType → TextSpan → TextExpression →
+                      CopiedClauses → CopiedExpression
+copied-alternatives locals wanted typ span subject (CopiedCases clauses (Copying uses owner made)) =
+  let name = match-name owner (length made) in
+  CopiedBody
+    (ApplyExpression name (local-values span (local-names locals) (subject ∷ [])) span)
+    (Copying uses owner
+      (Function name
+        (type-spellings (Builtin.List._++_ (local-types locals) (typ ∷ (wanted ∷ []))))
+        clauses span ∷ made))
+
+match-name : String → Nat → String
+match-name owner index =
+  primStringAppend (primStringAppend owner " |") (primShowNat index)
+
+local-values : TextSpan → List String → List TextExpression → List TextExpression
+local-values _ [] last = last
+local-values span (name ∷ rest) last =
+  (VariableExpression name span ∷ local-values span rest last)
+
+copy-alternatives : List String → List TextClause → List TextClause → CopyState → CopiedClauses
+copy-alternatives _ [] done uses = CopiedCases (reverse-bootstrap-list done) uses
+copy-alternatives locals (Clause patterns body span ∷ rest) done uses =
+  copied-alternative locals (pattern-names patterns) body span rest done (copy-patterns patterns uses)
+
+copied-alternative : List String → List String → TextExpression → TextSpan → List TextClause →
+                     List TextClause → CopiedPatterns → CopiedClauses
+copied-alternative locals bound body span rest done (CopiedMatches patterns uses) =
+  copied-alternative-body locals
+    (Builtin.List._++_ (local-patterns span bound locals) patterns) span rest done
+    (copy-expression (Builtin.List._++_ bound locals) body uses)
+
+copied-alternative-body : List String → List TextPattern → TextSpan → List TextClause →
+                          List TextClause → CopiedExpression → CopiedClauses
+copied-alternative-body locals patterns span rest done (CopiedBody body uses) =
+  copy-alternatives locals rest (Clause patterns body span ∷ done) uses
+
+| A name that the alternative binds again hides the one outside.
+local-patterns : TextSpan → List String → List String → List TextPattern
+local-patterns _ _ [] = []
+local-patterns span bound (name ∷ rest) =
+  ((if (type-name-in? name bound) (WildcardPattern span) (NamePattern name span)) ∷
+    (local-patterns span bound rest))
+
+| The names in scope that are used, each once: the nearest one counts.
+match-locals : List String → List String → List LocalType → List LocalType
+match-locals _ _ [] = []
+match-locals used seen (HasType name typ ∷ rest) =
+  (if (and (type-name-in? name used) (not (type-name-in? name seen)))
+      (HasType name typ ∷ match-locals used (name ∷ seen) rest)
+      (match-locals used seen rest))
+
+expression-names : TextExpression → List String → List String
+expression-names (VariableExpression name _) found = add-name name found
+expression-names (ApplyExpression _ arguments _) found = expressions-names arguments found
+expression-names (PrimitiveExpression _ arguments _) found = expressions-names arguments found
+expression-names (ConditionalExpression test yes no _) found =
+  expression-names test (expression-names yes (expression-names no found))
+expression-names (LetExpression _ value body _) found =
+  expression-names value (expression-names body found)
+expression-names (MatchExpression subject clauses _) found =
+  expression-names subject (clauses-names-onto clauses found)
+expression-names (GuardedExpression checks bodies _) found =
+  expressions-names checks (expressions-names bodies found)
+expression-names _ found = found
+
+add-name : String → List String → List String
+add-name name found = (if (type-name-in? name found) found (name ∷ found))
+
+expressions-names : List TextExpression → List String → List String
+expressions-names [] found = found
+expressions-names (first ∷ rest) found = expression-names first (expressions-names rest found)
+
+clauses-names : List TextClause → List String
+clauses-names clauses = clauses-names-onto clauses []
+
+clauses-names-onto : List TextClause → List String → List String
+clauses-names-onto [] found = found
+clauses-names-onto (Clause _ body _ ∷ rest) found =
+  expression-names body (clauses-names-onto rest found)
 
 copied-variable : TextSpan → CopiedName → CopiedExpression
 copied-variable span (CopiedTo name uses) = CopiedBody (VariableExpression name span) uses
@@ -382,7 +551,7 @@ copied-let-body : String → TextExpression → TextSpan → CopiedExpression �
 copied-let-body name value span (CopiedBody body uses) =
   CopiedBody (LetExpression name value body span) uses
 
-copy-expressions : List String → List TextExpression → List CopyUse → CopiedExpressions
+copy-expressions : List String → List TextExpression → CopyState → CopiedExpressions
 copy-expressions _ [] uses = CopiedBodies [] uses
 copy-expressions bound (first ∷ rest) uses =
   copied-first bound rest (copy-expression bound first uses)
@@ -394,7 +563,7 @@ copied-first bound rest (CopiedBody first uses) =
 copied-both : TextExpression → CopiedExpressions → CopiedExpressions
 copied-both first (CopiedBodies rest uses) = CopiedBodies (first ∷ rest) uses
 
-copy-pattern : TextPattern → List CopyUse → CopiedPattern
+copy-pattern : TextPattern → CopyState → CopiedPattern
 copy-pattern (NamePattern name span) uses =
   (if (capital-name? name)
       (copied-match-name span (copied-name name uses))
@@ -414,7 +583,7 @@ copied-match : String → TextSpan → CopiedPatterns → CopiedPattern
 copied-match name span (CopiedMatches fields uses) =
   CopiedMatch (ConstructorPattern name fields span) uses
 
-copy-patterns : List TextPattern → List CopyUse → CopiedPatterns
+copy-patterns : List TextPattern → CopyState → CopiedPatterns
 copy-patterns [] uses = CopiedMatches [] uses
 copy-patterns (first ∷ rest) uses = copied-first-pattern rest (copy-pattern first uses)
 
@@ -434,20 +603,20 @@ pattern-names (ConstructorPattern _ fields _ ∷ rest) =
   Builtin.List._++_ (pattern-names fields) (pattern-names rest)
 pattern-names (_ ∷ rest) = pattern-names rest
 
-copy-clauses : List TextClause → List CopyUse → List TextClause
-copy-clauses [] _ = []
-copy-clauses (Clause patterns body span ∷ rest) uses =
-  copied-clause (pattern-names patterns) body span rest (copy-patterns patterns uses)
+copy-clauses : List TextClause → List TextClause → CopyState → CopiedClauses
+copy-clauses [] done uses = CopiedCases (reverse-bootstrap-list done) uses
+copy-clauses (Clause patterns body span ∷ rest) done uses =
+  copied-clause (pattern-names patterns) body span rest done (copy-patterns patterns uses)
 
-copied-clause : List String → TextExpression → TextSpan → List TextClause → CopiedPatterns →
-                List TextClause
-copied-clause bound body span rest (CopiedMatches patterns uses) =
-  copied-clause-body patterns span rest (copy-expression bound body uses)
+copied-clause : List String → TextExpression → TextSpan → List TextClause → List TextClause →
+                CopiedPatterns → CopiedClauses
+copied-clause bound body span rest done (CopiedMatches patterns uses) =
+  copied-clause-body patterns span rest done (copy-expression bound body uses)
 
-copied-clause-body : List TextPattern → TextSpan → List TextClause → CopiedExpression →
-                     List TextClause
-copied-clause-body patterns span rest (CopiedBody body uses) =
-  (Clause patterns body span ∷ copy-clauses rest uses)
+copied-clause-body : List TextPattern → TextSpan → List TextClause → List TextClause →
+                     CopiedExpression → CopiedClauses
+copied-clause-body patterns span rest done (CopiedBody body uses) =
+  copy-clauses rest (Clause patterns body span ∷ done) uses
 
 
 ;;; V. Every copy
@@ -466,6 +635,8 @@ copy-functions : Declarations → List CopyUse → List CopyUse → CopiedProgra
 copy-functions _ [] [] copied = Right copied
 copy-functions declared [] later copied =
   copy-functions declared (reverse-bootstrap-list later) [] copied
+copy-functions declared (UseMatch _ _ _ ∷ rest) later copied =
+  copy-functions declared rest later copied
 copy-functions declared (UseCopy name arguments ∷ rest) later (CopiedAll functions types names) =
   copy-new declared name arguments rest later (CopiedAll functions types names)
     (type-name-in? (copy-name name arguments) names)
@@ -501,9 +672,28 @@ copy-function : Declarations → SourceFunction → List SourceType → List Cop
 copy-function declared (FunctionOf name chain clauses span) arguments rest later copied =
   let types = substitute-types (bind-types (variables-of chain) arguments) chain in
   let uses = known-uses (infer-clauses declared name types clauses start-inference) in
-  add-copy declared
-    (Function (copy-name name arguments) (type-spellings types) (copy-clauses clauses uses) span)
-    types rest (Builtin.List._++_ (reverse-bootstrap-list uses) later) copied
+  add-copies declared (copy-name name arguments) types span rest
+    (Builtin.List._++_ (reverse-bootstrap-list (asked-copies uses)) later) copied
+    (match-types uses types)
+    (copy-clauses clauses [] (Copying uses (copy-name name arguments) []))
+
+| The types of matches inside, which no declaration need mention.
+match-types : List CopyUse → List SourceType → List SourceType
+match-types [] types = types
+match-types (UseMatch wanted typ _ ∷ rest) types = match-types rest (wanted ∷ (typ ∷ types))
+match-types (_ ∷ rest) types = match-types rest types
+
+asked-copies : List CopyUse → List CopyUse
+asked-copies [] = []
+asked-copies (UseCopy name arguments ∷ rest) = (UseCopy name arguments ∷ asked-copies rest)
+asked-copies (_ ∷ rest) = asked-copies rest
+
+add-copies : Declarations → String → List SourceType → TextSpan → List CopyUse → List CopyUse →
+             CopiedProgram → List SourceType → CopiedClauses →
+             Either TextFrontendError CopiedProgram
+add-copies declared name types span rest later (CopiedAll functions mentioned names) all-types (CopiedCases clauses (Copying _ _ made)) =
+  add-copy declared (Function name (type-spellings types) clauses span) all-types rest later
+    (CopiedAll (Builtin.List._++_ made functions) mentioned names)
 
 add-copy : Declarations → TextFunction → List SourceType → List CopyUse → List CopyUse →
            CopiedProgram → Either TextFrontendError CopiedProgram

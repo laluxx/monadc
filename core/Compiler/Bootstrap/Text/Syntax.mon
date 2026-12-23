@@ -102,6 +102,9 @@ token-span (Token _ span) = span
 | position, field types and fields; a field of a variable, with its index and
 | type; the position of a variable's constructor; a constructor with its type and position, and
 | a test that a variable has the value of an expression of its own type.
+| Two come only from the reader: a match inside an expression, which becomes a
+| function of its own, and guards with their results, which stand only where a
+| clause has its body. When no guard holds, the next clause is tried.
 data TextExpression :: Set
   NumberExpression : Int → TextSpan → TextExpression
   BooleanExpression : Bool → TextSpan → TextExpression
@@ -120,6 +123,8 @@ data TextExpression :: Set
                         List TextExpression → TextSpan → TextExpression
   FieldExpression : String → Nat → String → TextSpan → TextExpression
   TagExpression : String → TextSpan → TextExpression
+  MatchExpression : TextExpression → List TextClause → TextSpan → TextExpression
+  GuardedExpression : List TextExpression → List TextExpression → TextSpan → TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
@@ -134,6 +139,8 @@ expression-span (TestExpression _ _ span) = span
 expression-span (ConstructExpression _ _ _ _ _ span) = span
 expression-span (FieldExpression _ _ _ span) = span
 expression-span (TagExpression _ span) = span
+expression-span (MatchExpression _ _ span) = span
+expression-span (GuardedExpression _ _ span) = span
 
 
 | Clauses exist only between the parser and the pattern matcher.

@@ -655,6 +655,69 @@ or-else (Just x) _ = x
                     self.assertIn(reason, built.stdout + built.stderr)
                     self.assertFalse(output.exists())
 
+    LIST_NOTATION = """data List a :: Set
+  [] : List a
+  _∷_ : a → List a → List a
+
+infixr 5 _∷_ _++_
+
+_++_ : List a → List a → List a
+[] ++ ys = ys
+(x ∷ xs) ++ ys = x ∷ (xs ++ ys)
+
+data Maybe a = Nothing | Just a
+
+sum : List Signed64 → Signed64
+sum [] = 0
+sum (x ∷ xs) = x + sum xs
+
+"""
+
+    def test_lists_matches_and_guards_run_natively(self):
+        programs = {
+            "literal": (self.LIST_NOTATION + '', 'sum [20, 20, 2]', 42),
+            "append": (self.LIST_NOTATION + '', 'sum ([1, 2] ++ [3] ++ (4 ∷ 5 ∷ []))', 15),
+            "nested": (self.LIST_NOTATION + 'f : List Signed64 → Signed64\nf (a ∷ b ∷ _) = a - b\nf [a] = a\nf [] = 7\n\n', 'f [9, 2] * 100 + f [5] * 10 + f []', 245),
+            "match": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64 → Signed64\nf m k =\n  m\n    | Nothing = k\n    | Just v = v + k\n\n', 'f (Just 30) 5 + f Nothing 7', 42),
+            "matchInMatch": (self.LIST_NOTATION + 'f : List (Maybe Signed64) → Signed64\nf xs =\n  xs\n    | [] = 1\n    | (m ∷ rest) =\n        m\n          | Nothing = 2 + f rest\n          | Just v = v + f rest\n\n', 'f [Just 10, Nothing, Just 29]', 42),
+            "guards": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x < 3 -> 10\n  | x < 6 -> 20\n  | otherwise -> 30\n\n', 'f 1 + f 4 + f 9', 60),
+            "fall": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf (Just x)\n  | x < 3 -> 10\nf _ = 5\n\n', 'f (Just 1) + f (Just 8) + f Nothing', 20),
+            "guardMatch": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just x\n        | x < 3 -> 10\n        | otherwise -> x\n    | Nothing = 1\n\n', 'f (Just 2) + f (Just 20) + f Nothing', 31),
+            "tuple": (self.LIST_NOTATION + 'swap : (a , b) → (b , a)\nswap (x , y) = (y , x)\n\nfirst : (a , b) → a\nfirst (x , _) = x\n\n', 'first (swap (true , 42))', 42),
+            "shadow": (self.LIST_NOTATION + 'f : Signed64 → Maybe Signed64 → Signed64\nf x m =\n  m\n    | Just x = x\n    | Nothing = x\n\n', 'f 40 (Just 1) + f 41 Nothing', 42),
+            "letMatch": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  let k = 40 in\n    m\n      | Just v = v + k\n      | Nothing = k\n\n', 'f (Just 2)', 42),
+            "poly": (self.LIST_NOTATION + 'or-else : Maybe a → a → a\nor-else m d =\n  m\n    | Just v = v\n    | Nothing = d\n\n', 'if or-else (Just true) false then or-else Nothing 42 else 0', 42),
+            "langList": ('total : List Signed64 → Signed64\ntotal [] = 0\ntotal [x|xs] = x + total xs\n\n', 'total [40, 2]', 42),
+            "langType": ('count : [a] → Signed64\ncount [] = 0\ncount (_ ∷ xs) = 1 + count xs\n\n', 'count [1, 2, 3] + count [true]', 4),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
+            for name, (declarations, body, status) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_misused_lists_matches_and_guards_are_rejected(self):
+        programs = {
+            "mixed": (self.LIST_NOTATION + '', 'sum [1, true]', 'different type than its context needs'),
+            "unknownOp": (self.LIST_NOTATION + '', '1 ⊕ 2', "no function is named '⊕'"),
+            "missingCase": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just v = v\n\n', 'f (Just 1)', 'leaves some arguments unmatched'),
+            "guardOpen": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x < 3 -> 10\n\n', 'f 1', "'f' leaves some arguments unmatched"),
+            "guardType": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x -> 10\n  | otherwise -> 1\n\n', 'f 1', 'different type than its context needs'),
+            "branchType": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just v = v\n    | Nothing = true\n\n', 'f (Just 1)', 'different type than its context needs'),
+            "unreached": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | _ = 1\n    | Nothing = 2\n\n', 'f (Just 1)', 'earlier clauses already cover this one'),
+            "precedence": ('infixl 5 _∷_\n\n', '1', 'operator precedence'),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
+            for name, (declarations, body, reason) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
     def test_source_notation_is_read_as_monad(self):
         accepted = """;;; Notation.mon --- header
 
@@ -693,7 +756,7 @@ main = answer(31)
             "openBracket": (program("(1"), "line 3, column 8: expected a partner"),
             "wrongBracket": (program("(1]"), "line 3, column 10: expected a partner"),
             "strayBracket": (program("1)"), "line 3, column 9: expected a partner"),
-            "bracket": (program("[1]"), "expected expression"),
+            "bracket": (program("[1]"), "different type than its context needs"),
         }
         with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
             built, output = self.compile_source(Path(td), accepted, "notation")

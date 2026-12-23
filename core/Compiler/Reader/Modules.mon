@@ -277,7 +277,18 @@ rename scope bound (ConditionalExpression test yes no span) =
 rename scope bound (LetExpression name value body span) =
   LetExpression (let-name scope name) (rename scope bound value)
     (rename scope (name ∷ bound) body) span
+rename scope bound (MatchExpression subject clauses span) =
+  MatchExpression (rename scope bound subject) (rename-inner-clauses scope bound clauses) span
+rename scope bound (GuardedExpression checks bodies span) =
+  GuardedExpression (rename-all scope bound checks) (rename-all scope bound bodies) span
 rename _ _ expression = expression
+
+rename-inner-clauses : Scope → List String → List TextClause → List TextClause
+rename-inner-clauses _ _ [] = []
+rename-inner-clauses scope bound (Clause patterns body span ∷ rest) =
+  ((Clause (rename-patterns scope patterns)
+     (rename scope (Builtin.List._++_ (bound-names scope patterns) bound) body) span) ∷
+    (rename-inner-clauses scope bound rest))
 
 rename-all : Scope → List String → List TextExpression → List TextExpression
 rename-all _ _ [] = []
@@ -351,15 +362,51 @@ link-ordered main all Nothing =
           (first-repeat (source-type-names types))
           (first-repeat (Builtin.List._++_ (source-constructors types) (function-names functions)))
 
+| Lists and pairs have notation of their own, so they belong to the language.
+| A program that declares the same names itself means its own.
+language-span : TextSpan
+language-span = Between (At 0 1 1) (At 0 1 1)
+
+language-list : SourceData
+language-list =
+  DataOf "List" ("a" ∷ []) ("[]" ∷ ("_∷_" ∷ []))
+    ([] ∷ (((TypeVariable "a") ∷ ((NamedType "List" ((TypeVariable "a") ∷ [])) ∷ [])) ∷ []))
+    language-span
+
+language-pair : SourceData
+language-pair =
+  DataOf "Tuple" ("a" ∷ ("b" ∷ [])) ("_,_" ∷ [])
+    (((TypeVariable "a") ∷ ((TypeVariable "b") ∷ [])) ∷ [])
+    language-span
+
 | Copies are made by name, so each name must mean one thing before that.
 link-declared : String → List SourceData → List SourceFunction → Maybe String → Maybe String →
                 Either TextFrontendError TextModule
 link-declared _ _ _ (Just name) _ = Left (DuplicateSourceDefinition name)
 link-declared _ _ _ Nothing (Just name) = Left (DuplicateSourceDefinition name)
 link-declared main types functions Nothing Nothing =
-  plain-program types functions
+  plain-program (with-language-types types (source-constructors types) functions) functions
     | Left err = Left err
     | Right (Plain plain copies) = elaborate-module main plain copies
+
+
+| The language's own types, unless the program declares their names.
+with-language-types : List SourceData → List String → List SourceFunction → List SourceData
+with-language-types types constructors functions =
+  let taken = Builtin.List._++_ (source-type-names types)
+                (Builtin.List._++_ constructors (function-names functions)) in
+  unless-taken taken language-list (unless-taken taken language-pair types)
+
+unless-taken : List String → SourceData → List SourceData → List SourceData
+unless-taken taken declared types =
+  (if (any-taken? taken (source-type-names (declared ∷ [])) or
+       any-taken? taken (source-constructors (declared ∷ [])))
+      types
+      (declared ∷ types))
+
+any-taken? : List String → List String → Bool
+any-taken? _ [] = False
+any-taken? taken (name ∷ rest) = (or (type-name-in? name taken) (any-taken? taken rest))
 
 
 ;;; V. Cycles
