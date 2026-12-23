@@ -7130,7 +7130,7 @@ static CodegenResult codegen_set_op(CodegenContext *ctx, AST *ast,
     }
     LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     CodegenResult set_r = codegen_expr(ctx, ast->list.items[1]);
-    CodegenResult val_r = codegen_expr(ctx, ast->list.items[2]);
+    CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[2]);
     LLVMValueRef boxed = codegen_box(ctx, val_r.value, val_r.type);
     LLVMValueRef raw_set =
         emit_call_1(ctx, get_rt_unbox_set(ctx), ptr, set_r.value, "rawset");
@@ -7167,7 +7167,7 @@ static CodegenResult codegen_map_op(CodegenContext *ctx, AST *ast,
         return result;
     }
 
-    CodegenResult key_r = codegen_expr(ctx, ast->list.items[2]);
+    CodegenResult key_r = codegen_non_tail_expr(ctx, ast->list.items[2]);
     LLVMValueRef bkey = codegen_box(ctx, key_r.value, key_r.type);
     if (expect_args == 2) {
         LLVMValueRef new_map = emit_call_2(ctx, op_fn, ptr, raw_map, bkey, op_name);
@@ -7178,7 +7178,7 @@ static CodegenResult codegen_map_op(CodegenContext *ctx, AST *ast,
         return result;
     }
 
-    CodegenResult val_r = codegen_expr(ctx, ast->list.items[3]);
+    CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[3]);
     LLVMValueRef bval = codegen_box(ctx, val_r.value, val_r.type);
     LLVMValueRef new_map = emit_call_3(ctx, op_fn, ptr, raw_map, bkey, bval, op_name);
     result.value = emit_call_1(ctx, get_rt_value_map(ctx), ptr, new_map, "mapval");
@@ -8446,7 +8446,7 @@ static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_typ
             LLVMTypeRef  i64  = LLVMInt64TypeInContext(ctx->context);
             LLVMTypeRef  ptr  = LLVMPointerType(i8, 0);
             LLVMValueRef str_val = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, arr_type), arr_ptr, "str_val");
-            CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
             LLVMValueRef idx = type_is_float(idx_r.type) ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx") : idx_r.value;
             if (LLVMGetTypeKind(LLVMTypeOf(idx)) == LLVMPointerTypeKind)
                 idx = LLVMBuildCall2(ctx->builder,
@@ -8503,7 +8503,7 @@ static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_typ
             if (out_type) *out_type = elem_type;
             LLVMTypeRef elem_llvm = type_to_llvm(ctx, elem_type);
 
-            CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
             LLVMValueRef idx = type_is_float(idx_r.type) ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx") : idx_r.value;
             if (LLVMGetTypeKind(LLVMTypeOf(idx)) == LLVMPointerTypeKind)
                 idx = LLVMBuildCall2(ctx->builder,
@@ -10429,7 +10429,7 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
 
     for (int i = 0; i < argc; i++) {
         if (string_append_call) ctx->string_value_depth++;
-        CodegenResult arg = codegen_expr(ctx, ast->list.items[i + 1]);
+        CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
         if (string_append_call) ctx->string_value_depth--;
         Type *arg_type = arg.type ? arg.type : type_unknown();
 
@@ -12929,7 +12929,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         if (not_entry && not_entry->param_count == 1 && not_entry->params &&
             not_entry->params[0].type &&
             type_is_bool(not_entry->params[0].type)) {
-            CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
             LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
             LLVMValueRef value = arg.value;
             if (LLVMTypeOf(value) != i1) {
@@ -13879,7 +13879,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             for (size_t i = 0; i < ast->array.element_count; i++) {
                 infer_expect_nat_result_literals(ast->array.elements[i],
                                                   element_type);
-                CodegenResult item = codegen_expr(ctx, ast->array.elements[i]);
+                CodegenResult item = codegen_non_tail_expr(ctx, ast->array.elements[i]);
                 if (matrix_slots)
                     matrix_slots[i] = item.type ? item.type : type_unknown();
                 LLVMValueRef boxed = codegen_box(ctx, item.value, item.type);
@@ -13995,7 +13995,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         LLVMTypeRef  conj_ft = LLVMFunctionType(ptr, conj_params, 2, 0);
 
         for (size_t i = 0; i < ast->set.element_count; i++) {
-            CodegenResult elem = codegen_expr(ctx, ast->set.elements[i]);
+            CodegenResult elem = codegen_non_tail_expr(ctx, ast->set.elements[i]);
             LLVMValueRef  boxed = codegen_box(ctx, elem.value, elem.type);
             LLVMValueRef  args[] = {set, boxed};
             set = LLVMBuildCall2(ctx->builder, conj_ft, conj_fn, args, 2, "set");
@@ -14957,7 +14957,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     continue;
                 }
 
-                CodegenResult elem = codegen_expr(ctx, item);
+                CodegenResult elem = codegen_non_tail_expr(ctx, item);
                 LLVMValueRef boxed = codegen_box(ctx, elem.value, elem.type);
                 emit_call_2(ctx, get_rt_list_append(ctx),
                             LLVMVoidTypeInContext(ctx->context),
@@ -15014,7 +15014,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             LLVMTypeRef  i8  = LLVMInt8TypeInContext(ctx->context);
             LLVMTypeRef  i64 = LLVMInt64TypeInContext(ctx->context);
             LLVMValueRef str_val = LLVMBuildGlobalStringPtr(ctx->builder, head->string, "__monad_str_lit");
-            CodegenResult idx_r  = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult idx_r  = codegen_non_tail_expr(ctx, ast->list.items[1]);
             LLVMValueRef idx = type_is_float(idx_r.type)
                 ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx")
                 : idx_r.value;
@@ -15197,7 +15197,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                            vector_type->arr_element_type, true);
             }
             CodegenResult arr_r = codegen_expr(ctx, head);
-            CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
             LLVMTypeRef  i64       = LLVMInt64TypeInContext(ctx->context);
             Type        *elem_type = arr_r.type && arr_r.type->arr_element_type
                                    ? arr_r.type->arr_element_type : type_int();
@@ -15260,7 +15260,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
             // Normal codegen if check passes or index is dynamic
             CodegenResult list_r = codegen_expr(ctx, head);
-            CodegenResult idx_r  = codegen_expr(ctx, idx_ast);
+            CodegenResult idx_r  = codegen_non_tail_expr(ctx, idx_ast);
 
             LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
             LLVMTypeRef i64   = LLVMInt64TypeInContext(ctx->context);
@@ -15275,7 +15275,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
         // Handle (1/4 x) — ratio applied as scaling function: returns (x * numer) / denom
         if (head->type == AST_RATIO && ast->list.count == 2) {
-            CodegenResult arg_r = codegen_expr(ctx, ast->list.items[1]);
+            CodegenResult arg_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
             long long numer = head->ratio.numerator;
             long long denom = head->ratio.denominator;
             if (type_is_float(arg_r.type)) {
@@ -17171,7 +17171,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     }
 
                     for (int i = 0; i < actual_size; i++) {
-                        CodegenResult element = codegen_expr(
+                        CodegenResult element = codegen_non_tail_expr(
                             ctx, value_expr->array.elements[i]);
                         LLVMValueRef cast;
                         if (explicit_type->arr_element_type->kind == TYPE_LAYOUT &&
@@ -17674,7 +17674,7 @@ if (ast->list.count >= 5) {
                 for (int _pi = 0; type_preds[_pi].pred; _pi++) {
                     if (strcmp(head->symbol, type_preds[_pi].pred) != 0) continue;
                     REQUIRE_ARGS(1);
-                    CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                    CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                     LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context), i1 = LLVMInt1TypeInContext(ctx->context), ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                     /* Quantified parameters and abstract collections do not
                      * identify a concrete type. Preserve runtime tag dispatch
@@ -17764,7 +17764,7 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "__is-nil") == 0) {
                 REQUIRE_ARGS(1);
-                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 if (!arg.value)
                     return result;
 
@@ -17806,7 +17806,7 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "nil?") == 0) {
                 REQUIRE_ARGS(1);
-                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 if (!arg.value) return result;
 
                 LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
@@ -18385,7 +18385,7 @@ if (ast->list.count >= 5) {
 
             eval_as_expr_show:;
                 // Expression (not a symbol)
-                CodegenResult arg_result = codegen_expr(ctx, arg);
+                CodegenResult arg_result = codegen_non_tail_expr(ctx, arg);
 
                 /* A typeclass implementation can retain a nominal recovery
                  * type in its lowered environment even though HM has already
@@ -19398,7 +19398,10 @@ if (ast->list.count >= 5) {
                     2,
                     0);
                 for (size_t i = 1; i < ast->list.count; i++) {
-                    CodegenResult item = codegen_expr(ctx, ast->list.items[i]);
+                    /* Elements are operands, even when the completed list is
+                     * returned by a tail branch. An element's conditional
+                     * must merge here rather than return from the function. */
+                    CodegenResult item = codegen_non_tail_expr(ctx, ast->list.items[i]);
                     LLVMValueRef boxed = codegen_box(ctx, item.value, item.type);
                     LLVMValueRef append_args[] = {raw_list, boxed};
                     LLVMBuildCall2(ctx->builder, append_ft, append_fn,
@@ -19428,7 +19431,7 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
 
-                CodegenResult val_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef  boxed  = codegen_box(ctx, val_r.value, val_r.type);
 
                 LLVMValueRef head_thunk_fn   = get_rt_thunk_of_value(ctx);
@@ -19562,7 +19565,7 @@ if (ast->list.count >= 5) {
                 ast->list.count == 2) {
                 Type *arg_type = ast->list.items[1]->inferred_type;
                 if (arg_type && arg_type->kind == TYPE_BOOL) {
-                    CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                    CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                     LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
                     LLVMValueRef value = arg.value;
                     if (LLVMTypeOf(value) != i1) {
@@ -19588,7 +19591,7 @@ if (ast->list.count >= 5) {
                         ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
                         "'pair?' requires 1 argument");
                 }
-                CodegenResult val_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef boxed = codegen_box(ctx, val_r.value, val_r.type);
 
                 LLVMValueRef fn = get_rt_is_pair(ctx);
@@ -19975,7 +19978,7 @@ if (ast->list.count >= 5) {
                     LLVMInt8TypeInContext(ctx->context), 0);
                 codegen_expect_from_sibling(ctx, ast);
                 ctx->string_value_depth++;
-                CodegenResult item = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult item = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 CodegenResult collection =
                     codegen_expr(ctx, ast->list.items[2]);
                 ctx->string_value_depth--;
@@ -20200,7 +20203,7 @@ if (ast->list.count >= 5) {
             // (show-value v) — print any RuntimeValue* with newline
             if (strcmp(head->symbol, "show-value") == 0) {
                 LLVMTypeRef  ptr    = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-                CodegenResult val_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef  fn    = get_rt_print_value_newline(ctx);
                 LLVMTypeRef   ft_args[] = {ptr};
                 LLVMTypeRef   ft    = LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), ft_args, 1, 0);
@@ -20220,7 +20223,7 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef  i32   = LLVMInt32TypeInContext(ctx->context);
                 LLVMTypeRef  i64   = LLVMInt64TypeInContext(ctx->context);
                 LLVMTypeRef  ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-                CodegenResult arg  = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg  = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 if (!arg.value) {
                     CODEGEN_ERROR_AT(
                         ctx, MON_DIAG_INTERNAL_CODEGEN_ADT_TAG_VALUE_NULL,
@@ -20356,7 +20359,7 @@ if (ast->list.count >= 5) {
                 LLVMValueRef target_ptr = codegen_lvalue(ctx, ast->list.items[1], &target_type);
                 if (!target_ptr) return result;
 
-                CodegenResult val_r = codegen_expr(ctx, ast->list.items[2]);
+                CodegenResult val_r = codegen_non_tail_expr(ctx, ast->list.items[2]);
                 LLVMValueRef stored = val_r.value;
                 if (target_type && target_type->kind == TYPE_UNKNOWN &&
                     val_r.type && val_r.type->kind != TYPE_UNKNOWN)
@@ -20947,7 +20950,7 @@ if (ast->list.count >= 5) {
                     CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
                                      "'not' requires 1 argument");
                 }
-                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef truth = codegen_truthy_value(
                     ctx, arg, "not_truthy");
                 result.value = LLVMBuildNot(ctx->builder, truth, "not");
@@ -21698,7 +21701,7 @@ if (ast->list.count >= 5) {
 
                 if (ast->list.count == 2) {
                     /* (set collection) — convert list or array */
-                    CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                    CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                     if (arg.type && (arg.type->kind == TYPE_LIST ||
                                      arg.type->kind == TYPE_COLL)) {
                         LLVMValueRef list_value = arg.value;
@@ -21761,7 +21764,7 @@ if (ast->list.count >= 5) {
                     LLVMTypeRef  cp[]    = {ptr, ptr};
                     LLVMTypeRef  cft     = LLVMFunctionType(ptr, cp, 2, 0);
                     for (size_t i = 1; i < ast->list.count; i++) {
-                        CodegenResult elem = codegen_expr(ctx, ast->list.items[i]);
+                        CodegenResult elem = codegen_non_tail_expr(ctx, ast->list.items[i]);
                         LLVMValueRef  boxed = codegen_box(ctx, elem.value, elem.type);
                         LLVMValueRef  ca[]  = {set, boxed};
                         set = LLVMBuildCall2(ctx->builder, cft, conj_fn, ca, 2, "set");
@@ -21794,7 +21797,7 @@ if (ast->list.count >= 5) {
                         "'Set?' requires 1 argument");
                 }
                 LLVMTypeRef  i1     = LLVMInt1TypeInContext(ctx->context);
-                CodegenResult arg   = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg   = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 if (arg.type && arg.type->kind == TYPE_SET) {
                     result.value = LLVMConstInt(i1, 1, 0);
                 } else {
@@ -21830,7 +21833,7 @@ if (ast->list.count >= 5) {
                         "'collection?' requires 1 argument");
                 }
                 LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
-                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 if (arg.type && (arg.type->kind == TYPE_LIST ||
                                  arg.type->kind == TYPE_SET  ||
                                  arg.type->kind == TYPE_ARR  ||
@@ -21858,7 +21861,7 @@ if (ast->list.count >= 5) {
                 REQUIRE_ARGS(2);
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 CodegenResult map_r = codegen_expr(ctx, ast->list.items[1]);
-                CodegenResult key_r = codegen_expr(ctx, ast->list.items[2]);
+                CodegenResult key_r = codegen_non_tail_expr(ctx, ast->list.items[2]);
                 LLVMValueRef raw_map = map_r.value;
                 if (map_r.type && map_r.type->kind == TYPE_MAP)
                     raw_map = emit_call_1(ctx, get_rt_unbox_map(ctx), ptr, raw_map, "rawmap");
@@ -21920,7 +21923,7 @@ if (ast->list.count >= 5) {
                         "'Map?' requires 1 argument");
                 }
                 LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
-                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 result.value = (arg.type && arg.type->kind == TYPE_MAP)
                     ? LLVMConstInt(i1, 1, 0)
                     : LLVMConstInt(i1, 0, 0);
@@ -21940,7 +21943,7 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef  i32    = LLVMInt32TypeInContext(ctx->context);
                 LLVMTypeRef  i1     = LLVMInt1TypeInContext(ctx->context);
                 CodegenResult col_r = codegen_expr(ctx, ast->list.items[1]);
-                CodegenResult key_r = codegen_expr(ctx, ast->list.items[2]);
+                CodegenResult key_r = codegen_non_tail_expr(ctx, ast->list.items[2]);
                 LLVMValueRef  raw   = col_r.value;
 
                 /* String contains?: use strstr */
@@ -24211,7 +24214,7 @@ if (ast->list.count >= 5) {
                 LLVMValueRef str_val = LLVMBuildLoad2(ctx->builder,
                                            type_to_llvm(ctx, entry->type),
                                            entry->value, head->symbol);
-                CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef idx = type_is_float(idx_r.type)
                     ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx")
                     : idx_r.value;
@@ -24304,7 +24307,7 @@ if (ast->list.count >= 5) {
                         arr_val, "arr_data_ptr");
                 }
 
-                CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef  idx   = type_is_float(idx_r.type)
                     ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx")
                     : idx_r.value;
@@ -24441,7 +24444,7 @@ if (ast->list.count >= 5) {
                 LLVMValueRef ub_args[] = {set_val};
                 LLVMValueRef raw_set = LLVMBuildCall2(ctx->builder, ub_ft, ub_fn, ub_args, 1, "rawset");
 
-                CodegenResult key_r  = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult key_r  = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef  boxed  = codegen_box(ctx, key_r.value, key_r.type);
 
                 LLVMValueRef  get_fn  = get_rt_set_get(ctx);
@@ -24471,7 +24474,7 @@ if (ast->list.count >= 5) {
                 LLVMValueRef ub_a[]  = {map_val};
                 LLVMValueRef raw_map = LLVMBuildCall2(ctx->builder, ub_ft, ub_fn, ub_a, 1, "rawmap");
 
-                CodegenResult key_r  = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult key_r  = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef  bkey   = codegen_box(ctx, key_r.value, key_r.type);
 
                 LLVMValueRef default_val;
@@ -24504,7 +24507,7 @@ if (ast->list.count >= 5) {
                 LLVMValueRef coll_val = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, entry->type), entry->value, head->symbol);
 
                 // Unbox the collection value to a raw list pointer
-                CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef idx = type_is_float(idx_r.type)
                     ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx")
                     : idx_r.value;
@@ -24672,7 +24675,7 @@ if (ast->list.count >= 5) {
                         LLVMTypeRef arr_t2   = LLVMArrayType(ptr, n_args ? n_args : 1);
                         LLVMValueRef arr_ptr2 = LLVMBuildAlloca(ctx->builder, arr_t2, "direct_args");
                         for (int i = 0; i < n_args; i++) {
-                            CodegenResult ar  = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult ar  = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef  bv  = codegen_box(ctx, ar.value, ar.type);
                             LLVMValueRef  zero   = LLVMConstInt(i32, 0, 0);
                             LLVMValueRef  idx    = LLVMConstInt(i32, i, 0);
@@ -24749,7 +24752,7 @@ if (ast->list.count >= 5) {
                     bool saved_tail = ctx->tail_position;
                     ctx->tail_position = false;
                     for (int i = 0; i < n_args; i++) {
-                        CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                        CodegenResult ar = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                         boxed_args[i] = codegen_box(ctx, ar.value, ar.type);
                     }
                     ctx->tail_position = saved_tail;
@@ -24862,7 +24865,7 @@ if (ast->list.count >= 5) {
                                                    entry->value, head->symbol);
                 if (LLVMTypeOf(base) != ptr)
                     base = LLVMBuildIntToPtr(ctx->builder, base, ptr, "ptr_cast");
-                CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef idx = idx_r.value;
                 if (LLVMTypeOf(idx) != i64)
                     idx = LLVMBuildZExt(ctx->builder, idx, i64, "idx64");
@@ -24921,7 +24924,7 @@ if (ast->list.count >= 5) {
                         bool saved_tail = ctx->tail_position;
                         ctx->tail_position = false;
                         for (int i = 0; i < n_args; i++) {
-                            CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult ar = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             boxed_args[i] = codegen_box(ctx, ar.value, ar.type);
                         }
                         ctx->tail_position = saved_tail;
@@ -25110,7 +25113,7 @@ if (ast->list.count >= 5) {
                             type_free(arg_ast->inferred_type);
                         arg_ast->inferred_type = type_clone(expected);
                     }
-                    CodegenResult ar = codegen_expr(ctx, arg_ast);
+                    CodegenResult ar = codegen_non_tail_expr(ctx, arg_ast);
                     LLVMValueRef  av = ar.value;
                     LLVMTypeRef   want = param_types[i];
                     /* Constructor calls use a direct path, but their fields
@@ -25538,7 +25541,7 @@ if (ast->list.count >= 5) {
                     for (int i = 0; i < declared_params; ++i) {
                         LLVMValueRef boxed;
                         if ((size_t)i < arg_count) {
-                            CodegenResult arg = codegen_expr(
+                            CodegenResult arg = codegen_non_tail_expr(
                                 ctx, ast->list.items[i + 1]);
                             boxed = codegen_box(ctx, arg.value, arg.type);
                         } else {
@@ -25671,7 +25674,7 @@ if (ast->list.count >= 5) {
                     LLVMTypeRef       arr_t     = LLVMArrayType(ptr_t, remaining);
                     LLVMValueRef      arr_ptr   = LLVMBuildAlloca(ctx->builder, arr_t, "curry_args");
                     for (int i = 0; i < remaining; i++) {
-                        CodegenResult ar        = codegen_expr(ctx, ast->list.items[declared_params + i + 1]);
+                        CodegenResult ar        = codegen_non_tail_expr(ctx, ast->list.items[declared_params + i + 1]);
                         LLVMValueRef  bv        = codegen_box(ctx, ar.value, ar.type);
                         LLVMValueRef  zero      = LLVMConstInt(i32, 0, 0);
                         LLVMValueRef  idx       = LLVMConstInt(i32, i, 0);
@@ -25845,7 +25848,7 @@ if (ast->list.count >= 5) {
                     LLVMTypeRef       arr_t   = LLVMArrayType(ptr_t, supplied ? supplied : 1);
                     LLVMValueRef      env_arr = LLVMBuildAlloca(ctx->builder, arr_t, "curry_env");
                     for (int i = 0; i < supplied; i++) {
-                        CodegenResult ar      = codegen_expr(ctx, ast->list.items[i + 1]);
+                        CodegenResult ar      = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                         LLVMValueRef  bv      = codegen_box(ctx, ar.value, ar.type);
                         LLVMValueRef  zero    = LLVMConstInt(i32, 0, 0);
                         LLVMValueRef  idx     = LLVMConstInt(i32, i, 0);
@@ -26118,7 +26121,7 @@ if (ast->list.count >= 5) {
                         LLVMValueRef *args = malloc(sizeof(*args) *
                             (declared_params ? declared_params : 1));
                         for (int i = 0; i < declared_params; ++i) {
-                            CodegenResult arg = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult arg = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             args[i] = emit_type_cast(ctx, arg.value,
                                 LLVMTypeOf(LLVMGetParam(native, i)));
                         }
@@ -26308,7 +26311,7 @@ if (ast->list.count >= 5) {
                             malloc_fn, &arr_size, 1, "host_rest_args");
                         LLVMValueRef zero = LLVMConstInt(i32, 0, 0);
                         for (size_t i = 0; i < host_count; ++i) {
-                            CodegenResult ar = codegen_expr(
+                            CodegenResult ar = codegen_non_tail_expr(
                                 ctx, ast->list.items[i + 1]);
                             LLVMValueRef boxed = codegen_box(ctx, ar.value, ar.type);
                             LLVMValueRef index = LLVMConstInt(i32, (unsigned)i, 0);
@@ -26394,7 +26397,7 @@ if (ast->list.count >= 5) {
                         LLVMTypeRef       arr_t                           = LLVMArrayType(ptr_t, declared_params ? declared_params : 1);
                         LLVMValueRef      arr_ptr                         = LLVMBuildAlloca(ctx->builder, arr_t, "rec_args");
                         for (int i = 0; i < declared_params; i++) {
-                            CodegenResult ar                              = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult ar                              = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef  bv                              = codegen_box_closure_argument(
                                 ctx, ast->list.items[i + 1], ar,
                                 entry->params[i].type);
@@ -26484,7 +26487,7 @@ if (ast->list.count >= 5) {
                             LLVMValueRef      arr_ptr = LLVMBuildCall2(ctx->builder,
                                 LLVMFunctionType(ptr_t, &i64_t, 1, 0), malloc_fn, &arr_size, 1, "clo_args_heap");
                             for (int i = 0; i < declared_params; i++) {
-                                CodegenResult ar      = codegen_expr(ctx, ast->list.items[i + 1]);
+                                CodegenResult ar      = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                                 LLVMValueRef  bv      = codegen_box_closure_argument(
                                     ctx, ast->list.items[i + 1], ar,
                                     entry->params[i].type);
@@ -26555,7 +26558,7 @@ if (ast->list.count >= 5) {
                         LLVMFunctionType(ptr_t, &i64_t, 1, 0), malloc_fn, &arr_size, 1, "clo_args_heap");
                     LLVMValueRef      arr_ptr     = arr_ptr_raw;
                     for (int i = 0; i < declared_params; i++) {
-                        CodegenResult ar          = codegen_expr(ctx, ast->list.items[i + 1]);
+                        CodegenResult ar          = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                         LLVMValueRef  bv          = codegen_box_closure_argument(
                             ctx, ast->list.items[i + 1], ar,
                             entry->params[i].type);
@@ -26634,7 +26637,7 @@ if (ast->list.count >= 5) {
                         // wrapping it. This handles (my-sum xs) where xs is the
                         // tail of a previous rest param.
                         if (ast->list.count == (size_t)(i + 2)) {
-                            CodegenResult only                 = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult only                 = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             if (only.type && (only.type->kind == TYPE_LIST ||
                                               only.type->kind == TYPE_UNKNOWN)) {
                                 // Already a list (or opaque ptr) — pass directly
@@ -27893,7 +27896,7 @@ if (ast->list.count >= 5) {
                         LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 64, 0),
                         "str_buf");
 
-                    CodegenResult arg_result = codegen_expr(ctx, arg);
+                    CodegenResult arg_result = codegen_non_tail_expr(ctx, arg);
                     Type *at = arg_result.type;
 
                     /* A dynamic Lisp argument is already a RuntimeValue*.
@@ -28118,7 +28121,7 @@ if (ast->list.count >= 5) {
                 }
 
                 // For all other casts: codegen the argument first
-                CodegenResult arg_result = codegen_expr(ctx, arg);
+                CodegenResult arg_result = codegen_non_tail_expr(ctx, arg);
                 Type *at = arg_result.type;
                 LLVMValueRef av = arg_result.value;
 
@@ -28188,7 +28191,7 @@ if (ast->list.count >= 5) {
                             "Ratio cast expects exactly one argument");
                     }
 
-                    CodegenResult arg_result = codegen_expr(ctx, ast->list.items[1]);
+                    CodegenResult arg_result = codegen_non_tail_expr(ctx, ast->list.items[1]);
 
                     // Convert to ratio
                     if (arg_result.type && arg_result.type->kind == TYPE_RATIO) {
@@ -28488,7 +28491,7 @@ if (ast->list.count >= 5) {
                     } else if (arg_count == lay->layout_field_count) {
                         // Positional: (Point 3.0 4.0)
                         for (int i = 0; i < arg_count; i++) {
-                            CodegenResult fv = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult fv = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef zero    = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 0, 0);
                             LLVMValueRef fidx    = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), i, 0);
                             LLVMValueRef indices[] = {zero, fidx};
@@ -28548,7 +28551,7 @@ if (ast->list.count >= 5) {
                                     kw, "unknown field ':%s' in layout '%s'",
                                     kw->keyword, head->symbol);
                             }
-                            CodegenResult fv     = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult fv     = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef zero    = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 0, 0);
                             LLVMValueRef fidx    = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), field_idx, 0);
                             LLVMValueRef indices[] = {zero, fidx};
@@ -28618,7 +28621,7 @@ if (ast->list.count >= 5) {
                             call_types[0] = ptr_t;
                             /* remaining args from call site */
                             for (int i = 0; i < n_explicit; i++) {
-                                CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                                CodegenResult ar = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                                 Type *pt = (i + 1 < meth_e->param_count) ? meth_e->params[i + 1].type : NULL;
                                 LLVMValueRef cv = ar.value;
                                 LLVMTypeRef  et = pt ? type_to_llvm(ctx, pt) : LLVMTypeOf(cv);
@@ -28667,7 +28670,7 @@ if (ast->list.count >= 5) {
                         LLVMValueRef slot0   = LLVMBuildGEP2(ctx->builder, arr_t, arr_ptr, idxs0, 2, "slot0");
                         LLVMBuildStore(ctx->builder, self_boxed, slot0);
                         for (int i = 0; i < n_explicit; i++) {
-                            CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult ar = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef  bv = codegen_box(ctx, ar.value, ar.type);
                             LLVMValueRef  ix = LLVMConstInt(i32, i + 1, 0);
                             LLVMValueRef  idxs[] = {LLVMConstInt(i32, 0, 0), ix};
@@ -28694,7 +28697,7 @@ if (ast->list.count >= 5) {
 
                     // 1. Array Indexing: (font.chars i)
                     if (dot_type && dot_type->kind == TYPE_ARR && ast->list.count == 2) {
-                        CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                        CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                         LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
                         LLVMValueRef idx = type_is_float(idx_r.type) ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx") : idx_r.value;
                         if (LLVMTypeOf(idx) != i64) idx = LLVMBuildZExt(ctx->builder, idx, i64, "idx64");
@@ -28724,7 +28727,7 @@ if (ast->list.count >= 5) {
 
                     // 2. String Indexing: (layout.str i)
                     if (dot_type && dot_type->kind == TYPE_STRING && ast->list.count == 2) {
-                        CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                        CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                         LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
                         LLVMTypeRef i8  = LLVMInt8TypeInContext(ctx->context);
                         LLVMValueRef idx = type_is_float(idx_r.type) ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx") : idx_r.value;
@@ -28744,7 +28747,7 @@ if (ast->list.count >= 5) {
                         LLVMTypeRef arr_t = LLVMArrayType(ptr, n_args ? n_args : 1);
                         LLVMValueRef arr_ptr = LLVMBuildAlloca(ctx->builder, arr_t, "call_args");
                         for (int i = 0; i < n_args; i++) {
-                            CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                            CodegenResult ar = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef bv = codegen_box(ctx, ar.value, ar.type);
                             LLVMValueRef zero = LLVMConstInt(i32, 0, 0);
                             LLVMValueRef a_idx = LLVMConstInt(i32, i, 0);
@@ -29061,7 +29064,7 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef i64   = LLVMInt64TypeInContext(ctx->context);
 
                 // Unbox the collection value to a raw list pointer
-                CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult idx_r = codegen_non_tail_expr(ctx, ast->list.items[1]);
                 LLVMValueRef idx = type_is_float(idx_r.type)
                     ? LLVMBuildFPToSI(ctx->builder, idx_r.value, i64, "idx")
                     : idx_r.value;
@@ -29137,7 +29140,7 @@ if (ast->list.count >= 5) {
             LLVMTypeRef  arr_t   = LLVMArrayType(ptr_t, n_args ? n_args : 1);
             LLVMValueRef arr_ptr = LLVMBuildAlloca(ctx->builder, arr_t, "call_args");
             for (int i = 0; i < n_args; i++) {
-                CodegenResult ar  = codegen_expr(ctx, ast->list.items[i + 1]);
+                CodegenResult ar  = codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                 LLVMValueRef  bv  = codegen_box(ctx, ar.value, ar.type);
                 LLVMValueRef  zero   = LLVMConstInt(i32, 0, 0);
                 LLVMValueRef  idx    = LLVMConstInt(i32, i, 0);
@@ -29202,7 +29205,7 @@ if (ast->list.count >= 5) {
                     LLVMValueRef raw = emit_call_0(
                         ctx, get_rt_list_new(ctx), ptr_t, "rest_list");
                     while (arg_index < arg_count) {
-                        CodegenResult item = codegen_expr(
+                        CodegenResult item = codegen_non_tail_expr(
                             ctx, ast->list.items[arg_index + 1]);
                         LLVMValueRef boxed = codegen_box(
                             ctx, item.value, item.type);

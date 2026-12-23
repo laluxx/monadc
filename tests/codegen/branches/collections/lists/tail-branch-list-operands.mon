@@ -1,0 +1,34 @@
+:TEST-ID tests.codegen.tail-branch-list-operands
+:TEST-TIER regression
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A conditional in a list element must not return before the enclosing tail list is constructed.
+:TEST-EXPECT compile, run
+
+(module Main)
+
+(define (nested-list flag index)
+  (if flag
+      (list True (list (if (< index 0) (list "new") (list "old")) (list)))
+      (list False (list (list) (list)))))
+
+(assert-eq (nested-list True -1)
+           (list True (list (list "new") (list)))
+           "nested conditional preserves outer result")
+(assert-eq (nested-list True 0)
+           (list True (list (list "old") (list)))
+           "both element branches merge")
+(assert-eq (nested-list False 0)
+           (list False (list (list) (list)))
+           "outer false branch")
+
+
+(define (add-one [value : Int] -> Int) (+ value 1))
+
+
+(define (conditional-call flag)
+  (if flag
+      (add-one (if flag 41 0))
+      (add-one (if flag 0 9))))
+
+(assert-eq (conditional-call True) 42 "conditional argument reaches callee")
+(assert-eq (conditional-call False) 10 "false branch argument reaches callee")
