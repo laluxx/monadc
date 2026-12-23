@@ -13,6 +13,7 @@
 |   expression := decimal | '-' decimal | identifier
 |               | identifier '(' expressions-separated-by-comma ')'
 |               | 'if' comparison 'then' expression 'else' expression
+|               | 'let' identifier '=' expression 'in' expression
 |   comparison := ('less' | 'equal') '(' expression ',' expression ')'
 |
 | A function application is first-order. No parser action creates a
@@ -154,9 +155,11 @@ parse-expression (S fuel) (Token MinusToken leading ∷
 parse-expression (S fuel) (Token MinusToken span ∷ _) =
   Left (UnexpectedToken span "signed decimal literal")
 parse-expression (S fuel) (Token (WordToken name) span ∷ rest) =
-  if primStringEquality name "if"
-  then parse-conditional fuel span rest
-  else parse-name-expression fuel name span rest
+  (if (primStringEquality name "if")
+      (parse-conditional fuel span rest)
+      (if (primStringEquality name "let")
+          (parse-let fuel span rest)
+          (parse-name-expression fuel name span rest)))
 parse-expression (S fuel) (token ∷ _) =
   Left (UnexpectedToken (token-span token) "expression")
 parse-expression (S fuel) [] =
@@ -208,6 +211,31 @@ parse-conditional fuel start tokens =
                         alternative (Between (span-start start)
                           (span-end (expression-span alternative))))
                       remaining)
+
+parse-let : Nat → TextSpan → List TextToken →
+            Either TextFrontendError ParsedExpression
+parse-let fuel start tokens =
+  read-word tokens "name bound by let"
+    | Left error = Left error
+    | Right (WordRead name _ afterName) =
+        expect-punctuation Equals "=" afterName
+          | Left error = Left error
+          | Right afterEquals =
+              parse-expression fuel afterEquals
+                | Left error = Left error
+                | Right (ExpressionRead value afterValue) =
+                    parse-let-body fuel start name value afterValue
+
+parse-let-body : Nat → TextSpan → String → TextExpression →
+                 List TextToken → Either TextFrontendError ParsedExpression
+parse-let-body fuel start name value tokens =
+  parse-keyword-expression fuel "in" tokens
+    | Left error = Left error
+    | Right (ExpressionRead body remaining) =
+        Right (ExpressionRead
+          (LetExpression name value body
+            (Between (span-start start) (span-end (expression-span body))))
+          remaining)
 
 parse-keyword-expression : Nat → String → List TextToken →
                            Either TextFrontendError ParsedExpression

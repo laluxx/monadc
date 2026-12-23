@@ -100,6 +100,8 @@ data TextExpression :: Set
                     TextExpression
   ConditionalExpression : Operation → List TextExpression → TextExpression →
                           TextExpression → TextSpan → TextExpression
+  LetExpression : String → TextExpression → TextExpression → TextSpan →
+                  TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
@@ -107,6 +109,7 @@ expression-span (VariableExpression _ span) = span
 expression-span (PrimitiveExpression _ _ span) = span
 expression-span (ApplyExpression _ _ span) = span
 expression-span (ConditionalExpression _ _ _ _ span) = span
+expression-span (LetExpression _ _ _ span) = span
 
 
 data TextDefinition :: Set
