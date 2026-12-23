@@ -12,10 +12,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
+#if !defined(_WIN32)
 #include <elf.h>
 #endif
 
@@ -201,13 +198,7 @@ static bool publish_object(const char *output_path, mode_t mode,
         if (fclose(out) != 0) good = false;
     }
     good = good && monad_object_verify(temporary);
-#if defined(_WIN32)
-    /* rename() refuses to replace an existing file on Windows. */
-    good = good && MoveFileExA(temporary, output_path,
-                               MOVEFILE_REPLACE_EXISTING);
-#else
-    good = good && rename(temporary, output_path) == 0;
-#endif
+    good = good && monad_replace_file(temporary, output_path) == 0;
     if (!good) unlink(temporary);
     free(temporary);
     return good;

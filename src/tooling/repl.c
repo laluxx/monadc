@@ -4840,8 +4840,11 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
                         "could not allocate temporary module search path");
   }
   if (ok) {
-    snprintf(search, search_size, old_path && *old_path ? "%s:%s" : "%s",
-             directory, old_path);
+    if (old_path && *old_path)
+      snprintf(search, search_size, "%s%c%s", directory, MONAD_PATH_SEPARATOR,
+               old_path);
+    else
+      snprintf(search, search_size, "%s", directory);
     setenv("MONAD_MODULE_PATH", search, 1);
     size_t import_size = strlen(module_name) + 9;
     char *import_source = malloc(import_size);

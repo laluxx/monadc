@@ -17,6 +17,7 @@
 #include <unistd.h>
 #endif
 #include "arena.h"
+#include "compat.h"
 #include "compiler_diagnostic.h"
 #include "embed/include/monad/process.h"
 #include "runtime.h"
@@ -165,7 +166,7 @@ int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
     if (status == 0 && fflush(file) != 0) status = process_io_error();
     if (status == 0 && fchmod(descriptor, 0755) != 0) status = process_io_error();
     if (fclose(file) != 0 && status == 0) status = process_io_error();
-    if (status == 0 && rename(temporary, path) != 0) status = process_io_error();
+    if (status == 0 && monad_replace_file(temporary, path) != 0) status = process_io_error();
   }
   if (status != 0) unlink(temporary);
   free(temporary);
