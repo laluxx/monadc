@@ -1,0 +1,40 @@
+:TEST-ID tests.codegen.collections.lists.prepend-foreign-list
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Prepending to a list that came straight from a foreign function must keep its elements.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/collections/lists/prepend-foreign-list
+:TEST-MENU-PATH codegen/branches/collections/lists/prepend-foreign-list
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 YWJjZAp4eQphCmFiY2QK
+
+module Main []
+
+import Builtin.Nat
+import Builtin.Char
+import Builtin.List
+import Builtin.String
+
+
+data Moved :: Set
+  Move : List Char → List Char → Moved
+
+
+| The front is still the bare list that primStringToList returned.
+advance : List Char → List Char → Moved
+advance front [] = Move front []
+advance front (c ∷ rest) = Move (c ∷ front) rest
+
+
+front-text : Moved → String
+front-text (Move front _) = primStringFromList front
+
+rest-text : Moved → String
+rest-text (Move _ rest) = primStringFromList rest
+
+
+show (front-text (advance (primStringToList "bcd") (primStringToList "axy")))
+show (rest-text (advance (primStringToList "bcd") (primStringToList "axy")))
+show (front-text (advance (primStringToList "") (primStringToList "a")))
+show (primStringFromList (primStringToList "ab" ++ primStringToList "cd"))

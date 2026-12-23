@@ -1,0 +1,15 @@
+:TEST-ID tests.codegen.collections.lists.monoid-identity
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Folding lists with the monoid identity must not add an element or read the identity as a list.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/collections/lists/monoid-identity
+:TEST-MENU-PATH codegen/branches/collections/lists/monoid-identity
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 KDEgMiAzKQo=
+
+import Data.Semigroup
+
+
+show (mconcat (list (list 1) (list 2 3)))

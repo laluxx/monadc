@@ -1,0 +1,255 @@
+;;; Layout.mon --- Indentation and brackets as one tree
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader layout wisp lossless
+
+;;; Commentary:
+
+| Layout arranges lexemes; it never adds, drops or reorders one:
+|
+|     flatten (arrange ls) = ls        for every ls
+|
+| There are two ways to nest and they are the same tree. A `Group` holds
+| what stands between brackets. A `Line` holds the trees written on one
+| line, then the lines indented further than its own first lexeme. The
+| content of a group is again a list of lines, so indentation means the same
+| thing inside brackets and outside.
+|
+| S-expressions ignore the lines and read the groups; Wisp and equations
+| read both. Neither needs to rewrite the text into the other first.
+|
+| Every tree owns the trivia before its lexemes, which is what makes the
+| equation above hold for comments and blank lines too. A bracket without a
+| partner stays where it is: a missing close leaves an empty place in its
+| group, and a stray one becomes an ordinary leaf. So `arrange` is total,
+| like `scan`.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Scan
+
+module Compiler.Reader.Layout where
+
+
+;;; I. Lexemes in place
+
+| The trivia before a lexeme, whether it is the first on its line, its line
+| and column counted from one, and the lexeme.
+data Placed :: Set
+  Place : List Lexeme → Bool → Nat → Nat → Lexeme → Placed
+
+placed-line : Placed → Nat
+placed-line (Place _ _ line _ _) = line
+
+placed-lexeme : Placed → Lexeme
+placed-lexeme (Place _ _ _ _ lexeme) = lexeme
+
+placed-kind : Placed → LexemeKind
+placed-kind placed = lexeme-kind (placed-lexeme placed)
+
+placed-column : Placed → Nat
+placed-column (Place _ _ _ column _) = column
+
+starts-line? : Placed → Bool
+starts-line? (Place _ first _ _ _) = first
+
+| The placed lexemes, and the trivia after the last one.
+data Placement :: Set
+  Placements : List Placed → List Lexeme → Placement
+
+data Cursor :: Set
+  Here : Nat → Nat → Cursor
+
+advance : Cursor → List Char → Cursor
+advance cursor [] = cursor
+advance (Here line column) (c ∷ rest) =
+  if line-feed? (scalar c)
+  then advance (Here (S line) 1) rest
+  else advance (Here line (S column)) rest
+
+place : List Lexeme → Placement
+place lexemes = place-onto [] [] True (Here 1 1) lexemes
+
+place-onto : List Placed → List Lexeme → Bool → Cursor → List Lexeme → Placement
+place-onto done trivia _ _ [] =
+  Placements (reverse-bootstrap-list done) (reverse-bootstrap-list trivia)
+place-onto done trivia first cursor (lexeme ∷ rest) =
+  if trivia-kind? (lexeme-kind lexeme)
+  then place-onto done (lexeme ∷ trivia)
+    (first or line-break? lexeme)
+    (advance cursor (primStringToList (lexeme-text lexeme))) rest
+  else place-onto ((placed-at trivia first cursor lexeme) ∷ done) [] False
+    (advance cursor (primStringToList (lexeme-text lexeme))) rest
+
+placed-at : List Lexeme → Bool → Cursor → Lexeme → Placed
+placed-at trivia first (Here line column) lexeme =
+  Place (reverse-bootstrap-list trivia) first line column lexeme
+
+| A comment may hold line feeds, but only a newline or the header block
+| ends the line that code stands on.
+line-break? : Lexeme → Bool
+line-break? (Lex Newline _) = True
+line-break? (Lex Comment text) = ends-with-line-feed? (primStringToList text)
+line-break? _ = False
+
+ends-with-line-feed? : List Char → Bool
+ends-with-line-feed? [] = False
+ends-with-line-feed? (c ∷ []) = line-feed? (scalar c)
+ends-with-line-feed? (_ ∷ rest) = ends-with-line-feed? rest
+
+
+;;; II. Trees
+
+| A group's last field is its closing bracket, or nothing. A line's column
+| is that of its first lexeme.
+data Tree :: Set
+  Leaf : Placed → Tree
+  Group : Placed → List Tree → List Placed → Tree
+  Line : Nat → List Tree → List Tree → Tree
+
+data Arranged :: Set
+  Arrange : List Tree → List Placed → Arranged
+
+| Read lines until the text ends, a closing bracket appears, or a line
+| starts at or left of `margin`.
+arrange-lines : Nat → List Tree → List Placed → Arranged
+arrange-lines _ done [] = Arrange (reverse-bootstrap-list done) []
+arrange-lines margin done (placed ∷ rest) =
+  if closes? placed or nat-leq? (placed-column placed) margin
+  then Arrange (reverse-bootstrap-list done) (placed ∷ rest)
+  else arranged-line margin done (placed-column placed)
+    (arrange-items [] (placed ∷ rest) True)
+
+arranged-line : Nat → List Tree → Nat → Arranged → Arranged
+arranged-line margin done column (Arrange items rest) =
+  finished-line margin done column items (arrange-lines column [] rest)
+
+finished-line : Nat → List Tree → Nat → List Tree → Arranged → Arranged
+finished-line margin done column items (Arrange inner rest) =
+  arrange-lines margin ((Line column items inner) ∷ done) rest
+
+| The trees of one line. Only its first lexeme may start a physical line.
+arrange-items : List Tree → List Placed → Bool → Arranged
+arrange-items done [] _ = Arrange (reverse-bootstrap-list done) []
+arrange-items done (placed ∷ rest) first =
+  (if (ends-items? placed first)
+      (Arrange (reverse-bootstrap-list done) (placed ∷ rest))
+      (arrange-item done placed rest))
+
+ends-items? : Placed → Bool → Bool
+ends-items? placed first =
+  (or (closes? placed) (and (starts-line? placed) (not first)))
+
+arrange-item : List Tree → Placed → List Placed → Arranged
+arrange-item done placed rest =
+  (if (opens? placed)
+      (arranged-group done placed (arrange-lines 0 [] rest))
+      (arrange-items (add-tree (Leaf placed) done) rest False))
+
+add-tree : Tree → List Tree → List Tree
+add-tree tree done = tree ∷ done
+
+arranged-group : List Tree → Placed → Arranged → Arranged
+arranged-group done bracket (Arrange inner []) =
+  Arrange (reverse-bootstrap-list ((Group bracket inner []) ∷ done)) []
+arranged-group done bracket (Arrange inner (close ∷ rest)) =
+  arrange-items (add-tree (Group bracket inner [close]) done) rest False
+
+opens? : Placed → Bool
+opens? placed = opening-kind? (placed-kind placed)
+
+opening-kind? : LexemeKind → Bool
+opening-kind? Opening = True
+opening-kind? _ = False
+
+closes? : Placed → Bool
+closes? placed = closing-kind? (placed-kind placed)
+
+closing-kind? : LexemeKind → Bool
+closing-kind? Closing = True
+closing-kind? _ = False
+
+| At the top a closing bracket has nothing to close. It becomes a line of
+| its own and reading goes on after it.
+arrange : List Placed → List Tree
+arrange placed = arrange-top [] (arrange-lines 0 [] placed)
+
+arrange-top : List Tree → Arranged → List Tree
+arrange-top done (Arrange lines []) =
+  reverse-bootstrap-list (reverse-bootstrap-onto lines done)
+arrange-top done (Arrange lines (stray ∷ rest)) =
+  arrange-top
+    ((Line (placed-column stray) [(Leaf stray)] []) ∷ (reverse-bootstrap-onto lines done))
+    (arrange-lines 0 [] rest)
+
+
+;;; III. Brackets
+
+| The text of a lexeme, without the trivia before it.
+word : Placed → String
+word placed = lexeme-text (placed-lexeme placed)
+
+| The first bracket without its partner, given the open ones, innermost
+| first. A tree keeps such a bracket, so only this says that it is a fault.
+unpaired : List Placed → List Placed → Maybe Placed
+unpaired [] [] = Nothing
+unpaired (open-one ∷ _) [] = Just open-one
+unpaired open-ones (placed ∷ rest) =
+  (if (opens? placed)
+      (unpaired (placed ∷ open-ones) rest)
+      (if (closes? placed)
+          (unpaired-close open-ones placed rest)
+          (unpaired open-ones rest)))
+
+unpaired-close : List Placed → Placed → List Placed → Maybe Placed
+unpaired-close [] close _ = Just close
+unpaired-close (open-one ∷ outer) close rest =
+  (if (partners? (word open-one) (word close)) (unpaired outer rest) (Just close))
+
+| `#{` and `#(` end as `{` and `(` do.
+partners? : String → String → Bool
+partners? left right =
+  if primStringEquality right ")" then either-word? left "(" "#("
+  else if primStringEquality right "]" then either-word? left "[" "#["
+  else if primStringEquality right "}" then either-word? left "{" "#{"
+  else False
+
+either-word? : String → String → String → Bool
+either-word? text one other =
+  (or (primStringEquality text one) (primStringEquality text other))
+
+
+;;; IV. Back to lexemes
+
+flatten : List Tree → List Placed
+flatten trees = reverse-bootstrap-list (flatten-onto [] trees)
+
+| The result is reversed, so the work is linear in the size of the tree.
+flatten-onto : List Placed → List Tree → List Placed
+flatten-onto done [] = done
+flatten-onto done (tree ∷ rest) = flatten-onto (flatten-tree done tree) rest
+
+flatten-tree : List Placed → Tree → List Placed
+flatten-tree done (Leaf placed) = placed ∷ done
+flatten-tree done (Group bracket inner close) =
+  reverse-bootstrap-onto close (flatten-onto (bracket ∷ done) inner)
+flatten-tree done (Line _ items inner) =
+  flatten-onto (flatten-onto done items) inner
+
+unplace : List Placed → List Lexeme → List Lexeme
+unplace placed trailing =
+  unplace-onto (reverse-bootstrap-list placed) trailing
+
+unplace-onto : List Placed → List Lexeme → List Lexeme
+unplace-onto [] done = done
+unplace-onto (Place trivia _ _ _ lexeme ∷ earlier) done =
+  unplace-onto earlier (Builtin.List._++_ trivia (lexeme ∷ done))

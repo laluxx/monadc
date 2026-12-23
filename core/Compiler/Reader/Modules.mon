@@ -1,0 +1,372 @@
+;;; Modules.mon --- One program from a module and all that it imports
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader modules imports names
+
+;;; Commentary:
+
+| The native compiler compiles whole programs. Each name of an imported
+| module is first given its full name, `Module.name`, and every use of it is
+| replaced by the name that it means. The main module keeps short names, and
+| no source name has a dot in it, so two modules can never be confused.
+|
+| What a name means: the module's own declaration, or else that of the last
+| import to export it. Imports are not passed on. `Module.name` always works.
+| An exported type brings its constructors.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Match
+
+module Compiler.Reader.Modules where
+
+
+;;; I. Modules
+
+| Which names a module shows to those that import it.
+data Exports :: Set
+  Everything : Exports
+  Only : List String → Exports
+
+| Name, exports, imported modules in order, types and functions.
+data SourceModule :: Set
+  Source : String → Exports → List String → List TextData →
+           List TextFunction → SourceModule
+
+source-name : SourceModule → String
+source-name (Source name _ _ _ _) = name
+
+source-imports : SourceModule → List String
+source-imports (Source _ _ imports _ _) = imports
+
+find-source : String → List SourceModule → Maybe SourceModule
+find-source _ [] = Nothing
+find-source name (source ∷ rest) =
+  (if (primStringEquality name (source-name source))
+      (Just source)
+      (find-source name rest))
+
+function-name : TextFunction → String
+function-name (Function name _ _ _) = name
+
+
+;;; II. Namespaces
+
+| What a name stands for.
+data NameKind :: Set
+  TypeName : NameKind
+  ConstructorName : NameKind
+  ValueName : NameKind
+
+declared? : NameKind → String → SourceModule → Bool
+declared? TypeName name (Source _ _ _ types _) = in-names? name (names-of-types types)
+declared? ConstructorName name (Source _ _ _ types _) =
+  in-names? name (names-of-constructors types)
+declared? ValueName name (Source _ _ _ _ functions) = has-function? name functions
+
+has-function? : String → List TextFunction → Bool
+has-function? _ [] = False
+has-function? name (first ∷ rest) =
+  (or (primStringEquality name (function-name first)) (has-function? name rest))
+
+exported? : NameKind → String → SourceModule → Bool
+exported? kind name source =
+  (and (declared? kind name source) (shown? kind name source))
+
+shown? : NameKind → String → SourceModule → Bool
+shown? _ _ (Source _ Everything _ _ _) = True
+shown? ConstructorName name (Source _ (Only names) _ types _) =
+  (or (in-names? name names) (type-shown? name names types))
+shown? _ name (Source _ (Only names) _ _ _) = in-names? name names
+
+type-shown? : String → List String → List TextData → Bool
+type-shown? _ _ [] = False
+type-shown? name names (Data typ constructors _ ∷ rest) =
+  (if (in-names? name constructors)
+      (in-names? typ names)
+      (type-shown? name names rest))
+
+| The main module's name, the module whose names are read, and all modules.
+data Scope :: Set
+  Within : String → SourceModule → List SourceModule → Scope
+
+full-name : String → String → String → String
+full-name main owner name =
+  (if (primStringEquality main owner)
+      name
+      (primStringAppend owner (primStringAppend "." name)))
+
+| A name without a meaning is taken for the module's own, which has no such
+| declaration, so a later stage reports it and cannot find another module's.
+meaning : Scope → NameKind → String → String
+meaning (Within main here all) kind name =
+  found-meaning main here name (resolve kind name here all)
+
+found-meaning : String → SourceModule → String → Maybe String → String
+found-meaning main _ name (Just owner) = full-name main owner (last-segment name)
+found-meaning main here name Nothing = full-name main (source-name here) name
+
+known-name? : Scope → NameKind → String → Bool
+known-name? (Within _ here all) kind name =
+  resolve kind name here all
+    | Just _ = True
+    | Nothing = False
+
+| The module that declares what a name means.
+resolve : NameKind → String → SourceModule → List SourceModule → Maybe String
+resolve kind name here all =
+  (if (declared? kind name here)
+      (Just (source-name here))
+      (resolve-import kind name (source-imports here) all Nothing))
+
+resolve-import : NameKind → String → List String → List SourceModule →
+                 Maybe String → Maybe String
+resolve-import _ _ [] _ found = found
+resolve-import kind name (imported ∷ rest) all found =
+  resolve-import kind name rest all
+    (from-import kind name imported (find-source imported all) found)
+
+from-import : NameKind → String → String → Maybe SourceModule → Maybe String →
+              Maybe String
+from-import _ _ _ Nothing found = found
+from-import kind name imported (Just source) found =
+  (if (exported? kind name source)
+      (Just imported)
+      (if (qualified-export? kind name imported source) (Just imported) found))
+
+qualified-export? : NameKind → String → String → SourceModule → Bool
+qualified-export? kind name imported source =
+  (and (primStringEquality name (primStringAppend imported (primStringAppend "." (last-segment name))))
+       (exported? kind (last-segment name) source))
+
+
+;;; III. Full names
+
+rename-types : Scope → List String → List String
+rename-types _ [] = []
+rename-types scope (typ ∷ rest) =
+  ((rename-type scope typ) ∷ (rename-types scope rest))
+
+rename-type : Scope → String → String
+rename-type scope typ =
+  (if (or (primStringEquality typ "Signed64") (primStringEquality typ "Boolean64"))
+      typ
+      (meaning scope TypeName typ))
+
+own-names : Scope → List String → List String
+own-names _ [] = []
+own-names scope (name ∷ rest) =
+  ((own-name scope name) ∷ (own-names scope rest))
+
+own-name : Scope → String → String
+own-name (Within main here _) name = full-name main (source-name here) name
+
+rename-data : Scope → List TextData → List TextData
+rename-data _ [] = []
+rename-data scope (Data name constructors span ∷ rest) =
+  ((Data (own-name scope name) (own-names scope constructors) span) ∷
+    (rename-data scope rest))
+
+rename-functions : Scope → List TextFunction → List TextFunction
+rename-functions _ [] = []
+rename-functions scope (Function name types clauses span ∷ rest) =
+  ((Function (own-name scope name) (rename-types scope types) (rename-clauses scope clauses) span) ∷
+    (rename-functions scope rest))
+
+rename-clauses : Scope → List TextClause → List TextClause
+rename-clauses _ [] = []
+rename-clauses scope (Clause patterns body span ∷ rest) =
+  ((Clause (rename-patterns scope patterns) (rename scope (bound-names scope patterns) body) span) ∷
+    (rename-clauses scope rest))
+
+rename-patterns : Scope → List TextPattern → List TextPattern
+rename-patterns _ [] = []
+rename-patterns scope (pattern ∷ rest) =
+  ((rename-pattern scope pattern) ∷ (rename-patterns scope rest))
+
+| A capital makes a constructor, known or not; any other name is bound here.
+rename-pattern : Scope → TextPattern → TextPattern
+rename-pattern scope (NamePattern name span) =
+  (if (constructor-pattern? scope name)
+      (NamePattern (meaning scope ConstructorName name) span)
+      (NamePattern name span))
+rename-pattern _ pattern = pattern
+
+constructor-pattern? : Scope → String → Bool
+constructor-pattern? scope name =
+  (or (capital-name? name) (known-name? scope ConstructorName name))
+
+bound-names : Scope → List TextPattern → List String
+bound-names _ [] = []
+bound-names scope (NamePattern name _ ∷ rest) =
+  (if (constructor-pattern? scope name)
+      (bound-names scope rest)
+      (name ∷ bound-names scope rest))
+bound-names scope (_ ∷ rest) = bound-names scope rest
+
+| Bound names hide declarations.
+rename : Scope → List String → TextExpression → TextExpression
+rename scope bound (VariableExpression name span) =
+  VariableExpression (rename-value scope bound name) span
+rename scope bound (ApplyExpression name arguments span) =
+  ApplyExpression (rename-value scope bound name) (rename-all scope bound arguments) span
+rename scope bound (PrimitiveExpression operation arguments span) =
+  PrimitiveExpression operation (rename-all scope bound arguments) span
+rename scope bound (ConditionalExpression test yes no span) =
+  ConditionalExpression (rename scope bound test) (rename scope bound yes)
+    (rename scope bound no) span
+rename scope bound (LetExpression name value body span) =
+  LetExpression (let-name scope name) (rename scope bound value)
+    (rename scope (name ∷ bound) body) span
+rename _ _ expression = expression
+
+rename-all : Scope → List String → List TextExpression → List TextExpression
+rename-all _ _ [] = []
+rename-all scope bound (first ∷ rest) =
+  ((rename scope bound first) ∷ (rename-all scope bound rest))
+
+rename-value : Scope → List String → String → String
+rename-value scope bound name =
+  if in-names? name bound then name
+  else if known-name? scope ConstructorName name then meaning scope ConstructorName name
+  else meaning scope ValueName name
+
+| Binding a constructor's name is an error, which only its full name shows.
+let-name : Scope → String → String
+let-name scope name =
+  (if (known-name? scope ConstructorName name)
+      (meaning scope ConstructorName name)
+      name)
+
+
+;;; IV. A whole program
+
+| Names are checked as written, since a full name would pass for another.
+check-source : SourceModule → Either TextFrontendError ()
+check-source (Source _ _ _ types functions) =
+  check-names (Builtin.List._++_ (function-names functions)
+    (Builtin.List._++_ (names-of-types types) (names-of-constructors types)))
+
+function-names : List TextFunction → List String
+function-names [] = []
+function-names (first ∷ rest) = function-name first ∷ function-names rest
+
+check-names : List String → Either TextFrontendError ()
+check-names [] = Right ()
+check-names (name ∷ rest) =
+  check-declaration-name-result name
+    | Left err = Left err
+    | Right _ = check-names rest
+
+data Joined :: Set
+  Joining : List TextData → List TextFunction → Joined
+
+join-sources : String → List SourceModule → List SourceModule → Joined →
+               Either TextFrontendError Joined
+join-sources _ _ [] joined = Right joined
+join-sources main all (source ∷ rest) joined =
+  check-source source
+    | Left err = Left err
+    | Right _ = join-sources main all rest (join-source (Within main source all) source joined)
+
+join-source : Scope → SourceModule → Joined → Joined
+join-source scope (Source _ _ _ types functions) (Joining all-types all-functions) =
+  Joining (Builtin.List._++_ (rename-data scope types) all-types)
+          (Builtin.List._++_ (rename-functions scope functions) all-functions)
+
+| The main module and everything that it imports, directly or not.
+link-modules : SourceModule → List SourceModule → Either TextFrontendError TextModule
+link-modules main imported =
+  link-ordered (source-name main) (main ∷ imported)
+    (import-cycle (length (main ∷ imported)) (main ∷ imported))
+
+link-ordered : String → List SourceModule → Maybe String →
+               Either TextFrontendError TextModule
+link-ordered _ _ (Just name) =
+  Left (ForbiddenSourceFeature (primStringAppend name " imports itself through its imports"))
+link-ordered main all Nothing =
+  join-sources main all all (Joining [] [])
+    | Left err = Left err
+    | Right (Joining types functions) = elaborate-module main types functions
+
+
+;;; V. Cycles
+
+| Modules whose imports are all gone go next. If none can, there is a cycle.
+import-cycle : Nat → List SourceModule → Maybe String
+import-cycle _ [] = Nothing
+import-cycle zero (source ∷ _) = Just (source-name source)
+import-cycle (S fuel) sources = cycle-after fuel sources (blocked sources sources)
+
+cycle-after : Nat → List SourceModule → List SourceModule → Maybe String
+cycle-after _ _ [] = Nothing
+cycle-after fuel before (first ∷ rest) =
+  (if (nat-equal? (length before) (length (first ∷ rest)))
+      (Just (source-name first))
+      (import-cycle fuel (first ∷ rest)))
+
+blocked : List SourceModule → List SourceModule → List SourceModule
+blocked _ [] = []
+blocked all (source ∷ rest) =
+  (if (imports-any? (source-imports source) all)
+      (source ∷ blocked all rest)
+      (blocked all rest))
+
+imports-any? : List String → List SourceModule → Bool
+imports-any? [] _ = False
+imports-any? (name ∷ rest) all =
+  find-source name all
+    | Just _ = True
+    | Nothing = imports-any? rest all
+
+
+;;; VI. Loading
+
+| The main module, the modules read so far, and the names still to read.
+data Loading :: Set
+  Load : SourceModule → List SourceModule → List String → Loading
+
+start-loading : SourceModule → Loading
+start-loading main = Load main [] (source-imports main)
+
+| The next module to read, or nothing when all are here.
+next-module : Loading → Maybe String
+next-module (Load _ _ []) = Nothing
+next-module (Load main done (name ∷ rest)) =
+  (if (loaded? name main done) (next-module (Load main done rest)) (Just name))
+
+loaded? : String → SourceModule → List SourceModule → Bool
+loaded? name main done =
+  find-source name (main ∷ done)
+    | Just _ = True
+    | Nothing = False
+
+add-module : Loading → SourceModule → Loading
+add-module (Load main done waiting) source =
+  Load main (source ∷ done) (Builtin.List._++_ (source-imports source) waiting)
+
+link-loaded : Loading → Either TextFrontendError TextModule
+link-loaded (Load main done _) = link-modules main done
+
+| `A.B` is in `A/B.mon`.
+module-path : String → String
+module-path name =
+  primStringAppend (primStringFromList (path-chars (primStringToList name))) ".mon"
+
+path-chars : List Char → List Char
+path-chars [] = []
+path-chars (c ∷ rest) =
+  (if (nat-equal? (primCharToNat c) 46) ('/' ∷ path-chars rest) (c ∷ path-chars rest))

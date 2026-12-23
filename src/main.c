@@ -4648,7 +4648,9 @@ static CompiledModule *compile_one_inner(const char *source_path,
     }
   }
 
-  if (flags->emit_json) {
+  /* Imports compile normally: they must not overwrite the main module's dump,
+   * and its reader needs the arities that they register. */
+  if (flags->emit_json && is_main_module) {
     char json_path[512];
     if (flags->output_name)
       snprintf(json_path, sizeof(json_path), "%s.json", flags->output_name);
@@ -7387,7 +7389,7 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     free(temporary);
   }
   {
-    char *arguments[] = {compiler, flags->input_file, "-o", output, NULL};
+    char *arguments[] = {compiler, flags->input_file, "-o", output, core, NULL};
     status = host_process_run(compiler, arguments);
     if (status < 0) {
       emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,

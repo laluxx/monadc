@@ -1,0 +1,90 @@
+;;; Coverage.mon --- How much of a file the grammar reads
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader grammar coverage
+
+;;; Commentary:
+
+| `coverage FILE…` prints, for each file, how many of its declarations read
+| without a fault and how many it has, then every fault with its place.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+import Compiler.Reader.Expression
+import Compiler.Reader.Declaration
+
+module Compiler.Reader.Coverage
+
+
+include <monad/process.h>
+
+
+define coverage-argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+
+
+placed-of : Placement → List Placed
+placed-of (Placements placed _) = placed
+
+faults : List Decl → List String
+faults [] = []
+faults (decl ∷ rest) = with-fault (fault decl) (faults rest)
+
+with-fault : String → List String → List String
+with-fault text rest = (if (primStringEquality text "") rest (text ∷ rest))
+
+| A bracket without its partner is one more fault of the file.
+report : List Placed → String
+report placed =
+  report-on (declarations (arrange placed)) (bracket-fault (unpaired [] placed))
+
+report-on : List Decl → String → String
+report-on decls bracket = counted (length decls) (with-fault bracket (faults decls))
+
+bracket-fault : Maybe Placed → String
+bracket-fault Nothing = ""
+bracket-fault (Just placed) =
+  join ("line " ∷ (primShowNat (placed-line placed) ∷ (": no partner for " ∷ (word placed ∷ []))))
+
+counted : Nat → List String → String
+counted total found =
+  join ("faults " ∷ (primShowNat (length found) ∷ (" of " ∷ (primShowNat total ∷ (fault-lines found ∷ [])))))
+
+fault-lines : List String → String
+fault-lines [] = ""
+fault-lines (text ∷ rest) = join ("\n  " ∷ (text ∷ (fault-lines rest ∷ [])))
+
+
+define coverage-file :: String -io-> I64
+  path ->
+    def source ""
+    def status (monad_text_read_file path (I64 4194304) (&source))
+    if status != (I64 0) then
+      show (primStringAppend path ": cannot read")
+      (I64 1)
+    else
+      def answer (report (placed-of (place (scan (primStringToList source)))))
+      show (primStringAppend path (primStringAppend ": " answer))
+      (I64 0)
+
+
+define coverage-files :: I64 -> I64 -> I64 -io-> I64
+  index count failures ->
+    if index == count then failures
+    else coverage-files (+ index (I64 1)) count (+ failures (coverage-file (coverage-argument index)))
+
+
+define coverage-status :: I64 -> I64
+  failures -> if failures > (I64 100) then (I64 100) else failures
+
+
+monad_process_exit (coverage-status (coverage-files (I64 1) (monad_process_argument_count) (I64 0)))

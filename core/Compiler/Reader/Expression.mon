@@ -1,0 +1,678 @@
+;;; Expression.mon --- Expressions as they are written
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader expression grammar
+
+;;; Commentary:
+
+| Reading an expression does not need to know how tightly operators bind.
+| `a + b * c` is read as a chain of operands and operators; grouping it is a
+| later step, taken once the fixities of the imported modules are known. So
+| a module may declare any operator and its text still reads the same way.
+|
+| Reading is total. What does not fit becomes `Wrong`, in place, and names
+| what was expected there.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+
+module Compiler.Reader.Expression where
+
+
+| `Chain` alternates operands and operators. `Bracket` holds the parts that
+| commas separate. `Match` is a subject and the `|` lines below it. `Wrong`
+| keeps the trees that did not fit, so an error knows where it is. `Block`
+| is a line and the lines below it. `Empty` stands where the text leaves
+| something out that it may leave out.
+data Expr :: Set
+  Atom : Placed → Expr
+  Operator : Placed → Expr
+  Call : Expr → List Expr → Expr
+  Chain : List Expr → Expr
+  Choice : Expr → Expr → Expr → Expr
+  Lambda : List Expr → Expr → Expr
+  Bracket : Placed → List Expr → Expr
+  Binding : Expr → Expr → Expr → Expr
+  Match : Expr → List Expr → Expr
+  Alternative : Expr → Expr → Expr
+  Block : Expr → List Expr → Expr
+  Empty : Expr
+  Wrong : String → List Tree → Expr
+
+| What was read, and the trees after it.
+data Reading :: Set
+  Read : Expr → List Tree → Reading
+
+
+| Trees before the first separator outside brackets, and the rest from it.
+data Division :: Set
+  Divide : List Tree → List Tree → Division
+
+
+;;; I. Words
+
+
+word? : String → Placed → Bool
+word? text placed = primStringEquality text (word placed)
+
+| These end an expression that is not inside its own brackets.
+stops? : Placed → Bool
+stops? placed =
+  (or (or (word? "=" placed) (word? ";" placed))
+      (or (word? "," placed)
+          (or (word? "then" placed) (or (word? "else" placed) (word? "in" placed)))))
+
+operator? : Placed → Bool
+operator? placed =
+  (or (word? "and" placed)
+      (or (word? "or" placed) (operator-text? (placed-kind placed) (primStringToList (word placed)))))
+
+operator-text? : LexemeKind → List Char → Bool
+operator-text? Name (c ∷ rest) = operator-start? (scalar c) rest
+operator-text? _ _ = False
+
+| A sign directly before a digit belongs to a number.
+operator-start? : Nat → List Char → Bool
+operator-start? 45 (c ∷ _) = not (digit? (scalar c))
+operator-start? n _ = symbol? n
+
+digit? : Nat → Bool
+digit? n = (and (nat-leq? 48 n) (nat-leq? n 57))
+
+| ASCII punctuation that names may start with, then arrows and mathematics.
+symbol? : Nat → Bool
+symbol? n =
+  (or (ascii-symbol? n)
+      (or (nat-equal? n 215) (and (nat-leq? 8592 n) (nat-leq? n 8959))))
+
+ascii-symbol? : Nat → Bool
+ascii-symbol? n =
+  member-scalar? n (primStringToList "!$%&*+-./<=>^|~:")
+
+member-scalar? : Nat → List Char → Bool
+member-scalar? _ [] = False
+member-scalar? n (c ∷ rest) =
+  (or (nat-equal? n (scalar c)) (member-scalar? n rest))
+
+
+;;; II. One line of thought
+
+| Inside an expression a line break is only a space: the trees of the lines
+| below follow those of the line above. Only a line that starts with `|`
+| stays whole, because its indentation says which subject it belongs to.
+spread : List Tree → List Tree
+spread trees = reverse-bootstrap-list (spread-onto [] (without-prose (hold-guards trees)))
+
+spread-onto : List Tree → List Tree → List Tree
+spread-onto done [] = done
+spread-onto done (Line column items inner ∷ rest) =
+  spread-line done column items inner rest
+spread-onto done (tree ∷ rest) = spread-onto (add-tree tree done) rest
+
+spread-line : List Tree → Nat → List Tree → List Tree → List Tree → List Tree
+spread-line done column items inner rest =
+  (if (bar-first? items)
+      (spread-onto (add-tree (Line column items inner) done) rest)
+      (spread-onto (spread-onto (spread-onto done items) (below items inner)) rest))
+
+bar-first? : List Tree → Bool
+bar-first? (Leaf placed ∷ _) = bar? placed
+bar-first? _ = False
+
+spread-line-parts : List Tree → List Tree → List Tree
+spread-line-parts items inner =
+  reverse-bootstrap-list (spread-onto (spread-onto [] items) (below items inner))
+
+| The lines below `items`, ready to be spread.
+below : List Tree → List Tree → List Tree
+below items inner =
+  (if (open-let? (divide let-word? items))
+      (separate-bindings inner)
+      (without-prose (hold-guards inner)))
+
+| A `let` whose `in` is still to come.
+open-let? : Division → Bool
+open-let? (Divide _ []) = False
+open-let? (Divide _ (_ ∷ rest)) = not (divided? (divide in-word? rest))
+
+in-word? : Placed → Bool
+in-word? placed = word? "in" placed
+
+divided? : Division → Bool
+divided? (Divide _ []) = False
+divided? _ = True
+
+let-word? : Placed → Bool
+let-word? placed = word? "let" placed
+
+| Below a `let` every line that has `=` starts another binding. A `;` marks
+| the place, since spreading forgets where lines began.
+separate-bindings : List Tree → List Tree
+separate-bindings [] = []
+separate-bindings (Line column (first ∷ items) inner ∷ rest) =
+  (if (and (divided? (divide equals? (add-tree first items))) (not (choice-tree? first)))
+      (add-tree (binding-mark column first) (add-tree (Line column (add-tree first items) inner) (separate-bindings rest)))
+      (add-tree (Line column (add-tree first items) inner) (separate-bindings rest)))
+separate-bindings (tree ∷ rest) = add-tree tree (separate-bindings rest)
+
+| A line that goes on with the binding above it, whatever it holds.
+choice-tree? : Tree → Bool
+choice-tree? (Leaf placed) =
+  (or (word? "in" placed) (or (word? "if" placed) (or (word? "then" placed) (or (word? "else" placed) (or (word? "let" placed) (bar? placed))))))
+choice-tree? _ = False
+
+binding-mark : Nat → Tree → Tree
+binding-mark column (Leaf (Place _ first line _ _)) =
+  Leaf (Place [] first line column (Lex Mark ";"))
+binding-mark column (Group (Place _ first line _ _) _ _) =
+  Leaf (Place [] first line column (Lex Mark ";"))
+binding-mark _ tree = tree
+
+| A bar line with neither an arrow, `=` nor guards below it is prose.
+without-prose : List Tree → List Tree
+without-prose [] = []
+without-prose (Line column items inner ∷ rest) =
+  (if (prose? items inner)
+      (without-prose rest)
+      (add-tree (Line column items inner) (without-prose rest)))
+without-prose (tree ∷ rest) = add-tree tree (without-prose rest)
+
+prose? : List Tree → List Tree → Bool
+prose? items inner =
+  (and (bar-first? items)
+    (and (not (divided? (divide-guard (without-first items)))) (not (bar-line? inner))))
+
+bar-line? : List Tree → Bool
+bar-line? (Line _ items _ ∷ _) = bar-first? items
+bar-line? _ = False
+
+| A guard that ends in its arrow holds the lines after it, even where they
+| are indented less than its bar.
+hold-guards : List Tree → List Tree
+hold-guards [] = []
+hold-guards (Line column items [] ∷ rest) =
+  (if (and (bar-first? items) (and (ends-in-arrow? items) (not (bar-line? rest))))
+      (add-tree (Line column items (before-bar rest)) (hold-guards (from-bar rest)))
+      (add-tree (Line column items []) (hold-guards rest)))
+hold-guards (tree ∷ rest) = add-tree tree (hold-guards rest)
+
+ends-in-arrow? : List Tree → Bool
+ends-in-arrow? [] = False
+ends-in-arrow? (Leaf placed ∷ []) = defines? placed
+ends-in-arrow? (_ ∷ rest) = ends-in-arrow? rest
+
+before-bar : List Tree → List Tree
+before-bar [] = []
+before-bar (tree ∷ rest) =
+  (if (bar-line? (add-tree tree [])) [] (add-tree tree (before-bar rest)))
+
+from-bar : List Tree → List Tree
+from-bar [] = []
+from-bar (tree ∷ rest) =
+  (if (bar-line? (add-tree tree [])) (add-tree tree rest) (from-bar rest))
+
+
+;;; III. Reading
+
+expression : List Tree → Reading
+expression trees = read-chain [] [] (spread trees)
+
+| `parts` are the finished operands and operators and `call` the words of
+| the current operand, both reversed.
+read-chain : List Expr → List Expr → List Tree → Reading
+read-chain parts call [] = Read (chained parts call) []
+read-chain parts call (Leaf placed ∷ rest) = read-word parts call placed rest
+read-chain parts call (Group bracket inner _ ∷ rest) =
+  read-chain parts (add-expr (bracketed bracket (spread inner)) call) rest
+read-chain parts call (Line column items inner ∷ rest) =
+  read-alternatives (subject-of parts call) [] (add-tree (Line column items inner) rest)
+
+| Guards stand below an equation or an arrow without a subject.
+subject-of : List Expr → List Expr → Expr
+subject-of [] [] = Empty
+subject-of parts call = chained parts call
+
+| The `|` lines of one subject. Each is a pattern or a condition, `=` or an
+| arrow, and a value that may have alternatives of its own.
+read-alternatives : Expr → List Expr → List Tree → Reading
+read-alternatives subject done (Line _ items inner ∷ rest) =
+  read-alternatives subject
+    (add-expr (alternative (without-first items) inner) done) rest
+read-alternatives subject done rest =
+  last-alternative subject done rest (divide-guard rest)
+
+| The last line may leave out its bar, as in `_ -> value` below guards.
+last-alternative : Expr → List Expr → List Tree → Division → Reading
+last-alternative subject done _ (Divide (tree ∷ before) (arrow ∷ value)) =
+  Read (Match subject (reverse-bootstrap-list
+    (add-expr (Alternative (read-whole (add-tree tree before)) (read-whole value)) done))) []
+last-alternative subject done rest _ =
+  Read (Match subject (reverse-bootstrap-list done)) rest
+
+
+without-first : List Tree → List Tree
+without-first [] = []
+without-first (_ ∷ rest) = rest
+
+alternative : List Tree → List Tree → Expr
+alternative items inner = divided-alternative items inner (divide-guard items)
+
+| The arrow `->` belongs to the dialect whose bodies are blocks.
+divided-alternative : List Tree → List Tree → Division → Expr
+divided-alternative items inner (Divide _ []) =
+  whole-alternative (spread-line-parts items inner)
+divided-alternative _ inner (Divide pattern (separator ∷ value)) =
+  Alternative (whole (read-equality pattern))
+    (if (next-word? "->" (add-tree separator []))
+        (body value inner)
+        (read-whole (spread-line-parts value inner)))
+
+| The separator may stand on a line below the pattern.
+whole-alternative : List Tree → Expr
+whole-alternative trees = spread-alternative trees (divide-guard trees)
+
+spread-alternative : List Tree → Division → Expr
+spread-alternative trees (Divide _ []) = guarded-alternative trees (expression trees)
+spread-alternative _ (Divide pattern (_ ∷ value)) =
+  Alternative (whole (read-equality pattern)) (read-whole value)
+
+| `| x = y -> v` compares, and `| p = v` defines: an arrow separates if there
+| is one, unless it belongs to a function in the value.
+divide-guard : List Tree → Division
+divide-guard trees = arrow-or-equals trees (divide arrow-or-function? trees)
+
+arrow-or-equals : List Tree → Division → Division
+arrow-or-equals trees (Divide before (separator ∷ value)) =
+  (if (next-word? "λ" (add-tree separator []))
+      (divide equals? trees)
+      (Divide before (add-tree separator value)))
+arrow-or-equals trees _ = divide equals? trees
+
+arrow-or-function? : Placed → Bool
+arrow-or-function? placed =
+  (and (or (word? "λ" placed) (defines? placed)) (not (equals? placed)))
+
+equals? : Placed → Bool
+equals? placed = word? "=" placed
+
+| Guards may stand below a pattern in place of its value.
+guarded-alternative : List Tree → Reading → Expr
+guarded-alternative _ (Read (Match pattern guards) []) =
+  Alternative pattern (Match Empty guards)
+guarded-alternative trees _ = Wrong "expected '='" trees
+
+defines? : Placed → Bool
+defines? placed =
+  (or (word? "=" placed)
+      (or (word? "→" placed) (or (word? "->" placed) (word? "=>" placed))))
+
+bar? : Placed → Bool
+bar? placed = word? "|" placed
+
+| Guards from the first bar on: those on the same line, then those below.
+guards : List Tree → List Expr
+guards trees = guards-onto [] [] trees
+
+guards-onto : List Expr → List Tree → List Tree → List Expr
+guards-onto done one [] = finish-guards done one
+guards-onto done one (Leaf placed ∷ rest) =
+  (if (bar? placed)
+      (guards-onto (finish-guard done one) [] rest)
+      (guards-onto done (add-tree (Leaf placed) one) rest))
+guards-onto done one (Group bracket inner close ∷ rest) =
+  guards-onto done (add-tree (Group bracket inner close) one) rest
+guards-onto done one (Line column items inner ∷ rest) =
+  below-guards (finish-guards done one) (read-alternatives Empty [] (add-tree (Line column items inner) rest))
+
+finish-guard : List Expr → List Tree → List Expr
+finish-guard done [] = done
+finish-guard done one = add-expr (alternative (reverse-bootstrap-list one) []) done
+
+finish-guards : List Expr → List Tree → List Expr
+finish-guards done one = reverse-bootstrap-list (finish-guard done one)
+
+below-guards : List Expr → Reading → List Expr
+below-guards above (Read (Match _ below) []) = Builtin.List._++_ above below
+below-guards above (Read _ rest) =
+  Builtin.List._++_ above (add-expr (Wrong "unexpected" rest) [])
+
+divide : (Placed → Bool) → List Tree → Division
+divide separates? trees = divide-onto separates? [] trees
+
+divide-onto : (Placed → Bool) → List Tree → List Tree → Division
+divide-onto _ done [] = Divide (reverse-bootstrap-list done) []
+divide-onto separates? done (Leaf placed ∷ rest) =
+  (if (separates? placed)
+      (Divide (reverse-bootstrap-list done) (add-tree (Leaf placed) rest))
+      (divide-onto separates? (add-tree (Leaf placed) done) rest))
+divide-onto separates? done (tree ∷ rest) =
+  divide-onto separates? (add-tree tree done) rest
+
+read-whole : List Tree → Expr
+read-whole trees = whole (expression trees)
+
+| What stands before a separator, which may be nothing.
+read-head : List Tree → Expr
+read-head [] = Empty
+read-head trees = read-whole trees
+
+next-word? : String → List Tree → Bool
+next-word? text (Leaf placed ∷ _) = word? text placed
+next-word? _ _ = False
+
+| The expression when nothing is left over.
+whole : Reading → Expr
+whole (Read expr []) = expr
+whole (Read _ rest) = Wrong "unexpected" rest
+
+| A reserved word names itself where nothing could end yet, as in `(= a b)`.
+read-word : List Expr → List Expr → Placed → List Tree → Reading
+read-word [] [] placed rest =
+  (if (and (stops? placed) (not (or (word? "," placed) (word? ";" placed))))
+      (read-chain [] (add-expr (Atom placed) []) rest)
+      (read-stopping-word [] [] placed rest))
+read-word parts call placed rest = read-stopping-word parts call placed rest
+
+read-stopping-word : List Expr → List Expr → Placed → List Tree → Reading
+read-stopping-word parts call placed rest =
+  (if (stops? placed)
+      (Read (chained parts call) (add-tree (Leaf placed) rest))
+      (read-inner-word parts call placed rest))
+
+read-inner-word : List Expr → List Expr → Placed → List Tree → Reading
+read-inner-word parts call placed [] =
+  read-operand-word parts call placed []
+read-inner-word parts call placed rest =
+  (if (word? "if" placed)
+      (last-operand parts call (read-choice rest))
+      (read-plain-word parts call placed rest))
+
+read-plain-word : List Expr → List Expr → Placed → List Tree → Reading
+read-plain-word parts call placed rest =
+  (if (word? "λ" placed)
+      (last-operand parts call (read-function [] rest))
+      (read-binding-word parts call placed rest))
+
+read-binding-word : List Expr → List Expr → Placed → List Tree → Reading
+read-binding-word parts call placed rest =
+  (if (word? "let" placed)
+      (last-operand parts call (binding-name (read-chain [] [] rest)))
+      (read-operand-word parts call placed rest))
+
+| An operator where an operand should start is the head of a call, as in
+| `(+ 1)` or `(and a b)`.
+read-operand-word : List Expr → List Expr → Placed → List Tree → Reading
+read-operand-word parts [] placed rest =
+  read-chain parts (add-expr (Atom placed) []) rest
+read-operand-word parts call placed rest =
+  (if (operator? placed)
+      (read-chain (add-expr (Operator placed) (add-operand call parts)) [] rest)
+      (read-chain parts (add-expr (Atom placed) call) rest))
+
+| A choice or a function reaches as far right as it can, so it is the last
+| argument of the operand it stands in.
+last-operand : List Expr → List Expr → Reading → Reading
+last-operand parts call (Read expr rest) =
+  Read (chained parts (add-expr expr call)) rest
+
+read-choice : List Tree → Reading
+read-choice trees = choice-condition (read-equality trees)
+
+| Inside brackets and conditions nothing is being defined, so there `=` is
+| an operator like any other and joins the chain.
+read-equality : List Tree → Reading
+read-equality trees = equality (read-chain [] [] trees)
+
+equality : Reading → Reading
+equality (Read left (Leaf placed ∷ rest)) =
+  (if (word? "=" placed)
+      (joined left placed (read-equality rest))
+      (Read left (add-tree (Leaf placed) rest)))
+equality reading = reading
+
+joined : Expr → Placed → Reading → Reading
+joined left placed (Read right rest) =
+  Read (Chain (Builtin.List._++_ (chain-parts left) (add-expr (Operator placed) (chain-parts right)))) rest
+
+chain-parts : Expr → List Expr
+chain-parts (Chain parts) = parts
+chain-parts expr = expr ∷ []
+
+choice-condition : Reading → Reading
+choice-condition (Read condition trees) =
+  (if (next-word? "then" trees)
+      (choice-yes condition (read-chain [] [] (without-first trees)))
+      (prefix-choice condition trees))
+
+| `(if c a b)` writes the choice as a call.
+prefix-choice : Expr → List Tree → Reading
+prefix-choice (Call condition (yes ∷ (no ∷ []))) [] =
+  Read (Choice condition yes no) []
+prefix-choice _ trees = missing "expected 'then'" trees
+
+choice-yes : Expr → Reading → Reading
+choice-yes condition (Read yes trees) =
+  (if (next-word? "else" trees)
+      (choice-no condition yes (read-chain [] [] (without-first trees)))
+      (missing "expected 'else'" trees))
+
+choice-no : Expr → Expr → Reading → Reading
+choice-no condition yes (Read no rest) = Read (Choice condition yes no) rest
+
+binding-name : Reading → Reading
+binding-name (Read name trees) =
+  (if (next-word? "=" trees)
+      (binding-value name (read-chain [] [] (without-first trees)))
+      (missing "expected '='" trees))
+
+binding-value : Expr → Reading → Reading
+binding-value name (Read value trees) =
+  (if (next-word? ";" trees)
+      (next-binding name value (binding-name (read-chain [] [] (without-first trees))))
+      (binding-end name value trees))
+
+next-binding : Expr → Expr → Reading → Reading
+next-binding name value (Read more rest) = Read (Binding name value more) rest
+
+binding-end : Expr → Expr → List Tree → Reading
+binding-end name value trees =
+  (if (next-word? "in" trees)
+      (binding-body name value (read-chain [] [] (without-first trees)))
+      (missing "expected 'in'" trees))
+
+binding-body : Expr → Expr → Reading → Reading
+binding-body name value (Read body rest) = Read (Binding name value body) rest
+
+missing : String → List Tree → Reading
+missing message trees = Read (Wrong message trees) []
+
+read-function : List Expr → List Tree → Reading
+read-function (Bracket bracket [] ∷ []) [] =
+  Read (Lambda (add-expr (Bracket bracket []) []) Empty) []
+read-function parameters [] = missing "expected '→'" []
+read-function parameters (Leaf placed ∷ rest) =
+  (if (arrow? placed)
+      (function-body parameters (read-chain [] [] rest))
+      (read-function (add-expr (Atom placed) parameters) rest))
+read-function parameters (Group bracket inner _ ∷ rest) =
+  read-function (add-expr (bracketed bracket (spread inner)) parameters) rest
+read-function parameters (_ ∷ rest) = read-function parameters rest
+
+arrow? : Placed → Bool
+arrow? placed =
+  (or (word? "→" placed) (or (word? "->" placed) (word? "." placed)))
+
+function-body : List Expr → Reading → Reading
+function-body parameters (Read body rest) =
+  Read (Lambda (reverse-bootstrap-list parameters) body) rest
+
+bracketed : Placed → List Tree → Expr
+bracketed bracket [] = Bracket bracket []
+bracketed bracket trees = read-parts bracket [] (read-equality trees)
+
+read-parts : Placed → List Expr → Reading → Expr
+read-parts bracket done (Read part []) =
+  Bracket bracket (reverse-bootstrap-list (add-expr part done))
+read-parts bracket done (Read part trees) =
+  (if (next-word? "," trees)
+      (read-parts bracket (add-expr part done) (read-equality (without-first trees)))
+      (Wrong "expected ',' or a closing bracket" trees))
+
+add-expr : Expr → List Expr → List Expr
+add-expr expr rest = expr ∷ rest
+
+add-operand : List Expr → List Expr → List Expr
+add-operand [] parts = parts
+add-operand call parts = add-expr (called (reverse-bootstrap-list call)) parts
+
+called : List Expr → Expr
+called [] = Wrong "expected an expression" []
+called (only ∷ []) = only
+called (function ∷ arguments) = Call function arguments
+
+chained : List Expr → List Expr → Expr
+chained parts call = one-chain (reverse-bootstrap-list (add-operand call parts))
+
+one-chain : List Expr → Expr
+one-chain [] = Wrong "expected an expression" []
+one-chain (only ∷ []) = only
+one-chain parts = Chain parts
+
+
+;;; IV. Blocks
+
+| In a block each line is an expression of its own. Whether the lines below
+| it are its arguments or a sequence depends on what the line calls, which
+| its text does not say. The reader keeps them as a `Block` and leaves that
+| question to the stage that knows the callee's arity.
+|
+| The parts of a choice may stand on lines of their own. They are the one
+| case where a line at the same column continues the line before it.
+
+then-word? : Placed → Bool
+then-word? placed = word? "then" placed
+
+else-word? : Placed → Bool
+else-word? placed = word? "else" placed
+
+block : List Tree → List Expr
+block lines = block-onto [] (without-prose (hold-guards lines))
+
+block-onto : List Expr → List Tree → List Expr
+block-onto done [] = reverse-bootstrap-list done
+block-onto done (Line _ items inner ∷ rest) =
+  block-next done (read-line items inner rest)
+block-onto done (tree ∷ rest) =
+  block-onto (add-expr (Wrong "expected a line" (add-tree tree [])) done) rest
+
+block-next : List Expr → Reading → List Expr
+block-next done (Read line rest) = block-onto (add-expr line done) rest
+
+| One line with the lines below it, and the following lines it continues on.
+read-line : List Tree → List Tree → List Tree → Reading
+read-line items inner rest =
+  (if (next-word? "if" items)
+      (read-condition (divide then-word? items) items inner rest)
+      (read-other-line items inner rest))
+
+| `let` reaches to the end of its block, which is where its body stands.
+read-other-line : List Tree → List Tree → List Tree → Reading
+read-other-line items inner rest =
+  (if (next-word? "let" items)
+      (Read (read-whole (spread-line-parts items (Builtin.List._++_ inner rest))) [])
+      (Read (body items inner) rest))
+
+| What follows an arrow or a `then`: words on the same line, lines below, or
+| both.
+body : List Tree → List Tree → Expr
+body items [] = whole (read-equality (spread items))
+body [] inner = sequence (block inner)
+body items inner =
+  (if (continues? inner)
+      (read-whole (spread-line-parts items inner))
+      (Block (whole (read-equality (spread items))) (block inner)))
+
+sequence : List Expr → Expr
+sequence (only ∷ []) = only
+sequence lines = Block Empty lines
+
+| Lines below that start with `|`, an operator or a word of a choice go on
+| with the expression above them.
+continues? : List Tree → Bool
+continues? (Line _ (Leaf placed ∷ _) _ ∷ _) =
+  (or (word? "|" placed) (or (stops? placed) (operator? placed)))
+continues? _ = False
+
+read-condition : Division → List Tree → List Tree → List Tree → Reading
+read-condition (Divide _ []) items inner rest = later-then items inner rest
+read-condition (Divide condition (_ ∷ yes)) items inner rest =
+  read-yes (divide else-word? yes) (whole (read-equality (spread (without-first condition)))) yes items inner rest
+
+| The `then` stands on the next line of the block.
+later-then : List Tree → List Tree → List Tree → Reading
+later-then items [] (Line column following below ∷ rest) =
+  (if (next-word? "then" following)
+      (read-line (Builtin.List._++_ items following) below rest)
+      (Read (read-whole items) (add-tree (Line column following below) rest)))
+later-then items inner rest = Read (read-whole (spread-line-parts items inner)) rest
+
+read-yes : Division → Expr → List Tree → List Tree → List Tree → List Tree → Reading
+read-yes (Divide _ []) condition yes _ inner rest =
+  read-no condition (body yes inner) rest
+read-yes (Divide yes (_ ∷ no)) condition _ _ inner rest =
+  finish-no condition (read-whole yes) (read-line no inner rest)
+
+read-no : Expr → Expr → List Tree → Reading
+read-no condition yes (Line column items inner ∷ rest) =
+  (if (next-word? "else" items)
+      (finish-no condition yes (read-line (without-first items) inner rest))
+      (Read (Choice condition yes Empty) (add-tree (Line column items inner) rest)))
+read-no condition yes rest = Read (Choice condition yes Empty) rest
+
+finish-no : Expr → Expr → Reading → Reading
+finish-no condition yes (Read no rest) = Read (Choice condition yes no) rest
+
+
+;;; V. Showing what was read
+
+join : List String → String
+join [] = ""
+join (text ∷ rest) = primStringAppend text (join rest)
+
+show-expr : Expr → String
+show-expr (Atom placed) = word placed
+show-expr (Operator placed) = word placed
+show-expr (Call function arguments) =
+  join ("(" ∷ (show-expr function ∷ (show-each arguments ∷ (")" ∷ []))))
+show-expr (Chain parts) = join ("<" ∷ (show-each parts ∷ (" >" ∷ [])))
+show-expr (Choice condition yes no) =
+  join ("(if" ∷ (show-each (condition ∷ (yes ∷ (no ∷ []))) ∷ (")" ∷ [])))
+show-expr (Lambda parameters body) =
+  join ("(λ" ∷ (show-each parameters ∷ (" →" ∷ (show-each (body ∷ []) ∷ (")" ∷ [])))))
+show-expr (Bracket bracket parts) =
+  join (word bracket ∷ (show-each parts ∷ (" ]" ∷ [])))
+show-expr (Binding name value body) =
+  join ("(let" ∷ (show-each (name ∷ (value ∷ (body ∷ []))) ∷ (")" ∷ [])))
+show-expr (Match subject alternatives) =
+  join ("(match " ∷ (show-expr subject ∷ (show-each alternatives ∷ (")" ∷ []))))
+show-expr (Alternative pattern value) =
+  join ("(|" ∷ (show-each (pattern ∷ (value ∷ [])) ∷ (")" ∷ [])))
+show-expr (Block first lines) =
+  join ("(block " ∷ (show-expr first ∷ (show-each lines ∷ (")" ∷ []))))
+show-expr Empty = "-"
+show-expr (Wrong message _) = join ("{" ∷ (message ∷ ("}" ∷ [])))
+
+show-each : List Expr → String
+show-each [] = ""
+show-each (expr ∷ rest) =
+  primStringAppend " " (primStringAppend (show-expr expr) (show-each rest))

@@ -4,10 +4,12 @@ import Builtin.String
 import Builtin.List
 import Builtin.Nat
 import Data.Either
-import Compiler.Bootstrap.Text.Lex
-import Compiler.Bootstrap.Text.Parse
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Surface
+import Compiler.Reader.Modules
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Lower
+import Compiler.Bootstrap.Text.Symbol
 import Compiler.Bootstrap.Text.Report
 import Compiler.IR.RuntimeHIR
 import Compiler.IR.TypedCFG
@@ -19,7 +21,7 @@ import Compiler.Target.X64.SSE2
 import Compiler.Format.ELF64.StaticLink
 import Compiler.Support.Bytes
 
-module Compiler.Bootstrap.Text.Native [compile-word-native]
+module Compiler.Bootstrap.Text.Native [compile-word-native, read-native, compile-loaded]
 
 
 native-cfg-error : CFGCompileError → String
@@ -56,7 +58,7 @@ native-text-functions (source ∷ rest) =
 
 native-text-image : LoweredTextModule → Either String ByteVector
 native-text-image lowered =
-  native-text-functions (lowered-functions lowered)
+  native-text-functions (symbol-functions (lowered-functions lowered))
     | Left message = Left message
     | Right functions =
         compile-cfg-executable LegacySSE2 "main" functions
@@ -64,17 +66,48 @@ native-text-image lowered =
           | Right image = Right (static-executable-bytes image)
 
 
+| Read one module. `imported` is the name it is imported by, or "" for the
+| main module, which may have any name.
+read-native : String → String → Either String SourceModule
+read-native imported source = named-source imported (read-surface source)
+
+named-source : String → Surfaced → Either String SourceModule
+named-source imported (Misread message) = Left (located imported (primStringAppend "parser: " message))
+named-source imported (Rejected err) =
+  Left (located imported (primStringAppend (error-stage err) (text-error-message err)))
+named-source imported (Unsupported form) =
+  Left (located imported
+    (primStringAppend "surface: the native backend does not support " (primStringAppend form " yet")))
+named-source imported (Surface source) =
+  if primStringEquality imported "" then Right source
+  else if primStringEquality imported (source-name source) then Right source
+  else Left (located imported (primStringAppend "surface: its file declares module " (source-name source)))
+
+| Valid Monad that the backend lacks is not a syntax error.
+error-stage : TextFrontendError → String
+error-stage (UnsupportedForm _ _) = "surface: "
+error-stage _ = "parser: "
+
+located : String → String → String
+located imported message =
+  if primStringEquality imported "" then message
+  else primStringAppend "import " (primStringAppend imported (primStringAppend ": " message))
+
+compile-loaded : Loading → Either String ByteVector
+compile-loaded loading =
+  link-loaded loading
+    | Left err = Left (primStringAppend "resolver: " (text-error-message err))
+    | Right syntax =
+        resolve-text-module syntax
+          | Left err = Left (primStringAppend "resolver: " (text-error-message err))
+          | Right resolved =
+              lower-text-module resolved
+                | Left err = Left (primStringAppend "lowering: " (text-error-message err))
+                | Right lowered = native-text-image lowered
+
+| A program of one module.
 compile-word-native : String → Either String ByteVector
 compile-word-native source =
-  lex-monad-text source
-    | Left err = Left (primStringAppend "lexer: " (text-error-message err))
-    | Right tokens =
-        parse-monad-module 256 tokens
-          | Left err = Left (primStringAppend "parser: " (text-error-message err))
-          | Right syntax =
-              resolve-text-module syntax
-                | Left err = Left (primStringAppend "resolver: " (text-error-message err))
-                | Right resolved =
-                    lower-text-module resolved
-                      | Left err = Left (primStringAppend "lowering: " (text-error-message err))
-                      | Right lowered = native-text-image lowered
+  read-native "" source
+    | Left message = Left message
+    | Right main = compile-loaded (start-loading main)
