@@ -92,7 +92,6 @@ named-source imported (Surface source) =
 | Valid Monad that the backend lacks is not a syntax error.
 error-stage : TextFrontendError → String
 error-stage (UnsupportedForm _ _) = "surface: "
-error-stage (UnresolvedTextFunction _ _) = "resolver: "
 error-stage _ = "parser: "
 
 located : String → String → String

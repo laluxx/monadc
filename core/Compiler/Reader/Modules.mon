@@ -30,6 +30,8 @@ import Compiler.IR.Operation
 import Compiler.Bootstrap.Text.Syntax
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Match
+import Compiler.Reader.Types
+import Compiler.Reader.Instances
 
 module Compiler.Reader.Modules where
 
@@ -43,8 +45,8 @@ data Exports :: Set
 
 | Name, exports, imported modules in order, types and functions.
 data SourceModule :: Set
-  Source : String → Exports → List String → List TextData →
-           List TextFunction → SourceModule
+  Source : String → Exports → List String → List SourceData →
+           List SourceFunction → SourceModule
 
 source-name : SourceModule → String
 source-name (Source name _ _ _ _) = name
@@ -59,8 +61,17 @@ find-source name (source ∷ rest) =
       (Just source)
       (find-source name rest))
 
-function-name : TextFunction → String
-function-name (Function name _ _ _) = name
+function-name : SourceFunction → String
+function-name (FunctionOf name _ _ _) = name
+
+source-type-names : List SourceData → List String
+source-type-names [] = []
+source-type-names (DataOf name _ _ _ _ ∷ rest) = (name ∷ source-type-names rest)
+
+source-constructors : List SourceData → List String
+source-constructors [] = []
+source-constructors (DataOf _ _ constructors _ _ ∷ rest) =
+  Builtin.List._++_ constructors (source-constructors rest)
 
 
 ;;; II. Namespaces
@@ -72,12 +83,12 @@ data NameKind :: Set
   ValueName : NameKind
 
 declared? : NameKind → String → SourceModule → Bool
-declared? TypeName name (Source _ _ _ types _) = in-names? name (names-of-types types)
+declared? TypeName name (Source _ _ _ types _) = in-names? name (source-type-names types)
 declared? ConstructorName name (Source _ _ _ types _) =
-  in-names? name (names-of-constructors types)
+  in-names? name (source-constructors types)
 declared? ValueName name (Source _ _ _ _ functions) = has-function? name functions
 
-has-function? : String → List TextFunction → Bool
+has-function? : String → List SourceFunction → Bool
 has-function? _ [] = False
 has-function? name (first ∷ rest) =
   (or (primStringEquality name (function-name first)) (has-function? name rest))
@@ -92,9 +103,9 @@ shown? ConstructorName name (Source _ (Only names) _ types _) =
   (or (in-names? name names) (type-shown? name names types))
 shown? _ name (Source _ (Only names) _ _ _) = in-names? name names
 
-type-shown? : String → List String → List TextData → Bool
+type-shown? : String → List String → List SourceData → Bool
 type-shown? _ _ [] = False
-type-shown? name names (Data typ constructors _ _ ∷ rest) =
+type-shown? name names (DataOf typ _ constructors _ _ ∷ rest) =
   (if (in-names? name constructors)
       (in-names? typ names)
       (type-shown? name names rest))
@@ -155,16 +166,42 @@ qualified-export? kind name imported source =
 
 ;;; III. Full names
 
-rename-types : Scope → List String → List String
+rename-types : Scope → List SourceType → List SourceType
 rename-types _ [] = []
 rename-types scope (typ ∷ rest) =
   ((rename-type scope typ) ∷ (rename-types scope rest))
 
-rename-type : Scope → String → String
-rename-type scope typ =
-  (if (or (primStringEquality typ "Signed64") (primStringEquality typ "Boolean64"))
-      typ
-      (meaning scope TypeName typ))
+rename-type : Scope → SourceType → SourceType
+rename-type scope (NamedType name []) =
+  (if (and (variable-spelling? name) (not (known-name? scope TypeName name)))
+      (TypeVariable name)
+      (NamedType (type-meaning scope name) []))
+rename-type scope (NamedType name (first ∷ rest)) =
+  NamedType (type-meaning scope name) (rename-types scope (first ∷ rest))
+rename-type _ typ = typ
+
+type-meaning : Scope → String → String
+type-meaning scope name =
+  (if (or (primStringEquality name "Signed64") (primStringEquality name "Boolean64"))
+      name
+      (meaning scope TypeName name))
+
+| A type name that nothing declares is a variable when it starts small, or is
+| one capital, perhaps numbered or primed, like `a`, `A` and `A1`.
+variable-spelling? : String → Bool
+variable-spelling? name = variable-letters? (primStringToList name)
+
+variable-letters? : List Char → Bool
+variable-letters? [] = False
+variable-letters? (first ∷ rest) =
+  (or (ascii-lowercase? (primCharToNat first))
+      (and (ascii-uppercase? (primCharToNat first)) (no-letters? rest)))
+
+no-letters? : List Char → Bool
+no-letters? [] = True
+no-letters? (first ∷ rest) =
+  (and (or (ascii-digit? (primCharToNat first)) (nat-equal? (primCharToNat first) 39))
+       (no-letters? rest))
 
 own-names : Scope → List String → List String
 own-names _ [] = []
@@ -174,21 +211,21 @@ own-names scope (name ∷ rest) =
 own-name : Scope → String → String
 own-name (Within main here _) name = full-name main (source-name here) name
 
-rename-data : Scope → List TextData → List TextData
+rename-data : Scope → List SourceData → List SourceData
 rename-data _ [] = []
-rename-data scope (Data name constructors fields span ∷ rest) =
-  ((Data (own-name scope name) (own-names scope constructors) (rename-fields scope fields) span) ∷
+rename-data scope (DataOf name parameters constructors fields span ∷ rest) =
+  ((DataOf (own-name scope name) parameters (own-names scope constructors) (rename-fields scope fields) span) ∷
     (rename-data scope rest))
 
-rename-fields : Scope → List (List String) → List (List String)
+rename-fields : Scope → List (List SourceType) → List (List SourceType)
 rename-fields _ [] = []
 rename-fields scope (types ∷ rest) =
   ((rename-types scope types) ∷ (rename-fields scope rest))
 
-rename-functions : Scope → List TextFunction → List TextFunction
+rename-functions : Scope → List SourceFunction → List SourceFunction
 rename-functions _ [] = []
-rename-functions scope (Function name types clauses span ∷ rest) =
-  ((Function (own-name scope name) (rename-types scope types) (rename-clauses scope clauses) span) ∷
+rename-functions scope (FunctionOf name types clauses span ∷ rest) =
+  ((FunctionOf (own-name scope name) (rename-types scope types) (rename-clauses scope clauses) span) ∷
     (rename-functions scope rest))
 
 rename-clauses : Scope → List TextClause → List TextClause
@@ -267,9 +304,9 @@ let-name scope name =
 check-source : SourceModule → Either TextFrontendError ()
 check-source (Source _ _ _ types functions) =
   check-names (Builtin.List._++_ (function-names functions)
-    (Builtin.List._++_ (names-of-types types) (names-of-constructors types)))
+    (Builtin.List._++_ (source-type-names types) (source-constructors types)))
 
-function-names : List TextFunction → List String
+function-names : List SourceFunction → List String
 function-names [] = []
 function-names (first ∷ rest) = function-name first ∷ function-names rest
 
@@ -281,7 +318,7 @@ check-names (name ∷ rest) =
     | Right _ = check-names rest
 
 data Joined :: Set
-  Joining : List TextData → List TextFunction → Joined
+  Joining : List SourceData → List SourceFunction → Joined
 
 join-sources : String → List SourceModule → List SourceModule → Joined →
                Either TextFrontendError Joined
@@ -309,7 +346,20 @@ link-ordered _ _ (Just name) =
 link-ordered main all Nothing =
   join-sources main all all (Joining [] [])
     | Left err = Left err
-    | Right (Joining types functions) = elaborate-module main types functions
+    | Right (Joining types functions) =
+        link-declared main types functions
+          (first-repeat (source-type-names types))
+          (first-repeat (Builtin.List._++_ (source-constructors types) (function-names functions)))
+
+| Copies are made by name, so each name must mean one thing before that.
+link-declared : String → List SourceData → List SourceFunction → Maybe String → Maybe String →
+                Either TextFrontendError TextModule
+link-declared _ _ _ (Just name) _ = Left (DuplicateSourceDefinition name)
+link-declared _ _ _ Nothing (Just name) = Left (DuplicateSourceDefinition name)
+link-declared main types functions Nothing Nothing =
+  plain-program types functions
+    | Left err = Left err
+    | Right (Plain plain copies) = elaborate-module main plain copies
 
 
 ;;; V. Cycles
