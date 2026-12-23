@@ -62,6 +62,7 @@ SUITES: dict[str, Suite] = {
             py("src.testing.contracts.test_module_object"),
             py("src.testing.contracts.test_native_frontend"),
             py("src.testing.contracts.test_native_x86_backend"),
+            py("src.testing.contracts.test_monad_reader"),
             py("src.testing.contracts.test_how_to_examples"),
             py("src.testing.contracts.test_bytecode"),
             py("src.testing.contracts.test_linker_incremental"),
