@@ -748,6 +748,8 @@ class ReplTests(unittest.TestCase):
                         if line.strip()
                     ]
                     self.assertEqual(len(records), 1, result.stderr)
+                    if os.name == "nt":
+                        code, name = "MON-00026", "unsupported-command-platform"
                     self.assertEqual(records[0]["code"], code)
                     self.assertEqual(records[0]["name"], name)
 
@@ -780,8 +782,11 @@ class ReplTests(unittest.TestCase):
             if line.strip()
         ]
         self.assertEqual(len(records), 1, result.stderr)
-        self.assertEqual(records[0]["code"], "MON-00122")
-        self.assertEqual(records[0]["name"], "repl-process-attach-failed")
+        code, name = "MON-00122", "repl-process-attach-failed"
+        if os.name == "nt":
+            code, name = "MON-00026", "unsupported-command-platform"
+        self.assertEqual(records[0]["code"], code)
+        self.assertEqual(records[0]["name"], name)
 
     def test_repl_load_missing_source_uses_compiler_diagnostic(self):
         with tempfile.TemporaryDirectory(prefix="monadc-repl-load-") as td:

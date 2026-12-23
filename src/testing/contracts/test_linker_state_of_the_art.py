@@ -27,7 +27,11 @@ import subprocess
 import tempfile
 import unittest
 
-from src.testing.monad_binary import resolve_monad_binary, resolve_runtime_archive
+from src.testing.monad_binary import (
+    resolve_monad_binary,
+    resolve_runtime_archive,
+    sanitizer_flags,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -59,7 +63,7 @@ def _build_driver(td: Path) -> Path:
     cmd = [
         cc,
         "-std=c11", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+        *sanitizer_flags(), "-fno-omit-frame-pointer",
         "-I", str(LINKER),
         str(FIXTURE),
         str(LINKER / "incremental_space.c"),
@@ -369,6 +373,7 @@ class LinkerElfCensusContracts(unittest.TestCase):
     def tearDownClass(cls):
         cls._td.cleanup()
 
+    @unittest.skipIf(os.name == "nt", "Windows programs are PE images, not ELF")
     def test_census_agrees_with_readelf_on_a_real_binary(self):
         """Stage 2 groundwork: the census reader's section count must match
         binutils' answer for a real compiler-produced ELF64 image. (The

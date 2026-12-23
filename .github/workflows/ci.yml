@@ -97,9 +97,9 @@ jobs:
             python:p
             llvm:p
             clang:p
-            compiler-rt:p
+           
             readline:p
-            gmp:p
+            gmp:p glfw:p vulkan-headers:p vulkan-loader:p
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug

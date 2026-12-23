@@ -27,8 +27,7 @@ LIVE_RUNTIME = RUNTIME.with_name("libmonad-live.a")
 
 def stage_runtime_archives(lib_dir):
     shutil.copy2(RUNTIME, lib_dir / "libmonad.a")
-    if os.name != "nt":
-        shutil.copy2(LIVE_RUNTIME, lib_dir / "libmonad-live.a")
+    shutil.copy2(LIVE_RUNTIME, lib_dir / "libmonad-live.a")
 
 
 
@@ -266,7 +265,7 @@ class HowToExampleTests(unittest.TestCase):
                 "    0\n"
                 "  [RomTooLarge _] -> 2\n"
                 "  [RomReadFailed] -> 3\n\n"
-                f'verify (load-rom (RomFile "{rom}"))\n',
+                f'verify (load-rom (RomFile "{rom.as_posix()}"))\n',
                 encoding="utf-8",
             )
             env = os.environ.copy()
