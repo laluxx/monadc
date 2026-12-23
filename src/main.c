@@ -7352,6 +7352,12 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     snprintf(temporary_leaf, sizeof(temporary_leaf), "%s-%ld", leaf, (long)getpid());
     char *temporary = path_join_dup(cache, temporary_leaf);
     char *includes = path_join_dup(parent, "src/embed/include");
+    /* An installed Core is PREFIX/lib/monad/core; its headers are the ones
+     * that match this runtime, unlike any other install on the system. */
+    if (!dir_exists(includes)) {
+      free(includes);
+      includes = path_join_dup(parent, "../../include");
+    }
     const char *old_includes = getenv("CPATH");
     char *saved_includes = old_includes ? strdup(old_includes) : NULL;
     if (dir_exists(includes)) {

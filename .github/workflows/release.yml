@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-package:
+    name: Linux package
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 pkg-config \
+            llvm-dev libclang-dev libreadline-dev libgmp-dev
+
+      - name: Build
+        # The configuration ci.yml tests; optimized builds have warnings to fix.
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build --parallel
+
+      - name: Package
+        run: .github/scripts/package-release.sh build dist
+
+      - name: Use the package on a clean system
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" \
+            -v "$PWD/.github/scripts:/scripts:ro" ubuntu:26.04 bash -c '
+              set -e
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc clang \
+                lld llvm-dev libclang-dev libreadline-dev libgmp-dev >/dev/null
+              /scripts/smoke-release.sh /dist/monad-*.tar.gz'
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: monad-linux-x86_64
+          path: dist/monad-*.tar.gz*
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: linux-package
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: monad-linux-x86_64
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "Monad $version" --notes-file notes.md
