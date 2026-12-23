@@ -411,7 +411,11 @@ read-binding-word parts call placed rest =
       (last-operand parts call (binding-name (read-chain [] [] rest)))
       (read-operand-word parts call placed rest))
 
+| An operator where an operand should start is the head of a call, as in
+| `(+ 1)` or `(and a b)`.
 read-operand-word : List Expr → List Expr → Placed → List Tree → Reading
+read-operand-word parts [] placed rest =
+  read-chain parts (add-expr (Atom placed) []) rest
 read-operand-word parts call placed rest =
   (if (operator? placed)
       (read-chain (add-expr (Operator placed) (add-operand call parts)) [] rest)
@@ -529,8 +533,6 @@ read-parts bracket done (Read part trees) =
 add-expr : Expr → List Expr → List Expr
 add-expr expr rest = expr ∷ rest
 
-| Nothing between two operators leaves nothing in the chain, which is how a
-| section such as `(+ 1)` stays visible.
 add-operand : List Expr → List Expr → List Expr
 add-operand [] parts = parts
 add-operand call parts = add-expr (called (reverse-bootstrap-list call)) parts

@@ -30,6 +30,7 @@ module Compiler.Reader.Declaration where
 | `Family` lists constructors with their types and `Sum` separates them with
 | bars. `Marked` is a declaration behind a word such as `primitive`, `Note` a
 | line of prose between methods, and `Statement` an expression at the margin.
+| `ModuleHead` keeps its `where`, which says which dialect follows.
 | `Unread` keeps a form that this grammar does not cover yet.
 data Decl :: Set
   ModuleHead : List Tree → Decl
@@ -130,7 +131,7 @@ declaration tree = Unread (add-tree tree [])
 
 opened-line : Opened → Tree → List Tree → List Tree → Decl
 opened-line OpensModule _ items inner =
-  ModuleHead (before-where (spread-line-parts items inner))
+  ModuleHead (spread-line-parts items inner)
 opened-line OpensImport _ items inner =
   Import (read-whole (spread-line-parts items inner))
 opened-line OpensData _ items inner = read-data items inner
@@ -264,7 +265,7 @@ bar-tree? _ = False
 | An equation may leave out `=` when `|` lines give its value.
 clauses-only : List Tree → Reading → Decl
 clauses-only _ (Read (Match head alternatives) []) =
-  Equation head (Match head alternatives)
+  Equation head (Match Empty alternatives)
 clauses-only _ (Read expr rest) = Statement (whole (Read expr rest))
 
 
@@ -321,11 +322,17 @@ clause-separator? placed =
   (or (types? placed) (or (defines? placed) (bar? placed)))
 
 divided-clause : Division → List Tree → List Tree → Decl
-divided-clause (Divide _ []) items inner = Statement (body items inner)
+divided-clause (Divide _ []) items inner = guarded-clause (body items inner)
 divided-clause (Divide head (separator ∷ value)) _ inner =
   (if (typing-word? separator)
       (Signature (read-whole head) (read-whole (spread-line-parts value inner)))
       (clause-equation (bar-tree? separator) (read-head head) (add-tree separator value) inner))
+
+| Guards below a head without an arrow give the clause its value.
+guarded-clause : Expr → Decl
+guarded-clause (Match Empty guards) = Equation Empty (Match Empty guards)
+guarded-clause (Match head guards) = Equation head (Match Empty guards)
+guarded-clause expr = Statement expr
 
 clause-equation : Bool → Expr → List Tree → List Tree → Decl
 clause-equation True head trees inner =

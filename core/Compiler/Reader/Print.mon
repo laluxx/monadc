@@ -1,0 +1,268 @@
+;;; Print.mon --- Source text with its grouping made explicit
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader printer grammar
+
+;;; Commentary:
+
+| `print FILE` reads a file and writes it again from its tree. Calls inside
+| a chain or another call get brackets of their own, so any other reader has
+| to group the text the way this one did. Giving both texts to the C reader
+| and comparing its two trees is how the grammar here is checked.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+import Compiler.Reader.Expression
+import Compiler.Reader.Declaration
+
+module Compiler.Reader.Print
+
+
+include <monad/process.h>
+
+
+define print-argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+
+
+;;; I. Expressions
+
+| Text that may go over several lines, each starting with `margin`.
+print-expr : String → Expr → String
+print-expr margin (Atom placed) = word placed
+print-expr margin (Operator placed) = word placed
+print-expr margin (Call head arguments) =
+  primStringAppend (print-operand margin head) (print-operands margin arguments)
+print-expr margin (Chain []) = ""
+print-expr margin (Chain (part ∷ parts)) =
+  primStringAppend (print-link margin part) (print-links margin parts)
+print-expr margin (Choice (Bracket bracket condition) yes no) =
+  join ("(if " ∷ (print-expr margin (Bracket bracket condition) ∷ (print-branch margin yes ∷ (print-branch margin no ∷ (")" ∷ [])))))
+print-expr margin (Choice condition yes Empty) =
+  join ("if " ∷ (print-expr margin condition ∷ (margin ∷ ("then " ∷ (print-below margin yes ∷ [])))))
+print-expr margin (Choice condition yes no) =
+  join ("if " ∷ (print-expr margin condition ∷ (margin ∷ ("then " ∷ (print-below margin yes ∷ (margin ∷ ("else " ∷ (print-below margin no ∷ []))))))))
+print-expr margin (Lambda parameters body) =
+  join ("λ" ∷ (print-operands margin parameters ∷ (" → " ∷ (print-expr margin body ∷ []))))
+print-expr margin (Bracket bracket parts) =
+  join (word bracket ∷ (print-parts margin parts ∷ (closing-of (word bracket) ∷ [])))
+print-expr margin (Binding name value body) =
+  join ("let " ∷ (print-expr margin name ∷ (" = " ∷ (print-below margin value ∷ (" in" ∷ (margin ∷ (print-expr margin body ∷ [])))))))
+print-expr margin (Match Empty alternatives) = print-alternatives margin alternatives
+print-expr margin (Match subject alternatives) =
+  primStringAppend (print-expr margin subject) (print-alternatives (deeper margin) alternatives)
+print-expr margin (Alternative pattern value) =
+  join (print-expr margin pattern ∷ (" = " ∷ (print-below (deeper margin) value ∷ [])))
+print-expr margin (Block Empty lines) = print-lines margin lines
+print-expr margin (Block first lines) =
+  primStringAppend (print-expr margin first) (print-lines (deeper margin) lines)
+print-expr margin Empty = ""
+print-expr margin (Wrong message _) = join ("{" ∷ (message ∷ ("}" ∷ [])))
+
+| The C reader takes `if (c)` for a prefix call, so it is written as one.
+print-branch : String → Expr → String
+print-branch margin Empty = ""
+print-branch margin branch =
+  join (deeper (deeper margin) ∷ (print-operand (deeper (deeper margin)) branch ∷ []))
+
+| A comparison without its left side, as in `>= 0 and <= 9`, stays bare.
+print-link : String → Expr → String
+print-link margin (Call (Atom placed) (only ∷ [])) =
+  (if (operator? placed)
+      (print-expr margin (Call (Atom placed) (add-expr only [])))
+      (print-operand margin (Call (Atom placed) (add-expr only []))))
+print-link margin part = print-operand margin part
+
+print-links : String → List Expr → String
+print-links _ [] = ""
+print-links margin (part ∷ rest) =
+  join (" " ∷ (print-link margin part ∷ (print-links margin rest ∷ [])))
+
+deeper : String → String
+deeper margin = primStringAppend margin "  "
+
+| A value with alternatives starts on a line of its own.
+print-below : String → Expr → String
+print-below margin (Match subject alternatives) =
+  join (deeper margin ∷ (print-expr (deeper margin) (Match subject alternatives) ∷ []))
+print-below margin (Binding name value body) =
+  join (deeper margin ∷ (print-expr (deeper margin) (Binding name value body) ∷ []))
+print-below margin (Choice condition yes no) =
+  join (deeper margin ∷ (print-expr (deeper margin) (Choice condition yes no) ∷ []))
+print-below margin (Block Empty lines) = print-lines (deeper margin) lines
+print-below margin expr = print-expr (deeper margin) expr
+
+print-lines : String → List Expr → String
+print-lines _ [] = ""
+print-lines margin (line ∷ rest) =
+  join (margin ∷ (print-expr margin line ∷ (print-lines margin rest ∷ [])))
+
+print-alternatives : String → List Expr → String
+print-alternatives _ [] = ""
+print-alternatives margin (one ∷ rest) =
+  join (margin ∷ ("| " ∷ (print-expr margin one ∷ (print-alternatives margin rest ∷ []))))
+
+print-operands : String → List Expr → String
+print-operands _ [] = ""
+print-operands margin (part ∷ rest) =
+  join (" " ∷ (print-operand margin part ∷ (print-operands margin rest ∷ [])))
+
+print-operand : String → Expr → String
+print-operand margin (Atom placed) = word placed
+print-operand margin (Operator placed) = word placed
+print-operand margin (Bracket bracket parts) = print-expr margin (Bracket bracket parts)
+print-operand margin (Wrong message trees) = print-expr margin (Wrong message trees)
+print-operand margin (Choice (Bracket bracket condition) yes no) =
+  print-expr margin (Choice (Bracket bracket condition) yes no)
+print-operand margin expr = join ("(" ∷ (print-expr (deeper margin) expr ∷ (")" ∷ [])))
+
+print-parts : String → List Expr → String
+print-parts _ [] = ""
+print-parts margin (part ∷ []) = print-expr margin part
+print-parts margin (part ∷ rest) =
+  join (print-expr margin part ∷ (", " ∷ (print-parts margin rest ∷ [])))
+
+closing-of : String → String
+closing-of "(" = ")"
+closing-of "[" = "]"
+closing-of _ = "}"
+
+
+;;; II. Declarations
+
+print-decls : String → List Decl → String
+print-decls _ [] = ""
+print-decls margin (decl ∷ rest) =
+  join (margin ∷ (print-decl margin decl ∷ (print-decls margin rest ∷ [])))
+
+print-apart : List Decl → String
+print-apart [] = ""
+print-apart (decl ∷ rest) =
+  join (print-decl "\n" decl ∷ ("\n\n" ∷ (print-apart rest ∷ [])))
+
+print-decl : String → Decl → String
+print-decl margin (ModuleHead name) =
+  join ("module " ∷ (print-words name ∷ []))
+print-decl margin (Import name) = primStringAppend "import " (print-expr margin name)
+print-decl margin (Signature name typ) =
+  join (print-expr margin name ∷ (" : " ∷ (print-type margin typ ∷ [])))
+print-decl margin (Equation head (Match Empty guards)) =
+  join (print-expr margin head ∷ (print-guards (deeper margin) guards ∷ []))
+print-decl margin (Equation head (Match subject alternatives)) =
+  join (print-expr margin head ∷ (" =" ∷ (print-below margin (Match subject alternatives) ∷ [])))
+print-decl margin (Equation Empty (Match Empty guards)) =
+  join (print-alternatives margin guards ∷ [])
+print-decl margin (Equation head value) =
+  join (print-expr margin head ∷ (" = " ∷ (print-below margin value ∷ [])))
+print-decl margin (Family head kind constructors) =
+  join ("data " ∷ (print-expr margin head ∷ (" :: " ∷ (print-expr margin kind ∷ (print-decls (deeper margin) constructors ∷ [])))))
+print-decl margin (Sum head cases) =
+  join ("data " ∷ (print-expr margin head ∷ (" = " ∷ (print-cases cases ∷ []))))
+print-decl margin (Alias head Empty) = primStringAppend "type " (print-expr margin head)
+print-decl margin (Alias head value) =
+  join ("type " ∷ (print-expr margin head ∷ (" = " ∷ (print-expr margin value ∷ []))))
+print-decl margin (Fixity fixity) = print-expr margin fixity
+print-decl margin (Statement expr) = print-expr margin expr
+print-decl margin (Mutual decls) = primStringAppend "mutual" (print-decls (deeper margin) decls)
+print-decl margin (Procedure head Empty body) =
+  join ("define " ∷ (print-expr margin head ∷ (print-clauses (deeper margin) body ∷ [])))
+print-decl margin (Procedure head typ body) =
+  join ("define " ∷ (print-expr margin head ∷ (" :: " ∷ (print-type margin typ ∷ (print-clauses (deeper margin) body ∷ [])))))
+print-decl margin (Class head methods) =
+  join ("class " ∷ (print-type margin head ∷ (" where" ∷ (print-clauses (deeper margin) methods ∷ []))))
+print-decl margin (Instance head methods) =
+  join ("instance " ∷ (print-type margin head ∷ (print-clauses (deeper margin) methods ∷ [])))
+print-decl margin (Tests lines) = primStringAppend "tests" (print-lines (deeper margin) lines)
+print-decl margin (Include name) = join ("include " ∷ (print-path name ∷ []))
+print-decl margin (Marked mark (Procedure head typ body)) =
+  join (word mark ∷ (" " ∷ (print-expr margin head ∷ (" :: " ∷ (print-type margin typ ∷ (print-clauses (deeper margin) body ∷ []))))))
+print-decl margin (Marked mark decl) =
+  join (word mark ∷ (" " ∷ (print-decl margin decl ∷ [])))
+print-decl margin (Where decl locals) =
+  join (print-decl margin decl ∷ (deeper margin ∷ ("where" ∷ (print-decls (deeper (deeper margin)) locals ∷ []))))
+print-decl margin (Record head Empty lines) =
+  join ("record " ∷ (print-expr margin head ∷ (" where" ∷ (print-decls (deeper margin) lines ∷ []))))
+print-decl margin (Record head kind lines) =
+  join ("record " ∷ (print-expr margin head ∷ (" : " ∷ (print-type margin kind ∷ (" where" ∷ (print-decls (deeper margin) lines ∷ []))))))
+print-decl margin (Fields fields) = primStringAppend "field" (print-decls (deeper margin) fields)
+print-decl _ (Note _) = ""
+print-decl _ _ = "{unprinted}"
+
+| Chains of arrows need no brackets around the calls between them.
+print-type : String → Expr → String
+print-type margin (Chain parts) = print-type-parts margin parts
+print-type margin typ = print-expr margin typ
+
+print-type-parts : String → List Expr → String
+print-type-parts _ [] = ""
+print-type-parts margin (part ∷ []) = print-type margin part
+print-type-parts margin (part ∷ rest) =
+  join (print-type margin part ∷ (" " ∷ (print-type-parts margin rest ∷ [])))
+
+| Below a definition `->` separates, and its bodies are blocks.
+print-clauses : String → List Decl → String
+print-clauses _ [] = ""
+print-clauses margin (Note _ ∷ rest) = print-clauses margin rest
+print-clauses margin (Signature name typ ∷ rest) =
+  join (margin ∷ (print-expr margin name ∷ (" :: " ∷ (print-type margin typ ∷ (print-clauses margin rest ∷ [])))))
+print-clauses margin (Equation Empty (Match Empty guards) ∷ rest) =
+  join (print-guards margin guards ∷ (print-clauses margin rest ∷ []))
+print-clauses margin (Equation head (Match Empty guards) ∷ rest) =
+  join (margin ∷ (print-expr margin head ∷ (print-guards (deeper margin) guards ∷ (print-clauses margin rest ∷ []))))
+print-clauses margin (Equation head value ∷ rest) =
+  join (margin ∷ (print-expr margin head ∷ (" -> " ∷ (print-below margin value ∷ (print-clauses margin rest ∷ [])))))
+print-clauses margin (decl ∷ rest) =
+  join (margin ∷ (print-decl margin decl ∷ (print-clauses margin rest ∷ [])))
+
+print-guards : String → List Expr → String
+print-guards _ [] = ""
+print-guards margin (Alternative pattern value ∷ rest) =
+  join (margin ∷ ("| " ∷ (print-expr margin pattern ∷ (" -> " ∷ (print-below (deeper margin) value ∷ (print-guards margin rest ∷ []))))))
+print-guards margin (one ∷ rest) =
+  join (margin ∷ ("| " ∷ (print-expr margin one ∷ (print-guards margin rest ∷ []))))
+
+| A path keeps its words together.
+print-path : List Tree → String
+print-path [] = ""
+print-path (Leaf placed ∷ rest) = primStringAppend (word placed) (print-path rest)
+print-path (_ ∷ rest) = print-path rest
+
+print-cases : List Expr → String
+print-cases [] = ""
+print-cases (one ∷ []) = print-expr " " one
+print-cases (one ∷ rest) = join (print-expr " " one ∷ (" | " ∷ (print-cases rest ∷ [])))
+
+print-words : List Tree → String
+print-words [] = ""
+print-words (Leaf placed ∷ rest) = join (word placed ∷ (" " ∷ (print-words rest ∷ [])))
+print-words (Group bracket inner _ ∷ rest) =
+  join (word bracket ∷ (print-words (spread inner) ∷ (closing-of (word bracket) ∷ (print-words rest ∷ []))))
+print-words (_ ∷ rest) = print-words rest
+
+placed-of : Placement → List Placed
+placed-of (Placements placed _) = placed
+
+printed : String → String
+printed source =
+  print-apart (declarations (arrange (placed-of (place (scan (primStringToList source))))))
+
+
+define print-file :: String -io-> I64
+  path ->
+    def source ""
+    def status (monad_text_read_file path (I64 4194304) (&source))
+    if status != (I64 0) then (I64 1)
+    else
+      show (printed source)
+      (I64 0)
+
+
+monad_process_exit (print-file (print-argument (I64 1)))
