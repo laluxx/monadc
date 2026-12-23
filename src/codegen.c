@@ -6527,6 +6527,12 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 to_store = LLVMBuildPtrToInt(ctx->builder, param_v, i64, "ptr_to_i64");
             } else if (type_is_integer(ft) && LLVMTypeOf(param_v) != i64) {
                 to_store = LLVMBuildSExt(ctx->builder, param_v, i64, "i_to_i64");
+            } else if (LLVMGetTypeKind(LLVMTypeOf(param_v)) ==
+                           LLVMIntegerTypeKind &&
+                       LLVMGetIntTypeWidth(LLVMTypeOf(param_v)) < 64) {
+                /* A field is read back as the whole slot. Storing one bit of
+                 * a Bool would leave the rest of it undefined. */
+                to_store = LLVMBuildZExt(ctx->builder, param_v, i64, "b_to_i64");
             } else {
                 to_store = param_v;
             }

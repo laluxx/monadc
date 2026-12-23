@@ -1,0 +1,24 @@
+:TEST-ID tests.codegen.data-layout.adts.narrow-field-fills-its-slot
+:TEST-CONTEXT monadc.context.codegen.file-metadata
+:TEST-PURPOSE A Bool field is widened before it is stored, since it is read back as its whole 64-bit slot.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-COMPILE-FLAGS -O
+:TEST-EXPECT-IR-CONTAINS b_to_i64
+:TEST-EXPECT-STDOUT-B64 VHJ1ZQpGYWxzZQo=
+
+module NarrowField
+import Builtin.Bool
+
+
+data Flag :: Set
+  Raised : Bool → Bool → Flag
+
+
+both : Flag → Bool
+both (Raised True True) = True
+both _ = False
+
+
+show (both (Raised True True))
+show (both (Raised False True))
