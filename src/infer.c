@@ -8654,7 +8654,11 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
       infer_env_insert(child, ast->lambda.params[i].name,
                        scheme_mono(type_unknown()));
     }
-    infer_validate_calls(ctx, ast->lambda.pattern_match);
+    /* Retained source clauses are never inferred: their names have no types
+     * here and would resolve to same-named globals. The body is their typed
+     * translation. */
+    if (ast->lambda.body_count == 0)
+      infer_validate_calls(ctx, ast->lambda.pattern_match);
     for (int i = 0; i < ast->lambda.body_count; i++)
       infer_validate_calls(ctx, ast->lambda.body_exprs[i]);
     ctx->env = saved;
