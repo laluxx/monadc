@@ -729,6 +729,11 @@ typedef struct {
   void *addr;
 } RTSym;
 
+#if defined(_WIN32)
+/* LLVM calls this to probe the stack in functions with large frames. */
+extern void ___chkstk_ms(void);
+#endif
+
 /* Populate the table lazily once using direct host addresses. */
 static RTSym g_rt_syms[256];
 static int g_rt_sym_count = 0;
@@ -854,15 +859,25 @@ static void rt_sym_table_init(void) {
   /* C stdlib used by codegen */
   ADD(printf);
   ADD(sprintf);
+  ADD(snprintf);
   ADD(fprintf);
   ADD(strlen);
   ADD(strcmp);
+  ADD(strncmp);
+  ADD(strcat);
+  ADD(strchr);
+  ADD(strstr);
   ADD(strdup);
   ADD(malloc);
   ADD(calloc);
+  ADD(memcpy);
   ADD(memset);
   ADD(free);
   ADD(abort);
+#if defined(_WIN32)
+  ADD(monad_host_syscall);
+  ADD(___chkstk_ms);
+#endif
 #undef ADD
 }
 

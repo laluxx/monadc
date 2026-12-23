@@ -127,6 +127,10 @@ RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context,
                                             int arity);
 RuntimeValue *rt_value_closure_with_context_named(void *fn_ptr, void *context,
                                                   int arity, const char *name);
+#if defined(_WIN32)
+/* Serves Core's Linux x86-64 system calls; called from generated assembly. */
+void monad_host_syscall(void);
+#endif
 RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n,
                                RuntimeValue **args);
 /* The closure currently being invoked on this thread.  Hosts using the
