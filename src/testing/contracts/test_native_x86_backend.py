@@ -253,12 +253,12 @@ show (eq? big larger)
                      platform.machine().lower() in {"x86_64", "amd64"},
                      "the source-owned backend targets Linux x86-64")
 class NativeX86BackendContracts(unittest.TestCase):
-    def compile_source(self, work, source, name="program", env=None, extra=()):
+    def compile_source(self, work, source, name="program", env=None, extra=(), cwd=ROOT):
         path = work / (name + ".mon")
         output = work / name
         path.write_text(source)
         built = subprocess.run([str(MONAD), "--backend=x86-64", str(path),
-                                "-o", str(output), *extra], cwd=ROOT,
+                                "-o", str(output), *extra], cwd=cwd,
                                env=env, capture_output=True, text=True, timeout=600)
         return built, output
 
@@ -517,7 +517,7 @@ main = answer(31)
             "openBlock": (program("1 -| open"), "line 3, column 10: this comment never ends"),
             # Notation of other languages is not a comment here.
             "dashes": (program("1 -- note"), "parser:"),
-            "braces": (program("1 {- note -}"), "parser:"),
+            "braces": (program("1 {- note -}"), "column 10: expected expression"),
             "digitWord": (program("64-bit"), "nothing is named '64-bit'"),
             "digitName": (program("1", "9lives : Signed64\n9lives = 1\n"), "9lives"),
             "badHexadecimal": (program("0xfg"), "nothing is named '0xfg'"),
@@ -556,6 +556,76 @@ main = answer(31)
             self.assertNotEqual(built.returncode, 0)
             self.assertIn("no function is named '<>'", built.stdout + built.stderr)
             self.assertFalse(output.exists())
+
+    # Two modules that declare the same names, and one that hides some.
+    MODULES = {
+        "Shapes": "module Shapes where\ndata Shape :: Set\n  Round : Shape\n  Flat : Shape\n"
+                  "sides : Shape → Signed64\nsides Round = 1\nsides Flat = 4\n"
+                  "add-one : Signed64 → Signed64\nadd-one x = helper x\n"
+                  "helper : Signed64 → Signed64\nhelper x = x + 1\n",
+        "Deep.Colours": "import Shapes\nmodule Deep.Colours where\n| Prose.\n"
+                        "helper : Signed64 → Signed64\nhelper x = x + 100\n"
+                        "both : Shape → Signed64\nboth s = helper (add-one (sides s))\n",
+        "Few": "module Few [shown, Kind]\ndata Kind :: Set\n  Good : Kind\n  Bad : Kind\n"
+               "shown : Kind → Signed64\nshown k = hidden k\n"
+               "hidden : Kind → Signed64\nhidden Good = 7\nhidden Bad = 8\n",
+        "Lost": "module Lost where\nlost : Signed64 → Signed64\nlost x = own x\n",
+        "Ring": "import Rong\nmodule Ring where\nring : Signed64\nring = 1\n",
+        "Rong": "import Ring\nmodule Rong where\nrong : Signed64\nrong = 1\n",
+        "Named": "module Different where\nd : Signed64\nd = 1\n",
+        "Faulty": "module Faulty where\nf : Signed64\nf = (1\n",
+        "Pun": "module Pun where\nadd : Signed64 → Signed64\nadd x = x\n",
+    }
+
+    def test_imports_link_a_whole_program(self):
+        own = "own : Signed64 → Signed64\nown x = x + 50\n"
+        accepted = {
+            "used": ("import Shapes", "", "sides Flat + add-one 1", 6),
+            "indirect": ("import Shapes\nimport Deep.Colours", "", "both Flat", 105),
+            "lastWins": ("import Shapes\nimport Deep.Colours", "", "helper 1", 101),
+            "lastWinsToo": ("import Deep.Colours\nimport Shapes", "", "helper 1", 2),
+            "qualified": ("import Shapes\nimport Deep.Colours", "", "Shapes.helper 1 + Deep.Colours.helper 1", 103),
+            "ownWins": ("import Shapes", "helper : Signed64 → Signed64\nhelper x = x + 9\n",
+                        "helper 1 + add-one 1", 12),
+            "localWins": ("import Shapes", "f : Signed64 → Signed64\nf helper = helper\n", "f 3", 3),
+            # These would share a symbol if `-` were only replaced.
+            "distinctSymbols": ("", "a-b : Signed64 → Signed64\na-b x = x + 1\n"
+                                "a_b : Signed64 → Signed64\na_b x = x + 2\n"
+                                "a-b? : Signed64 → Signed64\na-b? x = x + 4\n", "a-b 0 + a_b 0 * 10 + a-b? 0 * 30", 141),
+            "exported": ("import Few", "", "shown Bad", 8),
+            "afterHeader": ("", "import Shapes\n", "sides Round", 1),
+            "sameConstructor": ("import Shapes", "data Mine :: Set\n  Flat : Mine\n  Tall : Mine\n"
+                                "mine : Mine → Signed64\nmine Flat = 20\nmine Tall = 30\n",
+                                "mine Flat + sides Shapes.Flat", 24),
+        }
+        rejected = {
+            "notPassedOn": ("import Deep.Colours", "", "sides 1", "no function is named 'sides'"),
+            "hidden": ("import Few", "", "hidden Good", "no function is named 'hidden'"),
+            "noCapture": ("import Lost", own, "lost 1", "'Lost.own'"),
+            "cycle": ("import Ring", "", "1", "imports itself"),
+            "misnamed": ("import Named", "", "1", "import Named: surface: its file declares module Different"),
+            "faulty": ("import Faulty", "", "1", "import Faulty: parser: line 3, column 5"),
+            "missing": ("import Not.There", "", "1", "there is no module Not.There"),
+            "pun": ("import Pun", "", "add(1, 2)", "not allowed here: add"),
+            "twoTypes": ("import Shapes\nimport Few", "", "sides Good", "different type"),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-imports-") as td:
+            for name, text in self.MODULES.items():
+                path = Path(td, *name.split(".")).with_suffix(".mon")
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            program = "{}\nmodule Program where\n{}main : Signed64\nmain = {}\n"
+            for name, (imports, declarations, body, status) in accepted.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), program.format(imports, declarations, body), name, cwd=td)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+            for name, (imports, declarations, body, reason) in rejected.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), program.format(imports, declarations, body), name, cwd=td)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
 
     def test_word_operations_run_natively(self):
         # Exit statuses keep the low byte, enough to tell these patterns apart.

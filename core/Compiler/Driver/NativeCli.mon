@@ -6,7 +6,9 @@ import Builtin.String
 import Data.Nat
 import Data.Nat.Equality
 import Data.Either
+import Data.Maybe
 import Compiler.Support.Bytes
+import Compiler.Reader.Modules
 import Compiler.Bootstrap.Text.Native
 
 module Compiler.Driver.NativeCli
@@ -47,6 +49,15 @@ hex-bytes (byte ∷ rest) =
           (primStringAppend (hex-digit low) (hex-bytes rest))
 
 
+| The working directory comes first, then the library, as for all modules.
+module-files : String → String → List String
+module-files core path =
+  (path ∷
+    (primStringAppend core (primStringAppend "/" path) ∷
+      (primStringAppend core (primStringAppend "/Syntax/Agda/" path) ∷
+        (primStringAppend core (primStringAppend "/prelude/" path) ∷ []))))
+
+
 define native-error :: String -io-> I64
   message ->
     show (primStringAppend "x86-64: " message)
@@ -60,19 +71,45 @@ define native-publish :: String -> String -io-> I64
     else native-error "cannot publish executable"
 
 
-define native-loaded :: String -> String -io-> I64
-  source output ->
-    compile-word-native source
+define native-compiled :: String -> Loading -io-> I64
+  output loading ->
+    compile-loaded loading
       | Left message -> native-error message
       | Right bytes -> native-publish output (hex-bytes bytes)
 
 
-define native-file :: String -> String -io-> I64
-  input output ->
+| The text of the first of these files that can be read, or nothing.
+define native-read :: List String -io-> Maybe String
+  [] -> Nothing
+  [path | rest] ->
     def source ""
-    def status (monad_text_read_file input (I64 1048576) (&source))
-    if status != (I64 0) then native-error "cannot read input text"
-    else native-loaded source output
+    def status (monad_text_read_file path (I64 4194304) (&source))
+    if status == (I64 0) then Just source
+    else native-read rest
+
+
+| Every module that the program needs, one after another.
+define native-imports :: String -> String -> Loading -io-> I64
+  output core loading ->
+    next-module loading
+      | Nothing -> native-compiled output loading
+      | Just name ->
+          native-read (module-files core (module-path name))
+            | Nothing -> native-error (primStringAppend "resolver: there is no module " name)
+            | Just text ->
+                read-native name text
+                  | Left message -> native-error message
+                  | Right source -> native-imports output core (add-module loading source)
+
+
+define native-file :: String -> String -> String -io-> I64
+  input output core ->
+    native-read (list input)
+      | Nothing -> native-error "cannot read input text"
+      | Just text ->
+          read-native "" text
+            | Left message -> native-error message
+            | Right source -> native-imports output core (start-loading source)
 
 
 define native-version :: I64 -io-> I64
@@ -81,17 +118,21 @@ define native-version :: I64 -io-> I64
     (I64 0)
 
 
+define native-core :: I64 -io-> String
+  count -> if count == (I64 5) then native-argument (I64 4) else "core"
+
+
 define native-cli :: I64 -io-> I64
   count ->
-    if count == (I64 4) then
+    if count == (I64 4) or count == (I64 5) then
       if (primStringEquality (native-argument (I64 2)) "-o")
-      then native-file (native-argument (I64 1)) (native-argument (I64 3))
-      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
+      then native-file (native-argument (I64 1)) (native-argument (I64 3)) (native-core count)
+      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
     else if count == (I64 2) then
       if (primStringEquality (native-argument (I64 1)) "--version")
       then native-version (I64 0)
-      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
-    else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
+      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
+    else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
 
 
 monad_process_exit (native-cli (monad_process_argument_count))

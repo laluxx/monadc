@@ -92,11 +92,23 @@ value-expression typ value span =
 
 ;;; II. Constructor names in expressions
 
+| Only the part of a full name after its last dot counts.
 capital-name? : String → Bool
 capital-name? name =
-  primStringToList name
+  primStringToList (last-segment name)
     | [] = False
     | (first ∷ _) = capital-code? (primCharToNat first)
+
+last-segment : String → String
+last-segment name =
+  primStringFromList (segment-after (primStringToList name) (primStringToList name))
+
+segment-after : List Char → List Char → List Char
+segment-after found [] = found
+segment-after found (c ∷ rest) =
+  (if (nat-equal? (primCharToNat c) 46)
+      (segment-after rest rest)
+      (segment-after found rest))
 
 capital-code? : Nat → Bool
 capital-code? code = (and (nat-leq? 65 code) (nat-leq? code 90))

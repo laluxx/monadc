@@ -34,6 +34,7 @@ import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
 import Compiler.Reader.Declaration
+import Compiler.Reader.Modules
 
 module Compiler.Reader.Surface where
 
@@ -79,7 +80,7 @@ atom-expression placed =
 atom-of-kind : LexemeKind → String → TextSpan →
                Either TextFrontendError TextExpression
 atom-of-kind Name name span = named-expression name span
-atom-of-kind _ _ span = Left (UnexpectedToken span "expression")
+atom-of-kind _ _ span = Left (UnsupportedForm span "expression")
 
 named-expression : String → TextSpan → Either TextFrontendError TextExpression
 named-expression name span =
@@ -197,12 +198,12 @@ surface (Binding (Atom placed) value body) =
           | Right result =
               Right (LetExpression (word placed) bound result (placed-span placed))
 surface (Wrong message trees) = Left (UnexpectedToken (expr-span (Wrong message trees)) message)
-surface expr = Left (UnexpectedToken (expr-span expr) "expression")
+surface expr = Left (UnsupportedForm (expr-span expr) "expression")
 
 bracket-expression : Placed → Expr → Either TextFrontendError TextExpression
 bracket-expression placed only =
   if word? "(" placed then surface only
-  else Left (UnexpectedToken (placed-span placed) "expression")
+  else Left (UnsupportedForm (placed-span placed) "expression")
 
 whole-group : Either TextFrontendError Grouped →
               Either TextFrontendError TextExpression
@@ -242,7 +243,7 @@ surface-all done (expr ∷ rest) =
 type-chain : Expr → Either TextFrontendError (List String)
 type-chain (Atom placed) = Right (word placed ∷ [])
 type-chain (Chain parts) = type-parts [] parts
-type-chain expr = Left (UnexpectedToken (expr-span expr) "a type the backend has")
+type-chain expr = Left (UnsupportedForm (expr-span expr) "a type without parameters")
 
 type-parts : List String → List Expr → Either TextFrontendError (List String)
 type-parts done (Atom placed ∷ []) =
@@ -251,7 +252,7 @@ type-parts done (Atom placed ∷ (Operator arrow ∷ rest)) =
   if arrow? arrow then type-parts (word placed ∷ done) rest
   else Left (UnexpectedToken (placed-span arrow) "type after ->")
 type-parts _ (part ∷ _) =
-  Left (UnexpectedToken (expr-span part) "a type the backend has")
+  Left (UnsupportedForm (expr-span part) "a type without parameters")
 type-parts _ [] = Left (MissingToken (At 0 1 1) "type after ->")
 
 patterns : List TextPattern → List Expr →
@@ -259,7 +260,7 @@ patterns : List TextPattern → List Expr →
 patterns done [] = Right (reverse-bootstrap-list done)
 patterns done (Atom placed ∷ rest) =
   patterns (atom-pattern (word placed) (placed-span placed) ∷ done) rest
-patterns _ (expr ∷ _) = Left (UnexpectedToken (expr-span expr) "pattern or =")
+patterns _ (expr ∷ _) = Left (UnsupportedForm (expr-span expr) "a name or number as a pattern")
 
 atom-pattern : String → TextSpan → TextPattern
 atom-pattern name span = number-pattern name span (number-of name)
@@ -307,17 +308,19 @@ constructors-of : String → List String → List Decl →
 constructors-of _ done [] = Right (reverse-bootstrap-list done)
 constructors-of typ done (Signature (Atom placed) (Atom result) ∷ rest) =
   if word? typ result then constructors-of typ (word placed ∷ done) rest
-  else Left (UnexpectedToken (placed-span result) typ)
+  else Left (UnsupportedForm (placed-span result) typ)
 constructors-of typ _ (Signature _ result ∷ _) =
-  Left (UnexpectedToken (expr-span result) typ)
-constructors-of typ _ _ = Left (ForbiddenSourceFeature typ)
+  Left (UnsupportedForm (expr-span result) typ)
+constructors-of typ done (Note _ ∷ rest) = constructors-of typ done rest
+constructors-of typ _ _ =
+  Left (UnsupportedForm (Between (At 0 1 1) (At 0 1 1)) (primStringAppend "only constructors in " typ))
 
 
 ;;; VII. Modules
 
 | A module, or the reason that this stage has for not compiling it.
 data Surfaced :: Set
-  Surface : TextModule → Surfaced
+  Surface : SourceModule → Surfaced
   Rejected : TextFrontendError → Surfaced
   Unsupported : String → Surfaced
   Misread : String → Surfaced
@@ -327,47 +330,86 @@ surface-module decls = sound-module decls (decls-fault decls)
 
 | A fault anywhere is reported before anything that is merely unsupported.
 sound-module : List Decl → String → Surfaced
-sound-module (ModuleHead trees ∷ rest) "" = module-named trees rest
-sound-module (Import _ ∷ _) "" = Unsupported "imports"
-sound-module _ "" = Misread "expected a module"
+sound-module decls "" = module-header [] decls
 sound-module _ message = Misread message
 
-module-named : List Tree → List Decl → Surfaced
-module-named (Leaf name ∷ (Leaf separator ∷ [])) rest =
-  if word? "where" separator then module-body (word name) [] [] rest
-  else Unsupported "this module header"
-module-named _ _ = Unsupported "this module header"
+| Imports may stand on both sides of the header. They are kept last first.
+module-header : List String → List Decl → Surfaced
+module-header imports (Import (Atom name) ∷ rest) =
+  module-header (word name ∷ imports) rest
+module-header _ (Import _ ∷ _) = Unsupported "an import with options"
+module-header imports (Note _ ∷ rest) = module-header imports rest
+module-header imports (ModuleHead (Leaf name ∷ options) ∷ rest) =
+  module-named imports (word name) options rest
+module-header _ _ = Misread "expected a module"
 
-module-body : String → List TextData → List TextFunction → List Decl → Surfaced
-module-body _ _ [] [] = Rejected (ForbiddenSourceFeature "empty compiler bootstrap module")
-module-body name types functions [] =
-  elaborate-module name (reverse-bootstrap-list types) (reverse-bootstrap-list functions)
-    | Left error = Rejected error
-    | Right elaborated = Surface elaborated
-module-body name types functions (Signature (Atom placed) typ ∷ rest) =
+| A header lists exports in brackets, or below `where` under headings like
+| `:types`. Without a list the module exports everything.
+module-named : List String → String → List Tree → List Decl → Surfaced
+module-named imports name options rest =
+  module-imports imports name (exports-of (flatten options)) rest
+
+exports-of : List Placed → Exports
+exports-of [] = Everything
+exports-of (only ∷ []) = (if (word? "where" only) Everything (Only (exported-words (only ∷ []))))
+exports-of placed = Only (exported-words placed)
+
+exported-words : List Placed → List String
+exported-words [] = []
+exported-words (placed ∷ rest) =
+  (if (exported-word? (placed-kind placed) (primStringToList (word placed)))
+      (word placed ∷ exported-words rest)
+      (exported-words rest))
+
+exported-word? : LexemeKind → List Char → Bool
+exported-word? Name (c ∷ []) = not (nat-equal? (scalar c) 58)
+exported-word? Name (c ∷ (_ ∷ _)) = not (nat-equal? (scalar c) 58)
+exported-word? _ _ = False
+
+module-imports : List String → String → Exports → List Decl → Surfaced
+module-imports imports name exports (Import (Atom imported) ∷ rest) =
+  module-imports (word imported ∷ imports) name exports rest
+module-imports imports name exports rest =
+  module-body (Source name exports (reverse-bootstrap-list imports) [] []) rest
+
+| Types and functions are kept last first until the module ends.
+module-body : SourceModule → List Decl → Surfaced
+module-body (Source name exports imports types functions) [] =
+  Surface (Source name exports imports (reverse-bootstrap-list types)
+    (reverse-bootstrap-list functions))
+module-body source (Note _ ∷ rest) = module-body source rest
+module-body source (Signature (Atom placed) typ ∷ rest) =
   type-chain typ
     | Left error = Rejected error
-    | Right chain = function-body name types functions placed chain (clauses-of (word placed) [] rest)
-module-body name types functions (Family (Atom placed) (Atom kind) constructors ∷ rest) =
+    | Right chain = function-body source placed chain (clauses-of (word placed) [] rest)
+module-body source (Family (Atom placed) (Atom kind) constructors ∷ rest) =
   constructors-of (word placed) [] constructors
     | Left error = Rejected error
     | Right names =
-        module-body name (Data (word placed) names (placed-span placed) ∷ types) functions rest
-module-body _ _ _ (Equation head _ ∷ _) =
+        module-body (with-data source (Data (word placed) names (placed-span placed))) rest
+module-body _ (Equation head _ ∷ _) =
   Rejected (UnexpectedToken (expr-span head) "a type declaration before this")
-module-body _ _ _ (decl ∷ _) = Unsupported (decl-name decl)
+module-body _ (decl ∷ _) = Unsupported (decl-name decl)
 
-function-body : String → List TextData → List TextFunction → Placed →
-                List String → Either TextFrontendError Clauses → Surfaced
-function-body _ _ _ _ _ (Left error) = Rejected error
-function-body _ _ _ placed _ (Right (ClausesOf [] _)) =
+with-data : SourceModule → TextData → SourceModule
+with-data (Source name exports imports types functions) typ =
+  Source name exports imports (typ ∷ types) functions
+
+with-function : SourceModule → TextFunction → SourceModule
+with-function (Source name exports imports types functions) function =
+  Source name exports imports types (function ∷ functions)
+
+function-body : SourceModule → Placed → List String →
+                Either TextFrontendError Clauses → Surfaced
+function-body _ _ _ (Left error) = Rejected error
+function-body _ placed _ (Right (ClausesOf [] _)) =
   Rejected (UnexpectedToken (placed-span placed) "type declaration must match the definition")
-function-body name types functions placed chain (Right (ClausesOf clauses rest)) =
-  module-body name types
-    (Function (word placed) chain clauses (placed-span placed) ∷ functions) rest
+function-body source placed chain (Right (ClausesOf clauses rest)) =
+  module-body
+    (with-function source (Function (word placed) chain clauses (placed-span placed))) rest
 
 decl-name : Decl → String
-decl-name (Import _) = "imports"
+decl-name (Import _) = "an import after a declaration"
 decl-name (Signature _ _) = "this signature"
 decl-name (Family _ _ _) = "a data type with parameters"
 decl-name (Sum _ _) = "a sum written with ="
