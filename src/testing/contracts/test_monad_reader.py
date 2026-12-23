@@ -31,7 +31,10 @@ EXPRESSIONS = {
     "(+ 1)": "( < + 1 > ]",
     "f () (a, b)": "(f ( ] ( a b ])",
     "if a then b": "{expected 'else'}",
-    "if a else b": "{expected 'then'} ...",
+    "if a else b": "{expected 'then'}",
+    "let a = f b in a + a": "(let a (f b) < a + a >)",
+    "find a\\n  | Nothing = b\\n  | Just c =\\n      find d\\n        | Nothing = e\\n        | Just g = h c":
+        "(match (find a) (| Nothing b) (| (Just c) (match (find d) (| Nothing e) (| (Just g) (h c)))))",
     "λ x": "{expected '→'}",
 }
 SHOW_EXPRESSIONS = """module ShowExpressions
@@ -44,8 +47,8 @@ placed-of : Placement → List Placed
 placed-of (Placements placed _) = placed
 
 shown : Reading → String
-shown (Read syntax []) = show-syntax syntax
-shown (Read syntax _) = primStringAppend (show-syntax syntax) " ..."
+shown (Read expr []) = show-expr expr
+shown (Read expr _) = primStringAppend (show-expr expr) " ..."
 
 try : String → String
 try text = shown (expression (arrange (placed-of (place (scan (primStringToList text))))))
