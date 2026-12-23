@@ -7,8 +7,8 @@
 ;;; Commentary:
 
 | The frontend's type names and binder names are checked before any HIR
-| construction. `Signed64` and `Boolean64` are the only runtime types in
-| this fragment. Typed source is still not checked Agda Core: an original Kernel
+| construction. `Signed64`, `Boolean64` and the enumerations a module
+| declares are the only types in this fragment. Typed source is still not checked Agda Core: an original Kernel
 | source manifest and independent kernel replay remain indispensable.
 |
 | The textual module is closed: bare names resolve only to local parameters,
@@ -28,6 +28,7 @@ import Data.Maybe
 import Builtin.String
 import Data.Either
 import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Match
 import Compiler.Bootstrap.Text.Parse
 
 module Compiler.Bootstrap.Text.Resolve where
@@ -127,17 +128,18 @@ valid-module-segment code rest expectStart =
 
 ;;; III. Restrict all type positions; no ad hoc primitive interpretation
 
-all-runtime-types? : List String → Bool
-all-runtime-types? [] = True
-all-runtime-types? (typ ∷ rest) =
-  (name-equal? typ "Signed64" or name-equal? typ "Boolean64") and
-  all-runtime-types? rest
+all-runtime-types? : List String → List String → Bool
+all-runtime-types? _ [] = True
+all-runtime-types? declared (typ ∷ rest) =
+  (name-equal? typ "Signed64" or name-equal? typ "Boolean64" or
+   in-names? typ declared) and
+  all-runtime-types? declared rest
 
 | The process entry returns an exit status, not a truth value.
-entry-types? : String → List String → Bool
-entry-types? name types =
+entry-types? : List String → String → List String → Bool
+entry-types? declared name types =
   (if (name-equal? name "main") (all-signed? types)
-    (all-runtime-types? types))
+    (all-runtime-types? declared types))
 
 all-signed? : List String → Bool
 all-signed? [] = True
@@ -179,11 +181,11 @@ bad-parameter-result False _ rest = bad-parameter rest
 
 ;;; IV. All-or-nothing declaration admission into the *untrusted* AST
 
-check-one-declaration : TextDefinition → Either TextFrontendError ()
-check-one-declaration declaration =
+check-one-declaration : List String → TextDefinition → Either TextFrontendError ()
+check-one-declaration declared declaration =
   check-declaration-name declaration
     | Left error = Left error
-    | Right _ = check-declaration-types declaration
+    | Right _ = check-declaration-types declared declaration
 
 check-declaration-name : TextDefinition → Either TextFrontendError ()
 check-declaration-name declaration =
@@ -205,25 +207,25 @@ check-declaration-name-valid? False name =
   Left (ForbiddenSourceFeature name)
 
 check-declaration-types :
-  TextDefinition → Either TextFrontendError ()
-check-declaration-types declaration =
-  check-declaration-type-chain
+  List String → TextDefinition → Either TextFrontendError ()
+check-declaration-types declared declaration =
+  check-declaration-type-chain declared
     (definition-name declaration)
     (definition-parameters declaration)
     (definition-type-chain declaration)
 
 check-declaration-type-chain :
-  String → List String → List String → Either TextFrontendError ()
-check-declaration-type-chain name params types =
-  check-nonempty-type-chain (nonempty-types? types) name params types
+  List String → String → List String → List String → Either TextFrontendError ()
+check-declaration-type-chain declared name params types =
+  check-nonempty-type-chain declared (nonempty-types? types) name params types
 
 check-nonempty-type-chain :
-  Bool → String → List String → List String →
+  List String → Bool → String → List String → List String →
   Either TextFrontendError ()
-check-nonempty-type-chain False name _ _ =
+check-nonempty-type-chain _ False name _ _ =
   Left (UnsupportedRuntimeType name)
-check-nonempty-type-chain True name params types =
-  check-runtime-type-chain (entry-types? name types) name params types
+check-nonempty-type-chain declared True name params types =
+  check-runtime-type-chain (entry-types? declared name types) name params types
 
 check-runtime-type-chain :
   Bool → String → List String → List String →
@@ -250,7 +252,14 @@ check-unique-declaration-parameters :
 check-unique-declaration-parameters (Just duplicated) name _ =
   Left (DuplicateSourceBinder name duplicated)
 check-unique-declaration-parameters Nothing name params =
-  check-invalid-declaration-parameter (bad-parameter params)
+  check-invalid-declaration-parameter
+    (if (matcher-parameters? params 0) Nothing (bad-parameter params))
+
+| The pattern matcher numbers its parameters; the lexer reads no such word.
+matcher-parameters? : List String → Nat → Bool
+matcher-parameters? [] _ = True
+matcher-parameters? (name ∷ rest) index =
+  name-equal? name (primShowNat index) and matcher-parameters? rest (S index)
 
 check-invalid-declaration-parameter :
   Maybe String → Either TextFrontendError ()
@@ -258,13 +267,43 @@ check-invalid-declaration-parameter (Just invalid) =
   Left (ForbiddenSourceFeature invalid)
 check-invalid-declaration-parameter Nothing = Right ()
 
-check-declaration-list : List TextDefinition →
+check-declaration-list : List String → List TextDefinition →
                          Either TextFrontendError ()
-check-declaration-list [] = Right ()
-check-declaration-list (definition ∷ remaining) =
-  check-one-declaration definition
+check-declaration-list _ [] = Right ()
+check-declaration-list declared (definition ∷ remaining) =
+  check-one-declaration declared definition
     | Left error = Left error
-    | Right _ = check-declaration-list remaining
+    | Right _ = check-declaration-list declared remaining
+
+
+names-of-types : List TextData → List String
+names-of-types [] = []
+names-of-types (first ∷ rest) = data-name first ∷ names-of-types rest
+
+names-of-constructors : List TextData → List String
+names-of-constructors [] = []
+names-of-constructors (first ∷ rest) =
+  Builtin.List._++_ (data-constructors first) (names-of-constructors rest)
+
+| A type without constructors has no value to compile, and a capital keeps
+| a constructor apart from a pattern variable.
+check-data-list : List TextData → Either TextFrontendError ()
+check-data-list [] = Right ()
+check-data-list (Data name [] _ ∷ _) = Left (UnsupportedRuntimeType name)
+check-data-list (Data name constructors _ ∷ rest) =
+  bad-capital-name (name ∷ constructors)
+    | Just bad = Left (ForbiddenSourceFeature bad)
+    | Nothing = check-data-list rest
+
+bad-capital-name : List String → Maybe String
+bad-capital-name [] = Nothing
+bad-capital-name (name ∷ rest) =
+  (if (constructor-name? name) (bad-capital-name rest) (Just name))
+
+constructor-name? : String → Bool
+constructor-name? name =
+  (and (capital-name? name)
+       (and (valid-term-name? name) (not (reserved-identifier? name))))
 
 
 data ResolvedTextModule :: Set
@@ -285,10 +324,18 @@ check-module-name-valid? :
 check-module-name-valid? False _ =
   Left (ForbiddenSourceFeature "invalid module path")
 check-module-name-valid? True moduleValue =
-  check-definition-name-uniqueness
-    (first-repeat
-      (names-of-definitions (module-definitions moduleValue)))
-    moduleValue
+  check-data-list (module-types moduleValue)
+    | Left error = Left error
+    | Right _ =
+        first-repeat (names-of-types (module-types moduleValue))
+          | Just repeated = Left (DuplicateSourceDefinition repeated)
+          | Nothing =
+              check-definition-name-uniqueness
+                (first-repeat
+                  (Builtin.List._++_
+                    (names-of-constructors (module-types moduleValue))
+                    (names-of-definitions (module-definitions moduleValue))))
+                moduleValue
 
 check-definition-name-uniqueness :
   Maybe String → TextModule →
@@ -296,7 +343,8 @@ check-definition-name-uniqueness :
 check-definition-name-uniqueness (Just repeated) _ =
   Left (DuplicateSourceDefinition repeated)
 check-definition-name-uniqueness Nothing moduleValue =
-  check-declaration-list (module-definitions moduleValue)
+  check-declaration-list (names-of-types (module-types moduleValue))
+    (module-definitions moduleValue)
     | Left error = Left error
     | Right _ = Right (ResolvedModule moduleValue)
 

@@ -1,0 +1,439 @@
+;;; Match.mon --- Source clauses become total decision trees over words
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler bootstrap pattern-matching exhaustiveness
+
+;;; Commentary:
+
+| A data type here is an enumeration: its constructors take no fields, and
+| each one is represented by its position in the declaration. The spelling
+| of the type stays on every expression, so two enumerations never mix even
+| though both travel as Signed64 words.
+|
+| Clauses are tried from the top. Each step tests one argument against the
+| value the first remaining clause demands, then continues with the clauses
+| that survive either answer. An argument remembers which values are still
+| possible, so the last one needs no test. A module is rejected when some
+| argument reaches no clause, or when some clause can never be reached.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Bootstrap.Text.Match where
+
+
+;;; I. Constructors and the values of each type
+
+data KnownConstructor :: Set
+  Known : String → Int → KnownConstructor
+
+known-constructor : String → List TextData → Maybe KnownConstructor
+known-constructor _ [] = Nothing
+known-constructor name (Data typ constructors _ ∷ rest) =
+  constructor-position name constructors 0
+    | Just position = Just (Known typ (pos position))
+    | Nothing = known-constructor name rest
+
+constructor-position : String → List String → Nat → Maybe Nat
+constructor-position _ [] _ = Nothing
+constructor-position name (first ∷ rest) index =
+  (if (primStringEquality name first)
+      (Just index)
+      (constructor-position name rest (S index)))
+
+| Nothing means that no finite list of tests covers the type.
+type-values : String → List TextData → Maybe (List Int)
+type-values name types =
+  (if (primStringEquality name "Boolean64")
+      (Just (values-below 2 0))
+      (declared-values name types))
+
+declared-values : String → List TextData → Maybe (List Int)
+declared-values _ [] = Nothing
+declared-values name (Data typ constructors _ ∷ rest) =
+  (if (primStringEquality name typ)
+      (Just (values-below (length constructors) 0))
+      (declared-values name rest))
+
+values-below : Nat → Nat → List Int
+values-below zero _ = []
+values-below (S count) next = pos next ∷ values-below count (S next)
+
+match-integer=? : Int → Int → Bool
+match-integer=? (pos a) (pos b) = nat-equal? a b
+match-integer=? (negsuc a) (negsuc b) = nat-equal? a b
+match-integer=? _ _ = False
+
+without-value : Int → List Int → List Int
+without-value _ [] = []
+without-value value (first ∷ rest) =
+  (if (match-integer=? value first)
+      rest
+      (first ∷ without-value value rest))
+
+value-expression : String → Int → TextSpan → TextExpression
+value-expression typ value span =
+  (if (primStringEquality typ "Signed64")
+      (NumberExpression value span)
+      (ConstructorExpression typ value span))
+
+
+;;; II. Constructor names in expressions
+
+capital-name? : String → Bool
+capital-name? name =
+  primStringToList name
+    | [] = False
+    | (first ∷ _) = capital-code? (primCharToNat first)
+
+capital-code? : Nat → Bool
+capital-code? code = (and (nat-leq? 65 code) (nat-leq? code 90))
+
+resolve-constructors : List TextData → TextExpression →
+                       Either TextFrontendError TextExpression
+resolve-constructors types (VariableExpression name span) =
+  known-constructor name types
+    | Just (Known typ value) = Right (ConstructorExpression typ value span)
+    | Nothing = Right (VariableExpression name span)
+resolve-constructors types (PrimitiveExpression operation arguments span) =
+  resolve-constructor-list types arguments
+    | Left err = Left err
+    | Right resolved = Right (PrimitiveExpression operation resolved span)
+resolve-constructors types (ApplyExpression name arguments span) =
+  resolve-constructor-list types arguments
+    | Left err = Left err
+    | Right resolved = Right (ApplyExpression name resolved span)
+resolve-constructors types (ConditionalExpression test yes no span) =
+  resolve-constructor-list types [test, yes, no]
+    | Left err = Left err
+    | Right (a ∷ b ∷ c ∷ []) = Right (ConditionalExpression a b c span)
+    | Right _ = Left (UnexpectedToken span "a test and two arms")
+resolve-constructors types (LetExpression name value body span) =
+  known-constructor name types
+    | Just _ = Left (ForbiddenSourceFeature name)
+    | Nothing = resolve-let types name value body span
+resolve-constructors _ expression = Right expression
+
+resolve-let : List TextData → String → TextExpression → TextExpression →
+              TextSpan → Either TextFrontendError TextExpression
+resolve-let types name value body span =
+  resolve-constructor-list types [value, body]
+    | Left err = Left err
+    | Right (a ∷ b ∷ []) = Right (LetExpression name a b span)
+    | Right _ = Left (UnexpectedToken span "a bound value and a body")
+
+resolve-constructor-list : List TextData → List TextExpression →
+                           Either TextFrontendError (List TextExpression)
+resolve-constructor-list _ [] = Right []
+resolve-constructor-list types (first ∷ rest) =
+  resolve-constructors types first
+    | Left err = Left err
+    | Right expression =
+        resolve-constructor-list types rest
+          | Left err = Left err
+          | Right expressions = Right (expression ∷ expressions)
+
+
+;;; III. Typed patterns
+
+data MatchCell :: Set
+  AnyCell : MatchCell
+  ValueCell : Int → MatchCell
+
+| An argument, its type, and the values it may still have.
+data MatchColumn :: Set
+  Column : String → String → Maybe (List Int) → MatchColumn
+
+| The patterns still to test, the names a clause gives its arguments as
+| (name, argument) pairs, its body, its position in the source, and span.
+data MatchRow :: Set
+  Row : List MatchCell → List MatchName → TextExpression → Nat → TextSpan →
+        MatchRow
+
+data MatchName :: Set
+  Naming : String → String → MatchName
+
+data CheckedPattern :: Set
+  Checked : MatchCell → List MatchName → CheckedPattern
+
+data CheckedPatterns :: Set
+  CheckedAll : List MatchCell → List MatchName → CheckedPatterns
+
+check-pattern : List TextData → MatchColumn → TextPattern →
+                Either TextFrontendError CheckedPattern
+check-pattern _ _ (WildcardPattern _) = Right (Checked AnyCell [])
+check-pattern types (Column _ typ _) (NumberPattern value span) =
+  pattern-value typ "Signed64" value span
+check-pattern types (Column _ typ _) (BooleanPattern True span) =
+  pattern-value typ "Boolean64" (pos 1) span
+check-pattern types (Column _ typ _) (BooleanPattern False span) =
+  pattern-value typ "Boolean64" (pos 0) span
+check-pattern types (Column argument typ _) (NamePattern name span) =
+  known-constructor name types
+    | Just (Known owner value) = pattern-value typ owner value span
+    | Nothing =
+        if capital-name? name
+        then Left (UnknownConstructor name span)
+        else Right (Checked AnyCell [(Naming name argument)])
+
+pattern-value : String → String → Int → TextSpan →
+                Either TextFrontendError CheckedPattern
+pattern-value wanted actual value span =
+  if primStringEquality wanted actual
+  then Right (Checked (ValueCell value) [])
+  else Left (MismatchedRuntimeType span)
+
+check-patterns : String → List TextData → List MatchColumn →
+                 List TextPattern →
+                 Either TextFrontendError CheckedPatterns
+check-patterns _ _ [] [] = Right (CheckedAll [] [])
+check-patterns owner types (column ∷ columns) (pattern ∷ patterns) =
+  check-pattern types column pattern
+    | Left err = Left err
+    | Right (Checked cell names) =
+        check-patterns owner types columns patterns
+          | Left err = Left err
+          | Right (CheckedAll cells later) =
+              Right (CheckedAll (cell ∷ cells) (Builtin.List._++_ names later))
+check-patterns owner _ columns patterns =
+  Left (InvalidSourceArity owner (length columns) (length patterns))
+
+clause-rows : String → List TextData → List MatchColumn → List TextClause →
+              Nat → Either TextFrontendError (List MatchRow)
+clause-rows _ _ _ [] _ = Right []
+clause-rows owner types columns (Clause patterns body span ∷ rest) index =
+  clause-row owner types columns patterns body span index
+    | Left err = Left err
+    | Right row =
+        clause-rows owner types columns rest (S index)
+          | Left err = Left err
+          | Right rows = Right (row ∷ rows)
+
+| One name binds one argument, exactly as a parameter list would.
+clause-row : String → List TextData → List MatchColumn → List TextPattern →
+             TextExpression → TextSpan → Nat →
+             Either TextFrontendError MatchRow
+clause-row owner types columns patterns body span index =
+  if not (nat-equal? (length columns) (length patterns))
+  then Left (InvalidSourceArity owner (length columns) (length patterns))
+  else matched-row owner types columns patterns body span index
+
+matched-row : String → List TextData → List MatchColumn → List TextPattern →
+              TextExpression → TextSpan → Nat →
+              Either TextFrontendError MatchRow
+matched-row owner types columns patterns body span index =
+  check-patterns owner types columns patterns
+    | Left err = Left err
+    | Right (CheckedAll cells names) =
+        resolve-constructors types body
+          | Left err = Left err
+          | Right resolved = Right (Row cells names resolved index span)
+
+
+;;; IV. Decision trees
+
+data MatchTree :: Set
+  Tree : TextExpression → List Nat → MatchTree
+
+data MatchDemand :: Set
+  Demand : Nat → MatchColumn → Int → MatchDemand
+
+| The first argument whose value the clause needs and does not yet know.
+first-demand : List MatchColumn → List MatchCell → Nat → Maybe MatchDemand
+first-demand (Column name typ (Just (only ∷ [])) ∷ columns)
+  (ValueCell _ ∷ cells) index = first-demand columns cells (S index)
+first-demand (column ∷ _) (ValueCell value ∷ _) index =
+  Just (Demand index column value)
+first-demand (_ ∷ columns) (AnyCell ∷ cells) index =
+  first-demand columns cells (S index)
+first-demand _ _ _ = Nothing
+
+match-rows : String → TextSpan → List MatchColumn → List MatchRow →
+             Either TextFrontendError MatchTree
+match-rows owner span _ [] = Left (MissingClause owner span)
+match-rows owner span columns (Row cells names body index place ∷ rest) =
+  first-demand columns cells 0
+    | Nothing = Right (Tree (name-arguments names body place) [index])
+    | Just (Demand position column value) =
+        split-rows owner span columns
+          (Row cells names body index place ∷ rest) position column value
+
+| A value outside the remaining ones cannot occur here, so `split-rows` is
+| only reached with rows that agree with every earlier answer.
+split-rows : String → TextSpan → List MatchColumn → List MatchRow → Nat →
+             MatchColumn → Int → Either TextFrontendError MatchTree
+split-rows owner span columns rows position (Column name typ values) value =
+  match-rows owner span
+    (replace-column position (Column name typ (Just [value])) columns)
+    (rows-equal position value rows)
+    | Left err = Left err
+    | Right (Tree equal used) =
+        match-rows owner span
+          (replace-column position
+            (Column name typ (remaining-values value values)) columns)
+          (rows-unequal position value rows)
+          | Left err = Left err
+          | Right (Tree different others) =
+              Right (Tree (value-test name typ value equal different span)
+                (Builtin.List._++_ used others))
+
+remaining-values : Int → Maybe (List Int) → Maybe (List Int)
+remaining-values _ Nothing = Nothing
+remaining-values value (Just values) = Just (without-value value values)
+
+value-test : String → String → Int → TextExpression → TextExpression →
+             TextSpan → TextExpression
+value-test name typ value equal different span =
+  (if (primStringEquality typ "Boolean64")
+      (boolean-test name value equal different span)
+      (ConditionalExpression
+        (TestExpression name (value-expression typ value span) span)
+        equal
+        different
+        span))
+
+boolean-test : String → Int → TextExpression → TextExpression → TextSpan →
+               TextExpression
+boolean-test name value equal different span =
+  (if (match-integer=? value (pos 1))
+      (ConditionalExpression (VariableExpression name span) equal
+        different span)
+      (ConditionalExpression (VariableExpression name span) different
+        equal span))
+
+replace-column : Nat → MatchColumn → List MatchColumn → List MatchColumn
+replace-column _ _ [] = []
+replace-column zero column (_ ∷ rest) = column ∷ rest
+replace-column (S index) column (first ∷ rest) =
+  first ∷ replace-column index column rest
+
+cell-at : Nat → List MatchCell → MatchCell
+cell-at _ [] = AnyCell
+cell-at zero (cell ∷ _) = cell
+cell-at (S index) (_ ∷ rest) = cell-at index rest
+
+row-cells : MatchRow → List MatchCell
+row-cells (Row cells _ _ _ _) = cells
+
+rows-equal : Nat → Int → List MatchRow → List MatchRow
+rows-equal _ _ [] = []
+rows-equal position value (row ∷ rest) =
+  cell-at position (row-cells row)
+    | AnyCell = row ∷ rows-equal position value rest
+    | ValueCell wanted =
+        (if (match-integer=? wanted value)
+            (row ∷ rows-equal position value rest)
+            (rows-equal position value rest))
+
+rows-unequal : Nat → Int → List MatchRow → List MatchRow
+rows-unequal _ _ [] = []
+rows-unequal position value (row ∷ rest) =
+  cell-at position (row-cells row)
+    | AnyCell = row ∷ rows-unequal position value rest
+    | ValueCell wanted =
+        (if (match-integer=? wanted value)
+            (rows-unequal position value rest)
+            (row ∷ rows-unequal position value rest))
+
+| A clause's names are let bindings of its arguments, so lowering applies
+| the scope rules it already has.
+name-arguments : List MatchName → TextExpression → TextSpan → TextExpression
+name-arguments [] body _ = body
+name-arguments (Naming name argument ∷ rest) body span =
+  LetExpression name (VariableExpression argument span)
+    (name-arguments rest body span) span
+
+
+;;; V. Functions
+
+| No source name starts with a digit, so these cannot capture one.
+argument-columns : List TextData → List String → Nat → List MatchColumn
+argument-columns _ [] _ = []
+argument-columns _ (_ ∷ []) _ = []
+argument-columns types (typ ∷ rest) index =
+  (Column (primShowNat index) typ (type-values typ types)) ∷ argument-columns types rest (S index)
+
+column-names : List MatchColumn → List String
+column-names [] = []
+column-names (Column name _ _ ∷ rest) = name ∷ column-names rest
+
+plain-parameters : List TextData → List TextPattern → Maybe (List String)
+plain-parameters _ [] = Just []
+plain-parameters types (NamePattern name _ ∷ rest) =
+  known-constructor name types
+    | Just _ = Nothing
+    | Nothing =
+        plain-parameters types rest
+          | Nothing = Nothing
+          | Just names = Just (name ∷ names)
+plain-parameters _ _ = Nothing
+
+| One clause that only names its parameters needs no matching.
+elaborate-function : List TextData → TextFunction →
+                     Either TextFrontendError TextDefinition
+elaborate-function types (Function name chain (Clause patterns body at ∷ []) span) =
+  plain-parameters types patterns
+    | Nothing =
+        elaborate-clauses types name chain [(Clause patterns body at)] span
+    | Just parameters =
+        resolve-constructors types body
+          | Left err = Left err
+          | Right resolved = Right (Definition name parameters chain resolved span)
+elaborate-function types (Function name chain clauses span) =
+  elaborate-clauses types name chain clauses span
+
+elaborate-clauses : List TextData → String → List String →
+                    List TextClause → TextSpan →
+                    Either TextFrontendError TextDefinition
+elaborate-clauses types name chain clauses span =
+  let columns = argument-columns types chain 0 in
+  clause-rows name types columns clauses 0
+    | Left err = Left err
+    | Right rows =
+        match-rows name span columns rows
+          | Left err = Left err
+          | Right (Tree body used) =
+              unused-row used rows
+                | Just place = Left (UnreachableClause name place)
+                | Nothing =
+                    Right (Definition name (column-names columns) chain body span)
+
+unused-row : List Nat → List MatchRow → Maybe TextSpan
+unused-row _ [] = Nothing
+unused-row used (Row _ _ _ index span ∷ rest) =
+  (if (match-member? index used) (unused-row used rest) (Just span))
+
+match-member? : Nat → List Nat → Bool
+match-member? _ [] = False
+match-member? wanted (first ∷ rest) =
+  nat-equal? wanted first or match-member? wanted rest
+
+elaborate-functions : List TextData → List TextFunction →
+                      Either TextFrontendError (List TextDefinition)
+elaborate-functions _ [] = Right []
+elaborate-functions types (first ∷ rest) =
+  elaborate-function types first
+    | Left err = Left err
+    | Right definition =
+        elaborate-functions types rest
+          | Left err = Left err
+          | Right definitions = Right (definition ∷ definitions)
+
+elaborate-module : String → List TextData → List TextFunction →
+                   Either TextFrontendError TextModule
+elaborate-module name types functions =
+  elaborate-functions types functions
+    | Left err = Left err
+    | Right definitions = Right (Module name types definitions)

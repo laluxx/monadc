@@ -10253,6 +10253,7 @@ def command_ubsan(args: list[str], ctx: AppContext) -> int:
 BOOTSTRAP_INPUTS = (
     "core/Compiler/Bootstrap/Text/Syntax.mon",
     "core/Compiler/Bootstrap/Text/Lex.mon",
+    "core/Compiler/Bootstrap/Text/Match.mon",
     "core/Compiler/Bootstrap/Text/Parse.mon",
     "core/Compiler/Bootstrap/Text/Resolve.mon",
     "core/Compiler/Bootstrap/Text/Lower.mon",

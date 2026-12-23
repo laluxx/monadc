@@ -8,6 +8,7 @@ import Compiler.Bootstrap.Text.Lex
 import Compiler.Bootstrap.Text.Parse
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Lower
+import Compiler.Bootstrap.Text.Report
 import Compiler.IR.RuntimeHIR
 import Compiler.IR.TypedCFG
 import Compiler.Pass.Erasure.Construct
@@ -66,14 +67,14 @@ native-text-image lowered =
 compile-word-native : String → Either String ByteVector
 compile-word-native source =
   lex-monad-text source
-    | Left _ = Left "lexer: source is outside the textual word subset"
+    | Left err = Left (primStringAppend "lexer: " (text-error-message err))
     | Right tokens =
         parse-monad-module 256 tokens
-          | Left _ = Left "parser: expected a module of word definitions"
+          | Left err = Left (primStringAppend "parser: " (text-error-message err))
           | Right syntax =
               resolve-text-module syntax
-                | Left _ = Left "resolver: invalid name, type, binder, or function call"
+                | Left err = Left (primStringAppend "resolver: " (text-error-message err))
                 | Right resolved =
                     lower-text-module resolved
-                      | Left _ = Left "lowering: invalid or ill-typed word expression"
+                      | Left err = Left (primStringAppend "lowering: " (text-error-message err))
                       | Right lowered = native-text-image lowered

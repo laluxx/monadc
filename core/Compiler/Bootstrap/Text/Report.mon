@@ -1,0 +1,80 @@
+;;; Report.mon --- Say where a textual module was rejected, and why
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Bootstrap.Text.Report [text-error-message]
+
+
+join-words : List String → String
+join-words [] = ""
+join-words (first ∷ rest) = primStringAppend first (join-words rest)
+
+at-position : TextPosition → String → String
+at-position (At _ line column) message =
+  join-words
+    ["line ", primShowNat line, ", column ", primShowNat column, ": ", message]
+
+at-span : TextSpan → String → String
+at-span (Between start _) message = at-position start message
+
+quoted : String → String
+quoted name = join-words ["'", name, "'"]
+
+within : String → String → String
+within owner message = join-words ["in ", quoted owner, ": ", message]
+
+counted : String → Nat → Nat → String
+counted name wanted actual =
+  join-words
+    [quoted name, " takes ", primShowNat wanted, " argument(s), not ", primShowNat actual]
+
+
+text-error-message : TextFrontendError → String
+text-error-message (UnexpectedScalar place _) =
+  at-position place "this character is outside the textual word subset"
+text-error-message (MalformedNumber place) =
+  at-position place "malformed number"
+text-error-message (UnterminatedComment place) =
+  at-position place "this comment never ends"
+text-error-message (MissingToken _ wanted) =
+  join-words ["the file ends where ", wanted, " was expected"]
+text-error-message (UnexpectedToken span wanted) =
+  at-span span (primStringAppend "expected " wanted)
+text-error-message (ExcessiveExpressionDepth span) =
+  at-span span "this expression is nested too deeply"
+text-error-message (DuplicateSourceDefinition name) =
+  primStringAppend (quoted name) " is declared twice"
+text-error-message (DuplicateSourceBinder owner name) =
+  within owner (primStringAppend (quoted name) " is already bound")
+text-error-message (UnsupportedRuntimeType name) =
+  primStringAppend (quoted name) " uses a type the native subset lacks"
+text-error-message (InvalidSourceArity name wanted actual) =
+  counted name wanted actual
+text-error-message (UnboundTextVariable owner name) =
+  within owner (primStringAppend "nothing is named " (quoted name))
+text-error-message (UnresolvedTextFunction owner name) =
+  within owner (primStringAppend "no function is named " (quoted name))
+text-error-message (PrimitiveArityMismatch owner wanted actual) =
+  within owner
+    (join-words
+      ["an operation takes ", primShowNat wanted, " argument(s), not ", primShowNat actual])
+text-error-message (CallArityMismatch name wanted actual) =
+  counted name wanted actual
+text-error-message (LiteralOutOfRange span) =
+  at-span span "this number does not fit in Signed64"
+text-error-message (MismatchedRuntimeType span) =
+  at-span span "this has a different type than its context needs"
+text-error-message (ForbiddenSourceFeature name) =
+  primStringAppend "not allowed here: " name
+text-error-message (UnknownConstructor name span) =
+  at-span span (primStringAppend "no constructor is named " (quoted name))
+text-error-message (MissingClause name span) =
+  at-span span (primStringAppend (quoted name) " leaves some arguments unmatched")
+text-error-message (UnreachableClause name span) =
+  at-span span
+    (primStringAppend "earlier clauses already cover this one of " (quoted name))
