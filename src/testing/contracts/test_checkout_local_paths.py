@@ -281,6 +281,24 @@ class CheckoutLocalPathTests(unittest.TestCase):
             # Native Windows appends `.exe` to the requested output stem.
             self.assertTrue(generated_executable(output).exists(), warm.stdout)
 
+    def test_concurrent_compilers_share_a_cold_core_cache(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-core-cache-race-") as td:
+            temp = Path(td)
+            cache = temp / "core"
+            source = temp / "main.mon"
+            source.write_text("(module Main)\n(import Data.Bool)\n(import Data.String)\n"
+                              "(show (not? False))\n", encoding="utf-8")
+            env = {**os.environ, "MONAD_CORE": str(ROOT / "core"),
+                   "MONAD_CORE_CACHE": str(cache)}
+            compilers = [subprocess.Popen(
+                [str(MONAD), str(source), "-o", str(temp / f"program-{i}")],
+                cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT) for i in range(4)]
+            for compiler in compilers:
+                output, _ = compiler.communicate(timeout=120)
+                self.assertEqual(compiler.returncode, 0, output)
+            self.assertEqual(list(cache.glob(".build-*")), [])
+
     def test_core_cache_override_keeps_shared_objects_outside_fixture_home(self):
         with tempfile.TemporaryDirectory(prefix="monadc-core-cache-override-") as td:
             temp = Path(td)

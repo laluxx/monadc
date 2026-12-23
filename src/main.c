@@ -2355,6 +2355,48 @@ static bool is_persistent_core_object(const char *path) {
          strncmp(path, prefix, (size_t)length) == 0;
 }
 
+/* Concurrent compilers share the core cache. Each builds a module's object and
+ * metadata in a directory of its own, so that no other process can start
+ * using an intermediate object that is about to be packed and removed.
+ * Returns the private spelling of a shared object path, or NULL. */
+static char *private_object_path(const char *object_path) {
+  if (!is_persistent_core_object(object_path))
+    return NULL;
+  const char *name = strrchr(object_path, '/') + 1;
+  int directory_length = (int)(name - object_path);
+  char directory[4096];
+  int length = snprintf(directory, sizeof(directory), "%.*s.build-%ld",
+                        directory_length, object_path, (long)getpid());
+  if (length < 0 || (size_t)length >= sizeof(directory))
+    return NULL;
+  if (monad_mkdir(directory) != 0 && errno != EEXIST)
+    return NULL;
+  size_t size = (size_t)length + 1 + strlen(name) + 1;
+  char *path = malloc(size);
+  if (path)
+    snprintf(path, size, "%s/%s", directory, name);
+  return path;
+}
+
+/* Moves one finished file from the private directory into the cache. */
+static void publish_private_file(const char *private_path,
+                                 const char *object_path,
+                                 const char *extension) {
+  int stem = (int)(strrchr(object_path, '.') - object_path);
+  size_t size = (size_t)stem + strlen(extension) + 1;
+  char *target = malloc(size);
+  if (target)
+    snprintf(target, size, "%.*s%s", stem, object_path, extension);
+  if (target && file_exists(private_path)) {
+#if defined(_WIN32)
+    remove(target); /* rename() does not replace a file on Windows. */
+#endif
+    if (rename(private_path, target) != 0)
+      remove(private_path);
+  }
+  free(target);
+}
+
 static bool is_published_module_object(const char *path) {
   if (!path)
     return false;
@@ -5962,6 +6004,14 @@ static CompiledModule *compile_one_inner(const char *source_path,
       !skip_emit ||
       (semantic_cache_enabled() &&
        semantic_cache_eligible(cm, my_source_path, source, &exprs));
+  char *shared_path = NULL;
+  char *private_path = object_emitted ? private_object_path(obj_path) : NULL;
+  if (private_path) {
+    shared_path = obj_path;
+    obj_path = private_path;
+    free(cm->obj_path);
+    cm->obj_path = strdup(obj_path);
+  }
   if (object_emitted) {
     MonDiagnosticId failure_id;
     char failure_message[1024];
@@ -6053,7 +6103,8 @@ static CompiledModule *compile_one_inner(const char *source_path,
     char *interface_path = semantic_cache_path(obj_path);
     char *semantic_path =
         semantic_published ? semantic_cache_path(obj_path) : NULL;
-    char *module_path = semantic_cache_path(obj_path);
+    char *module_path =
+        semantic_cache_path(shared_path ? shared_path : obj_path);
     bool packed = false;
     if (interface_path && module_path) {
       strcpy(strrchr(interface_path, '.'), ".mqti");
@@ -6080,10 +6131,27 @@ static CompiledModule *compile_one_inner(const char *source_path,
       remove(interface_path);
       if (semantic_path)
         remove(semantic_path);
+    } else if (shared_path) {
+      /* The object goes last: readers require its metadata beside it. */
+      if (interface_path)
+        publish_private_file(interface_path, shared_path, ".mqti");
+      if (semantic_path)
+        publish_private_file(semantic_path, shared_path,
+                             strrchr(semantic_path, '.'));
+      publish_private_file(obj_path, shared_path, ".o");
     }
     free(interface_path);
     free(semantic_path);
     free(module_path);
+  }
+  if (shared_path) {
+    char *name = strrchr(obj_path, '/');
+    *name = '\0';
+    rmdir(obj_path);
+    free(obj_path);
+    obj_path = shared_path;
+    free(cm->obj_path);
+    cm->obj_path = strdup(obj_path);
   }
 
   ///// Cleanup
