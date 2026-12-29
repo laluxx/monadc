@@ -1,0 +1,199 @@
+;;; Cycle 69 -- atomic V256 physical home pairs, independent transition replay.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector256
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+import Compiler.Pass.TypedCFG.MixedRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterAudit
+
+module Compiler.Test.X64.WideRegisterAllocation where
+
+wide69-types : List ScalarType
+wide69-types = [ScalarVector256 I64x4,ScalarVector256 F64x4,ScalarI64]
+
+wide69-frame : CFGFramePlan
+wide69-frame = CFGFrame wide69-types [] wide69-types (scalar-home-plan wide69-types []) []
+
+wide69-low : EffectiveAddress
+wide69-low = word-home-address 31
+
+wide69-high : EffectiveAddress
+wide69-high = word-home-address 15
+
+wide69-other : EffectiveAddress
+wide69-other = word-home-address 63
+
+wide69-owner : MixedXMMResidence
+wide69-owner = MixedPair 31 (ScalarVector256 I64x4) XMM8 XMM9
+
+wide69-plan : MixedPlan
+wide69-plan = MixedAllocation [] [wide69-owner]
+
+wide69-stream : List (List ScalarMachine)
+wide69-stream =
+  [[ScalarEnterFrame 96,ScalarWide (WideStore wide69-low)],
+   [ScalarWide (WideLoad wide69-low),ScalarWide (WideLoad wide69-low),
+    ScalarWide (WideLoad wide69-low),ScalarWide (WideLoad wide69-low),
+    ScalarDirectCall "clobber",ScalarWide (WideLoad wide69-low),
+    ScalarWideAssign (WideLoad wide69-low) wide69-other,
+    ScalarWideAssign (WideLoad wide69-other) wide69-low,ScalarLeaveFrame]]
+
+wide69-admission-law : Bool
+wide69-admission-law = mixed-plan-valid? wide69-frame wide69-stream wide69-plan
+
+wide69-ranked-pair-law : Bool
+wide69-ranked-pair-law =
+  mixed-plan wide69-frame wide69-stream
+    | Just (MixedAllocation [] [MixedPair 31 (ScalarVector256 I64x4) XMM8 XMM9]) = True
+    | _ = False
+
+wide69-no-half-law : Bool
+wide69-no-half-law =
+  mixed-xmm-assign wide69-frame [XMM8] [WordTouches 31 200]
+    | [] = True
+    | _ = False
+
+wide69-duplicate-color-law : Bool
+wide69-duplicate-color-law =
+  not (mixed-plan-valid? wide69-frame wide69-stream
+    (MixedAllocation [] [MixedPair 31 (ScalarVector256 I64x4) XMM8 XMM8]))
+
+wide69-inexact-type-law : Bool
+wide69-inexact-type-law =
+  not (mixed-plan-valid? wide69-frame wide69-stream
+    (MixedAllocation [] [MixedPair 31 (ScalarVector256 F64x4) XMM8 XMM9]))
+
+wide69-single-wide-owner-law : Bool
+wide69-single-wide-owner-law =
+  not (mixed-plan-valid? wide69-frame wide69-stream
+    (MixedAllocation [] [MixedXMM 31 (ScalarVector256 I64x4) XMM8]))
+
+wide69-overlapping-colors-law : Bool
+wide69-overlapping-colors-law =
+  not (mixed-plan-valid? wide69-frame wide69-stream
+    (MixedAllocation [] [wide69-owner,MixedPair 63 (ScalarVector256 F64x4) XMM9 XMM8]))
+
+wide69-explicit-clobber-law : Bool
+wide69-explicit-clobber-law =
+  not (mixed-plan-valid? wide69-frame [[ScalarEnterFrame 96,ScalarPacked (PackedMoveReg XMM8 XMM0),ScalarLeaveFrame]] wide69-plan)
+
+wide69-no-partial-address-law : Bool
+wide69-no-partial-address-law =
+  not (mixed-private-width? wide69-frame 16 15) and
+  not (mixed-private-width? wide69-frame 16 31) and mixed-private-width? wide69-frame 32 31
+
+wide69-exact-save-law : Bool
+wide69-exact-save-law =
+  mixed-code=? LegacySSE2Packed (mixed-xmm-save wide69-owner)
+    [ScalarPacked (PackedStore wide69-low XMM8),ScalarPacked (PackedStore wide69-high XMM9)]
+
+wide69-exact-reload-law : Bool
+wide69-exact-reload-law =
+  mixed-code=? LegacySSE2Packed (mixed-xmm-reload wide69-owner)
+    [ScalarPacked (PackedLoad XMM8 wide69-low),ScalarPacked (PackedLoad XMM9 wide69-high)]
+
+wide69-direct-read-law : Bool
+wide69-direct-read-law =
+  mixed-produce 96 wide69-plan (ScalarWide (WideLoad wide69-low))
+    | Just (MixedTransition [] [ScalarPacked (PackedMoveReg XMM0 XMM8),ScalarPacked (PackedMoveReg XMM10 XMM9)] []) = True
+    | _ = False
+
+wide69-direct-write-law : Bool
+wide69-direct-write-law =
+  mixed-produce 96 wide69-plan (ScalarWide (WideStore wide69-low))
+    | Just (MixedTransition [] [ScalarPacked (PackedMoveReg XMM8 XMM0),ScalarPacked (PackedMoveReg XMM9 XMM10)] []) = True
+    | _ = False
+
+wide69-copy-out-law : Bool
+wide69-copy-out-law =
+  mixed-produce 96 wide69-plan (ScalarWideAssign (WideLoad wide69-low) wide69-other)
+    | Just piece = mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarWideAssign (WideLoad wide69-low) wide69-other) piece
+    | Nothing = False
+
+wide69-copy-in-law : Bool
+wide69-copy-in-law =
+  mixed-produce 96 wide69-plan (ScalarWideAssign (WideLoad wide69-other) wide69-low)
+    | Just piece = mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarWideAssign (WideLoad wide69-other) wide69-low) piece
+    | Nothing = False
+
+wide69-reversed-direct-law : Bool
+wide69-reversed-direct-law =
+  not (mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarWide (WideLoad wide69-low))
+    (MixedTransition [] [ScalarPacked (PackedMoveReg XMM0 XMM9),ScalarPacked (PackedMoveReg XMM10 XMM8)] []))
+
+wide69-call-sync-law : Bool
+wide69-call-sync-law =
+  mixed-produce 96 wide69-plan (ScalarDirectCall "clobber")
+    | Just piece = mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarDirectCall "clobber") piece
+    | Nothing = False
+
+wide69-torn-call-save-law : Bool
+wide69-torn-call-save-law =
+  not (mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarDirectCall "clobber")
+    (MixedTransition [ScalarPacked (PackedStore wide69-low XMM8)] [ScalarDirectCall "clobber"] (mixed-xmm-reload wide69-owner)))
+
+wide69-torn-call-reload-law : Bool
+wide69-torn-call-reload-law =
+  not (mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarDirectCall "clobber")
+    (MixedTransition (mixed-xmm-save wide69-owner) [ScalarDirectCall "clobber"] [ScalarPacked (PackedLoad XMM8 wide69-low)]))
+
+wide69-wrong-upper-law : Bool
+wide69-wrong-upper-law =
+  not (mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarDirectCall "clobber")
+    (MixedTransition [ScalarPacked (PackedStore wide69-low XMM8),ScalarPacked (PackedStore wide69-other XMM9)]
+      [ScalarDirectCall "clobber"] (mixed-xmm-reload wide69-owner)))
+
+wide69-opaque-permute-law : Bool
+wide69-opaque-permute-law =
+  mixed-produce 96 wide69-plan (ScalarWide (WideQwordPermute wide69-low 27))
+    | Just piece = mixed-piece-valid? LegacySSE2Packed 96 wide69-plan (ScalarWide (WideQwordPermute wide69-low 27)) piece
+    | Nothing = False
+
+wide69-initialization-law : Bool
+wide69-initialization-law =
+  mixed-code=? LegacySSE2Packed (mixed-initialize [wide69-owner])
+    [ScalarWordBits 0,ScalarSSE (ScalarBitsIn Binary64 XMM8 RAX),ScalarSSE (ScalarBitsIn Binary64 XMM9 RAX)]
+
+wide69-float-pair-law : Bool
+wide69-float-pair-law =
+  mixed-plan-valid? wide69-frame wide69-stream
+    (MixedAllocation [] [MixedPair 63 (ScalarVector256 F64x4) XMM8 XMM9])
+
+wide69-avx2 : FPFeature
+wide69-avx2 = ObservedVectorTarget (VectorObservation 7 469762048 32 6)
+
+wide69-ymm-write-law : Bool
+wide69-ymm-write-law =
+  mixed-produce 96 wide69-plan (ScalarYMMWrite wide69-low XMM0)
+    | Just (MixedTransition [] [ScalarYMMWrite _ XMM0]
+        [ScalarPacked (PackedLoad XMM8 _),ScalarPacked (PackedLoad XMM9 _)]) = True
+    | _ = False
+
+wide69-ymm-read-law : Bool
+wide69-ymm-read-law =
+  mixed-produce 96 wide69-plan (ScalarYMMRead XMM0 wide69-low)
+    | Just piece = mixed-piece-valid? wide69-avx2 96 wide69-plan (ScalarYMMRead XMM0 wide69-low) piece
+    | Nothing = False
+
+wide69-native-copy-law : Bool
+wide69-native-copy-law =
+  mixed-produce 96 wide69-plan (ScalarWideAssign (WideLoad wide69-low) wide69-other)
+    | Just piece = mixed-piece-valid? wide69-avx2 96 wide69-plan (ScalarWideAssign (WideLoad wide69-low) wide69-other) piece
+    | Nothing = False

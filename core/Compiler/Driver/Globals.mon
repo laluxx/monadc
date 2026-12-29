@@ -1,0 +1,199 @@
+;;; Globals.mon --- source-facing mixed ELF compilation.
+;;; The scalar and CFG selectors consume the same disjoint contract table.
+;;; Data initializers are checked against the complete table (forward and
+;;; self references are allowed). Code and data are emitted separately
+;;; as ordinary ET_REL files, then the closed linker checks all providers.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.Target.X64.SSE2
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.TLSLink
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Driver.Symbols
+
+module Compiler.Driver.Globals where
+
+data GlobalCompileError :: Set
+  GlobalContractFailure : SymbolCompileError → GlobalCompileError
+  GlobalSourceFailure : GlobalAdmissionError → GlobalCompileError
+  GlobalCompileDataFailure : DataObjectError → GlobalCompileError
+  GlobalCompileLinkFailure : GlobalLinkError → GlobalCompileError
+  GlobalCompileTLSFailure : TLSLinkError → GlobalCompileError
+  GlobalCompileNoData : GlobalCompileError
+
+data GlobalObjectBundle :: Set
+  GlobalObjects : List StaticInput → List DataELF → GlobalObjectBundle
+
+global-bundle-code : GlobalObjectBundle → List StaticInput
+global-bundle-code (GlobalObjects codes _) = codes
+
+global-bundle-data : GlobalObjectBundle → List DataELF
+global-bundle-data (GlobalObjects _ objects) = objects
+
+global-initial-relocations : GlobalInitializer → List ExternalRelocation
+global-initial-relocations (GlobalBits _) = []
+global-initial-relocations (GlobalFunctionPointer target) = [ReferenceAt 0 target Absolute64 (pos 0)]
+global-initial-relocations (GlobalDataPointer target offset) = [ReferenceAt 0 target Absolute64 (pos offset)]
+global-initial-relocations GlobalZeroFill = []
+global-initial-relocations (GlobalByteImage _ fields) = global-storage-relocations fields
+
+global-storage-relocations : List GlobalStorageRelocation → List ExternalRelocation
+global-storage-relocations [] = []
+global-storage-relocations (GlobalFunctionField at target ∷ rest) =
+  ReferenceAt at target Absolute64 (pos 0) ∷ global-storage-relocations rest
+global-storage-relocations (GlobalDataField at target offset ∷ rest) =
+  ReferenceAt at target Absolute64 (pos offset) ∷ global-storage-relocations rest
+
+global-write-definition : GlobalDefinition → Either DataObjectError DataELF
+global-write-definition definition
+  | global-tls? definition ->
+      global-initial-bytes definition
+        | Left err = Left (DataByteFailure err)
+        | Right bytes = write-tls-data-object (global-name definition) (global-alignment definition) (global-size definition) bytes
+  | global-zero-fill? definition -> write-zero-data-object (global-name definition) (global-alignment definition) (global-size definition)
+  | otherwise ->
+      global-initial-bytes definition
+        | Left err = Left (DataByteFailure err)
+        | Right bytes =
+            write-data-object (global-name definition) (global-writable? definition)
+              (global-alignment definition) bytes (global-initial-relocations (global-initializer definition))
+
+compile-global-definition : List ScalarSignature → GlobalDefinition → Either GlobalCompileError DataELF
+compile-global-definition signatures definition =
+  global-check-initializer signatures definition
+    | Left err = Left (GlobalSourceFailure err)
+    | Right _ =
+        global-write-definition definition
+          | Left err = Left (GlobalCompileDataFailure err)
+          | Right object =
+              readback-data-object object
+                | Left err = Left (GlobalCompileDataFailure err)
+                | Right checked = Right checked
+
+compile-global-definitions : List ScalarSignature → List GlobalDefinition → Either GlobalCompileError (List DataELF)
+compile-global-definitions _ [] = Right []
+compile-global-definitions signatures (definition ∷ rest) =
+  compile-global-definition signatures definition
+    | Left err = Left err
+    | Right object =
+        compile-global-definitions signatures rest
+          | Left err = Left err
+          | Right objects = Right (object ∷ objects)
+
+global-admit-program : FPFeature → List ScalarSignature → List ScalarSignature → List GlobalDefinition →
+                       Either GlobalCompileError (List ScalarSignature)
+global-admit-program feature defined declarations globals =
+  symbol-admit-contracts feature defined (declarations ++ global-signatures globals)
+    | Left err = Left (GlobalContractFailure err)
+    | Right signatures =
+        global-check-initializers signatures globals
+          | Left err = Left (GlobalSourceFailure err)
+          | Right _ = Right signatures
+
+global-build-bundle : List StaticInput → List DataELF → Either GlobalCompileError GlobalObjectBundle
+global-build-bundle codes objects
+  | nat-equal? (length objects) 0 and not (static-has-got? codes or static-has-gd? codes) -> Left GlobalCompileNoData
+  | otherwise -> Right (GlobalObjects codes objects)
+
+compile-global-scalar-objects : FPFeature → List ScalarSignature → List GlobalDefinition → List ScalarFunction →
+                                 Either GlobalCompileError GlobalObjectBundle
+compile-global-scalar-objects feature declarations globals sources =
+  global-admit-program feature (scalar-signatures sources) declarations globals
+    | Left err = Left err
+    | Right signatures =
+        compile-declared-scalar-objects feature (declarations ++ global-signatures globals) sources
+          | Left err = Left (GlobalContractFailure err)
+          | Right codes =
+              compile-global-definitions signatures globals
+                | Left err = Left err
+                | Right objects = global-build-bundle codes objects
+
+compile-global-cfg-objects : FPFeature → List ScalarSignature → List GlobalDefinition → List TypedCFGFunction →
+                              Either GlobalCompileError GlobalObjectBundle
+compile-global-cfg-objects feature declarations globals sources =
+  global-admit-program feature (cfg-signatures sources) declarations globals
+    | Left err = Left err
+    | Right signatures =
+        compile-declared-cfg-objects feature (declarations ++ global-signatures globals) sources
+          | Left err = Left (GlobalContractFailure err)
+          | Right codes =
+              compile-global-definitions signatures globals
+                | Left err = Left err
+                | Right objects = global-build-bundle codes objects
+
+global-link-bundle : String → GlobalObjectBundle → Either GlobalCompileError GlobalExecutable
+global-link-bundle entry (GlobalObjects codes objects)
+  | global-has-tls-data? objects or static-has-tls? codes ->
+      link-tls-executable entry codes objects
+        | Left err = Left (GlobalCompileTLSFailure err)
+        | Right executable = Right executable
+  | otherwise ->
+      link-global-executable entry codes objects
+        | Left err = Left (GlobalCompileLinkFailure err)
+        | Right executable = Right executable
+
+global-verify-bundle : String → List StaticInput → List DataELF → ByteVector → Either GlobalCompileError ()
+global-verify-bundle entry codes objects file
+  | global-has-tls-data? objects or static-has-tls? codes ->
+      verify-tls-executable entry codes objects file
+        | Left err = Left (GlobalCompileTLSFailure err)
+        | Right _ = Right ()
+  | otherwise ->
+      verify-global-executable entry codes objects file
+        | Left err = Left (GlobalCompileLinkFailure err)
+        | Right _ = Right ()
+
+compile-global-scalar-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                    List ScalarFunction → Either GlobalCompileError GlobalExecutable
+compile-global-scalar-executable feature entry declarations globals sources =
+  scalar-check-entry entry (scalar-signatures sources)
+    | Left err = Left (GlobalContractFailure (SymbolScalarFailure err))
+    | Right _ =
+        compile-global-scalar-objects feature declarations globals sources
+          | Left err = Left err
+          | Right bundle = global-link-bundle entry bundle
+
+compile-global-cfg-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                 List TypedCFGFunction → Either GlobalCompileError GlobalExecutable
+compile-global-cfg-executable feature entry declarations globals sources =
+  scalar-check-entry entry (cfg-signatures sources)
+    | Left err = Left (GlobalContractFailure (SymbolScalarFailure err))
+    | Right _ =
+        compile-global-cfg-objects feature declarations globals sources
+          | Left err = Left err
+          | Right bundle = global-link-bundle entry bundle
+
+verify-global-scalar-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                   List ScalarFunction → ByteVector → Either GlobalCompileError ()
+verify-global-scalar-executable feature entry declarations globals sources file =
+  scalar-check-entry entry (scalar-signatures sources)
+    | Left err = Left (GlobalContractFailure (SymbolScalarFailure err))
+    | Right _ =
+        compile-global-scalar-objects feature declarations globals sources
+          | Left err = Left err
+          | Right (GlobalObjects codes objects) =
+              global-verify-bundle entry codes objects file
+
+verify-global-cfg-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                List TypedCFGFunction → ByteVector → Either GlobalCompileError ()
+verify-global-cfg-executable feature entry declarations globals sources file =
+  scalar-check-entry entry (cfg-signatures sources)
+    | Left err = Left (GlobalContractFailure (SymbolScalarFailure err))
+    | Right _ =
+        compile-global-cfg-objects feature declarations globals sources
+          | Left err = Left err
+          | Right (GlobalObjects codes objects) =
+              global-verify-bundle entry codes objects file

@@ -1,7 +1,11 @@
-define last :: [a] -> a?
-  []     -> nil
-  [x]    -> x
-  [_|xs] -> last xs
+
+;; define last :: [a] -> a?
+;;   []     -> nil
+;;   [x]    -> x
+;;   [_|xs] -> last xs
+
+
+;; show last "meow"
 
 
 
@@ -20,13 +24,12 @@ define last :: [a] -> a?
 
 
 
+;; define is? :: Int -> Int 1 -> 420 + 1 1 -> 69
+;; define is? :: Int -> Int 1 -> (420 + 1) 1 -> 69
+;; define is? :: Int -> Int 1 -> 420 (+ 1 1) -> 69
+;; ;; show is? 1
 
-define is? :: Int -> Int 1 -> 420 + 1 1 -> 69
-define is? :: Int -> Int 1 -> (420 + 1) 1 -> 69
-define is? :: Int -> Int 1 -> 420 (+ 1 1) -> 69
-show is? 1
-
-;; xs = map (+ 3) [1 2 3] ; <- This is supposed to be an array
+;; ;; xs = map (+ 3) [1 2 3] ; <- This is supposed to be an array
 
 ;; last :: [a]    -> a?
 ;;         []     -> nil
@@ -35,8 +38,12 @@ show is? 1
 
 ;; for 10 show (last "ciao") ++ "llare"
 
-;; ;; show last xs
-;; thing = False
+;; ;; ;; show last xs
 
-;; if (!thing) show "ciao"
+
+
+
+thing = False
+
+if (!thing) show "ciao"
 

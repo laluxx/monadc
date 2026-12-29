@@ -1,0 +1,288 @@
+;;; Cycle 54 native obligations. These laws require native Monad checking
+;;; and evaluation; the separate Python/C campaign cannot discharge them.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Vector256
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Driver.Symbols
+
+module Compiler.Test.X64.SymbolCalls where
+
+symbol54-contract : ScalarSignature
+symbol54-contract = ScalarContract "callee54" [ScalarI64] ScalarI64
+
+symbol54-context : ScalarContext
+symbol54-context = ScalarTypes [ScalarPtr,ScalarI64,ScalarPtr] []
+
+symbol54-address-law : Bool
+symbol54-address-law =
+  scalar-infer [symbol54-contract] symbol54-context (ScalarFunctionAddress "callee54")
+    | Right ScalarPtr = True
+    | _ = False
+
+symbol54-missing-address-law : Bool
+symbol54-missing-address-law =
+  scalar-infer [symbol54-contract] symbol54-context (ScalarFunctionAddress "missing")
+    | Left (ScalarMissingSignature _) = True
+    | _ = False
+
+symbol54-call-law : Bool
+symbol54-call-law =
+  scalar-infer [symbol54-contract] symbol54-context
+    (ScalarIndirectCall "callee54" (FPParameter 0) [FPParameter 1])
+    | Right ScalarI64 = True
+    | _ = False
+
+symbol54-word-target-law : Bool
+symbol54-word-target-law =
+  scalar-infer [symbol54-contract] symbol54-context
+    (ScalarIndirectCall "callee54" (FPParameter 1) [FPParameter 1])
+    | Left (ScalarOperandType ScalarPtr ScalarI64) = True
+    | _ = False
+
+symbol54-arg-type-law : Bool
+symbol54-arg-type-law =
+  scalar-infer [symbol54-contract] symbol54-context
+    (ScalarIndirectCall "callee54" (FPParameter 0) [FPParameter 2])
+    | Left (ScalarOperandType ScalarI64 ScalarPtr) = True
+    | _ = False
+
+symbol54-arity-law : Bool
+symbol54-arity-law =
+  scalar-infer [symbol54-contract] symbol54-context
+    (ScalarIndirectCall "callee54" (FPParameter 0) [])
+    | Left (ScalarCallArity _ 1 0) = True
+    | _ = False
+
+symbol54-forward-target-law : Bool
+symbol54-forward-target-law =
+  scalar-infer [symbol54-contract] symbol54-context
+    (ScalarIndirectCall "callee54" (FPLocal 0) [FPParameter 1])
+    | Left (ScalarMissingOperand _) = True
+    | _ = False
+
+symbol54-register-call-law : Bool
+symbol54-register-call-law =
+  byte-vector=? (field-call-register RAX) [255,208] and
+  byte-vector=? (field-call-register RSP) [255,212] and
+  byte-vector=? (field-call-register R11) [65,255,211] and
+  byte-vector=? (field-call-register R15) [65,255,215]
+
+symbol54-home-a : EffectiveAddress
+symbol54-home-a = BaseAddress RBP (negsuc 7)
+
+symbol54-home-b : EffectiveAddress
+symbol54-home-b = BaseAddress RBP (negsuc 15)
+
+symbol54-home-c : EffectiveAddress
+symbol54-home-c = BaseAddress RBP (negsuc 23)
+
+symbol54-call-bytes-law : Bool
+symbol54-call-bytes-law =
+  scalar-encode-machine (ScalarIndirectTarget "callee54" symbol54-home-a)
+    | Left _ = False
+    | Right bytes = byte-vector=? bytes [76,139,93,248,65,255,211]
+
+symbol54-lea-bytes-law : Bool
+symbol54-lea-bytes-law =
+  scalar-encode-machine (ScalarCodeAddress "callee54")
+    | Left _ = False
+    | Right bytes = byte-vector=? bytes [72,141,5,0,0,0,0]
+
+symbol54-lea-reference-law : Bool
+symbol54-lea-reference-law =
+  scalar-machine-reference 17 (ScalarCodeAddress "callee54")
+    | [ReferenceAt 20 name PCRelative32 (negsuc 3)] = primStringEquality name "callee54"
+    | _ = False
+
+symbol54-indirect-no-reference-law : Bool
+symbol54-indirect-no-reference-law =
+  scalar-machine-reference 17 (ScalarIndirectTarget "callee54" symbol54-home-a)
+    | [] = True
+    | _ = False
+
+symbol54-text : ByteVector
+symbol54-text = [72,141,5,0,0,0,0,232,0,0,0,0,195]
+
+symbol54-relocations : List ExternalRelocation
+symbol54-relocations =
+  [ReferenceAt 3 "callee54" PCRelative32 (negsuc 3),
+   ReferenceAt 8 "callee54" PLTRelative32 (negsuc 3)]
+
+symbol54-mixed-relocation-law : Bool
+symbol54-mixed-relocation-law =
+  symbol-relocation-invariants? symbol54-text symbol54-relocations and
+  not (call-relocation-invariants? symbol54-text symbol54-relocations)
+
+symbol54-incorrect-kind-law : Bool
+symbol54-incorrect-kind-law =
+  not (symbol-relocation-invariants? symbol54-text [ReferenceAt 3 "callee54" PLTRelative32 (negsuc 3)]) and
+  not (symbol-relocation-invariants? symbol54-text [ReferenceAt 8 "callee54" PCRelative32 (negsuc 3)]) and
+  not (symbol-relocation-invariants? symbol54-text [ReferenceAt 3 "callee54" Absolute64 (negsuc 3)])
+
+symbol54-negative-addend-law : Bool
+symbol54-negative-addend-law =
+  not (symbol-relocation-invariants? symbol54-text [ReferenceAt 3 "callee54" PCRelative32 (negsuc 2)]) and
+  not (symbol-relocation-invariants? symbol54-text [ReferenceAt 3 "callee54" PCRelative32 (pos 0)])
+
+symbol54-prefix-and-hole-law : Bool
+symbol54-prefix-and-hole-law =
+  not (symbol-relocation-invariants? [72,141,5,0,0,0] [ReferenceAt 3 "callee54" PCRelative32 (negsuc 3)]) and
+  not (symbol-relocation-invariants? [72,141,5,0,1,0,0] [ReferenceAt 3 "callee54" PCRelative32 (negsuc 3)]) and
+  not (symbol-relocation-invariants? [72,139,5,0,0,0,0] [ReferenceAt 3 "callee54" PCRelative32 (negsuc 3)])
+
+symbol54-duplicate-relocation-law : Bool
+symbol54-duplicate-relocation-law =
+  not (symbol-relocation-invariants? symbol54-text
+    [ReferenceAt 3 "callee54" PCRelative32 (negsuc 3),ReferenceAt 3 "callee54" PCRelative32 (negsuc 3)])
+
+symbol54-effect-law : Bool
+symbol54-effect-law =
+  external-effects=? [ExternalCodeAddressEffect "callee54",ExternalIndirectEffect "callee54" symbol54-home-a]
+    (external-machine-effects [ScalarCodeAddress "callee54",ScalarIndirectTarget "callee54" symbol54-home-a])
+
+symbol54-substitution-law : Bool
+symbol54-substitution-law =
+  not (external-effects=? [ExternalIndirectEffect "callee54" symbol54-home-a]
+    [ExternalCallEffect "callee54"]) and
+  not (external-effects=? [ExternalIndirectEffect "callee54" symbol54-home-a]
+    [ExternalIndirectEffect "callee54" symbol54-home-c]) and
+  not (external-effects=? [ExternalCodeAddressEffect "callee54"] [ExternalCodeAddressEffect "other"])
+
+symbol54-caller : ScalarFunction
+symbol54-caller = ScalarDefinition "caller54" [ScalarPtr,ScalarI64,ScalarPtr,ScalarI64]
+  [ScalarIndirectCall "callee54" (FPParameter 0) [FPParameter 1]] ScalarI64 (FPLocal 0)
+
+symbol54-callee : ScalarFunction
+symbol54-callee = ScalarDefinition "callee54" [ScalarI64] [] ScalarI64 (FPParameter 0)
+
+symbol54-entry : ScalarFunction
+symbol54-entry = ScalarDefinition "main" []
+  [ScalarFunctionAddress "callee54",ScalarBits ScalarI64 73,
+   ScalarIndirectCall "callee54" (FPLocal 0) [FPLocal 1]] ScalarI64 (FPLocal 2)
+
+symbol54-audit? : List ScalarMachine → Bool
+symbol54-audit? machine =
+  audit-scalar-machine [symbol54-contract] symbol54-caller machine
+    | Left _ = False
+    | Right _ = True
+
+symbol54-replace-target : EffectiveAddress → List ScalarMachine → List ScalarMachine
+symbol54-replace-target _ [] = []
+symbol54-replace-target replacement (ScalarIndirectTarget prototype _ ∷ rest) =
+  ScalarIndirectTarget prototype replacement ∷ symbol54-replace-target replacement rest
+symbol54-replace-target replacement (head ∷ rest) =
+  head ∷ symbol54-replace-target replacement rest
+
+symbol54-direct-substitution : List ScalarMachine → List ScalarMachine
+symbol54-direct-substitution [] = []
+symbol54-direct-substitution (ScalarIndirectTarget prototype _ ∷ rest) =
+  ScalarDirectCall prototype ∷ symbol54-direct-substitution rest
+symbol54-direct-substitution (head ∷ rest) =
+  head ∷ symbol54-direct-substitution rest
+
+| Replace the actual argument with a different I64 home. Destination
+| register, field size, frame ownership and call signature still match.
+symbol54-replace-argument : List ScalarMachine → List ScalarMachine
+symbol54-replace-argument [] = []
+symbol54-replace-argument (ScalarLoadWord RDI _ ∷ rest) =
+  ScalarLoadWord RDI (BaseAddress RBP (negsuc 31)) ∷ symbol54-replace-argument rest
+symbol54-replace-argument (head ∷ rest) =
+  head ∷ symbol54-replace-argument rest
+
+symbol54-audit-replay-law : Bool
+symbol54-audit-replay-law =
+  scalar-check-function [symbol54-contract] symbol54-caller
+    | Left _ = False
+    | Right checked =
+        scalar-lower-function [symbol54-contract] checked
+          | Left _ = False
+          | Right machine =
+              symbol54-audit? machine and
+              not (symbol54-audit? (symbol54-replace-target symbol54-home-b machine)) and
+              not (symbol54-audit? (symbol54-replace-target symbol54-home-c machine)) and
+              not (symbol54-audit? (symbol54-direct-substitution machine)) and
+              not (symbol54-audit? (symbol54-replace-argument machine))
+
+symbol54-static-link-law : Bool
+symbol54-static-link-law =
+  compile-scalar-executable LegacySSE2 "main" [symbol54-entry,symbol54-callee]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable LegacySSE2 "main" [symbol54-entry,symbol54-callee] (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+symbol54-cfg-link-law : Bool
+symbol54-cfg-link-law =
+  compile-cfg-executable LegacySSE2 "main" [cfg-from-scalar symbol54-entry,cfg-from-scalar symbol54-callee]
+    | Left _ = False
+    | Right _ = True
+
+symbol54-extern-object-law : Bool
+symbol54-extern-object-law =
+  compile-declared-scalar-objects LegacySSE2 [symbol54-contract] [symbol54-entry]
+    | Right [object] =
+        static-input-references object
+          | [ReferenceAt _ name PCRelative32 (negsuc 3)] = primStringEquality name "callee54"
+          | _ = False
+    | _ = False
+
+symbol54-unresolved-law : Bool
+symbol54-unresolved-law =
+  compile-declared-scalar-executable LegacySSE2 "main" [symbol54-contract] [symbol54-entry]
+    | Left (SymbolLinkFailure _) = True
+    | _ = False
+
+symbol54-shadow-law : Bool
+symbol54-shadow-law =
+  compile-declared-scalar-objects LegacySSE2 [symbol54-contract] [symbol54-callee]
+    | Left (SymbolDuplicateName _) = True
+    | _ = False
+
+symbol54-cfg-extern-law : Bool
+symbol54-cfg-extern-law =
+  compile-declared-cfg-objects LegacySSE2 [symbol54-contract] [cfg-from-scalar symbol54-caller]
+    | Right [object] =
+        static-input-references object
+          | [] = True
+          | _ = False
+    | _ = False
+
+
+symbol54-staged-homes-law : Bool
+symbol54-staged-homes-law =
+  external-argument-schedule=? [[symbol54-home-b],[]]
+    (external-staged-arguments False []
+      [ScalarLoadWord RAX symbol54-home-a,ScalarReserveStack 0,
+       ScalarLoadWord RDI symbol54-home-b,ScalarIndirectTarget "callee54" symbol54-home-a,
+       ScalarReleaseStack 0,ScalarReserveStack 0,ScalarDirectCall "other",ScalarReleaseStack 0])
+
+symbol54-staged-order-law : Bool
+symbol54-staged-order-law =
+  not (external-argument-schedule=? [[symbol54-home-a,symbol54-home-b]]
+    [[symbol54-home-b,symbol54-home-a]]) and
+  not (external-argument-schedule=? [[symbol54-home-a]] [[symbol54-home-a,symbol54-home-a]]) and
+  not (external-argument-schedule=? [[]] [])

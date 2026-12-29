@@ -1,0 +1,410 @@
+;;; Cycle 63 native obligations. GNU/Python tests cannot evaluate them.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.TLSLayout
+import Compiler.Format.ELF64.TLSRelax
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.TLSLink
+import Compiler.Driver.Globals
+
+module Compiler.Test.X64.TLSGeneralDynamic where
+
+gd63-definitions : List GlobalDefinition
+gd63-definitions =
+  [GlobalTLSObject "local63" ScalarI64 (GlobalBits 47),
+   GlobalTLSStorage "zero63" 13 16 GlobalZeroFill,
+   GlobalObject "normal63" ScalarI64 True (GlobalBits 25)]
+
+gd63-signatures : List ScalarSignature
+gd63-signatures = global-signatures gd63-definitions
+
+gd63-context : ScalarContext
+gd63-context = ScalarTypes [ScalarI64] []
+
+gd63-address-law : Bool
+gd63-address-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDAddress "zero63")
+    | Right ScalarPtr = True
+    | _ = False
+
+gd63-load-law : Bool
+gd63-load-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDLoad "local63" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+gd63-store-law : Bool
+gd63-store-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDStore "local63" ScalarI64 (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+gd63-ordinary-reject-law : Bool
+gd63-ordinary-reject-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDLoad "normal63" ScalarI64)
+    | Left _ = True
+    | _ = False
+
+gd63-storage-reject-law : Bool
+gd63-storage-reject-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDLoad "zero63" ScalarI64)
+    | Left _ = True
+    | _ = False
+
+gd63-representation-reject-law : Bool
+gd63-representation-reject-law =
+  scalar-infer gd63-signatures gd63-context (ScalarTLSGDLoad "local63" ScalarF64)
+    | Left _ = True
+    | _ = False
+
+gd63-reserved-signature-law : Bool
+gd63-reserved-signature-law =
+  scalar-infer (ScalarContract "__tls_get_addr" [ScalarPtr] ScalarPtr ∷ gd63-signatures) gd63-context
+    (ScalarTLSGDAddress "local63")
+    | Left _ = True
+    | _ = False
+
+gd63-reserved-storage-law : Bool
+gd63-reserved-storage-law =
+  scalar-infer (ScalarDataContract "__tls_get_addr" ScalarI64 True ∷ gd63-signatures) gd63-context
+    (ScalarTLSGDAddress "local63")
+    | Left _ = True
+    | _ = False
+
+gd63-encoding-law : Bool
+gd63-encoding-law =
+  scalar-encode-machine (ScalarTLSGDDataAddress "local63")
+    | Right bytes = byte-vector=? bytes [102,72,141,61,0,0,0,0,102,102,72,232,0,0,0,0]
+    | _ = False
+
+gd63-reference-law : Bool
+gd63-reference-law =
+  scalar-machine-reference 64 (ScalarTLSGDDataRead "local63" ScalarI64)
+    | [ReferenceAt 68 "local63" TLSGeneralDynamic32 (negsuc 3),
+       ReferenceAt 76 "__tls_get_addr" PLTRelative32 (negsuc 3)] = True
+    | _ = False
+
+gd63-read-barrier-law : Bool
+gd63-read-barrier-law =
+  vector-access (ScalarTLSGDDataRead "local63" ScalarI64)
+    | [VectorBarrier] = True
+    | _ = False
+
+gd63-address-barrier-law : Bool
+gd63-address-barrier-law =
+  vector-access (ScalarTLSGDDataAddress "local63")
+    | [VectorBarrier] = True
+    | _ = False
+
+gd63-effect-model-law : Bool
+gd63-effect-model-law =
+  not (external-effects=? [ExternalTLSGDReadEffect "local63" ScalarI64]
+    [ExternalTLSReadEffect "local63" ScalarI64]) and
+  not (external-effects=? [ExternalTLSGDReadEffect "local63" ScalarI64]
+    [ExternalTLSIEReadEffect "local63" ScalarI64])
+
+gd63-effect-target-law : Bool
+gd63-effect-target-law =
+  not (external-effects=? [ExternalTLSGDAddressEffect "local63"]
+    [ExternalTLSGDAddressEffect "zero63"])
+
+gd63-refs : List ExternalRelocation
+gd63-refs =
+  [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3),
+   ReferenceAt 12 "__tls_get_addr" PLTRelative32 (negsuc 3)]
+
+gd63-pair-law : Bool
+gd63-pair-law =
+  tls-gd-pairs-valid? tls-gd-address-bytes gd63-refs and
+  symbol-relocation-invariants? tls-gd-address-bytes gd63-refs
+
+gd63-orphan-reject-law : Bool
+gd63-orphan-reject-law =
+  not (tls-gd-pairs-valid? tls-gd-address-bytes
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3)])
+
+gd63-free-resolver-reject-law : Bool
+gd63-free-resolver-reject-law =
+  not (tls-gd-pairs-valid? [232,0,0,0,0]
+    [ReferenceAt 1 "__tls_get_addr" PLTRelative32 (negsuc 3)])
+
+gd63-wrong-symbol-reject-law : Bool
+gd63-wrong-symbol-reject-law =
+  not (tls-gd-pairs-valid? tls-gd-address-bytes
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3),
+     ReferenceAt 12 "other" PLTRelative32 (negsuc 3)])
+
+gd63-wrong-site-reject-law : Bool
+gd63-wrong-site-reject-law =
+  not (tls-gd-pairs-valid? tls-gd-address-bytes
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3),
+     ReferenceAt 11 "__tls_get_addr" PLTRelative32 (negsuc 3)])
+
+gd63-wrong-addend-reject-law : Bool
+gd63-wrong-addend-reject-law =
+  not (tls-gd-pairs-valid? tls-gd-address-bytes
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (pos 0),
+     ReferenceAt 12 "__tls_get_addr" PLTRelative32 (negsuc 3)]) and
+  not (tls-gd-pairs-valid? tls-gd-address-bytes
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3),
+     ReferenceAt 12 "__tls_get_addr" PLTRelative32 (pos 0)])
+
+gd63-wrong-prefix-reject-law : Bool
+gd63-wrong-prefix-reject-law =
+  not (tls-gd-pairs-valid? (tls-gd-address-prefix ++ zero-bytes 4 ++ [102,102,73,232] ++ zero-bytes 4) gd63-refs)
+
+gd63-initial-exec-role-law : Bool
+gd63-initial-exec-role-law =
+  tls-name? "local63" gd63-refs and not (tls-name? "__tls_get_addr" gd63-refs) and
+  ordinary-name? "__tls_get_addr" gd63-refs
+
+gd63-object : Either ELFError ELFObject
+gd63-object =
+  write-elf64-call-object "main" (tls-gd-address-bytes ++ [195])
+    ["local63","__tls_get_addr"] gd63-refs
+
+gd63-readback-law : Bool
+gd63-readback-law =
+  gd63-object
+    | Left _ = False
+    | Right object =
+        readback-elf object ["local63","__tls_get_addr"]
+          | Right _ = True
+          | _ = False
+
+gd63-writer-reject-law : Bool
+gd63-writer-reject-law =
+  write-elf64-call-object "main" (tls-gd-address-bytes ++ [195]) ["local63"]
+    [ReferenceAt 4 "local63" TLSGeneralDynamic32 (negsuc 3)]
+    | Left InvalidTLSGDPair = True
+    | _ = False
+
+gd63-relaxed-law : Bool
+gd63-relaxed-law =
+  tls-relax-code "main" (tls-gd-address-bytes ++ [195]) gd63-refs
+    | Right (TLSRelaxed bytes [ReferenceAt 12 "local63" TLSLocalOffset32 (pos 0)]) =
+        byte-vector=? bytes (tls-address-bytes ++ [195])
+    | _ = False
+
+gd63-multi-bytes : ByteVector
+gd63-multi-bytes = [144] ++ tls-gd-address-bytes ++ got-address-bytes ++ tls-gd-address-bytes ++ [195]
+
+gd63-multi-refs : List ExternalRelocation
+gd63-multi-refs =
+  [ReferenceAt 5 "a" TLSGeneralDynamic32 (negsuc 3), ReferenceAt 13 "__tls_get_addr" PLTRelative32 (negsuc 3),
+   ReferenceAt 20 "ordinary" GOTRelative32 (negsuc 3),
+   ReferenceAt 28 "b" TLSGeneralDynamic32 (negsuc 3), ReferenceAt 36 "__tls_get_addr" PLTRelative32 (negsuc 3)]
+
+gd63-multi-law : Bool
+gd63-multi-law =
+  tls-relax-code "main" gd63-multi-bytes gd63-multi-refs
+    | Right (TLSRelaxed bytes [ReferenceAt 13 "a" TLSLocalOffset32 (pos 0),
+      ReferenceAt 20 "ordinary" GOTRelative32 (negsuc 3), ReferenceAt 36 "b" TLSLocalOffset32 (pos 0)]) =
+        byte-vector=? bytes ([144] ++ tls-address-bytes ++ got-address-bytes ++ tls-address-bytes ++ [195])
+    | _ = False
+
+gd63-replay-tamper-law : Bool
+gd63-replay-tamper-law =
+  not (tls-relax-replayed? (tls-gd-address-bytes ++ [195]) gd63-refs
+    (TLSRelaxed (tls-address-bytes ++ [144]) [ReferenceAt 12 "local63" TLSLocalOffset32 (pos 0)]))
+
+gd63-replay-target-tamper-law : Bool
+gd63-replay-target-tamper-law =
+  not (tls-relax-replayed? tls-gd-address-bytes gd63-refs
+    (TLSRelaxed tls-address-bytes [ReferenceAt 12 "zero63" TLSLocalOffset32 (pos 0)]))
+
+gd63-replay-site-tamper-law : Bool
+gd63-replay-site-tamper-law =
+  not (tls-relax-replayed? tls-gd-address-bytes gd63-refs
+    (TLSRelaxed tls-address-bytes [ReferenceAt 4 "local63" TLSLocalOffset32 (pos 0)]))
+
+gd63-replay-prefix-tamper-law : Bool
+gd63-replay-prefix-tamper-law =
+  not (tls-relax-replayed? tls-gd-address-bytes gd63-refs
+    (TLSRelaxed tls-ie-address-bytes [ReferenceAt 12 "local63" TLSLocalOffset32 (pos 0)]))
+
+gd63-relaxed-import-law : Bool
+gd63-relaxed-import-law =
+  gd63-object
+    | Left _ = False
+    | Right object =
+        tls-relax-checked ["main","local63"] [StaticObject 0 ["local63","__tls_get_addr"] object]
+          | Right [input] =
+              not (static-has-gd-reference? (static-input-references input)) and
+              not (string-member? "__tls_get_addr" (static-input-imports input)) and
+              string-member? "local63" (static-input-imports input)
+          | _ = False
+
+gd63-collision-law : Bool
+gd63-collision-law =
+  gd63-object
+    | Left _ = False
+    | Right object =
+        tls-relax-checked ["main","local63","__tls_get_addr"] [StaticObject 0 ["local63","__tls_get_addr"] object]
+          | Left TLSRelaxReservedProvider = True
+          | _ = False
+
+gd63-missing-provider-law : Bool
+gd63-missing-provider-law =
+  gd63-object
+    | Left _ = False
+    | Right object =
+        tls-relax-checked ["main"] [StaticObject 0 ["local63","__tls_get_addr"] object]
+          | Left (TLSRelaxStaticFailure _) = True
+          | _ = False
+
+gd63-static-reject-law : Bool
+gd63-static-reject-law =
+  gd63-object
+    | Left _ = False
+    | Right object =
+        prepare-static-layout "main" [StaticObject 0 ["local63","__tls_get_addr"] object]
+          | Left (StaticUnsupportedTLS _) = True
+          | _ = False
+
+gd63-source : List ScalarFunction
+gd63-source =
+  [ScalarDefinition "main" []
+    [ScalarTLSGDLoad "local63" ScalarI64,
+     ScalarGOTGlobalLoad "normal63" ScalarI64,
+     ScalarWordBinary Add (FPLocal 0) (FPLocal 1),
+     ScalarTLSGDStore "local63" ScalarI64 (FPLocal 2),
+     ScalarTLSIELoad "local63" ScalarI64,
+     ScalarTLSLoad "local63" ScalarI64,
+     ScalarTLSGDLoad "local63" ScalarI64] ScalarI64 (FPLocal 6)]
+
+gd63-compiled : Either GlobalCompileError GlobalExecutable
+gd63-compiled = compile-global-scalar-executable LegacySSE2 "main" [] gd63-definitions gd63-source
+
+gd63-cfg : TypedCFGFunction
+gd63-cfg = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarTLSGDAddress "local63")] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarPtr] [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 0))] (CFGReturn (FPLocal 0))]
+  ScalarI64
+
+gd63-scalar-verify-law : Bool
+gd63-scalar-verify-law =
+  gd63-compiled
+    | Left _ = False
+    | Right image =
+        verify-global-scalar-executable LegacySSE2 "main" [] gd63-definitions gd63-source
+          (global-executable-bytes image)
+          | Right _ = True
+          | _ = False
+
+gd63-cfg-verify-law : Bool
+gd63-cfg-verify-law =
+  compile-global-cfg-executable LegacySSE2 "main" [] gd63-definitions [gd63-cfg]
+    | Left _ = False
+    | Right image =
+        verify-global-cfg-executable LegacySSE2 "main" [] gd63-definitions [gd63-cfg]
+          (global-executable-bytes image)
+          | Right _ = True
+          | _ = False
+
+gd63-no-resolver-law : Bool
+gd63-no-resolver-law =
+  gd63-compiled
+    | Left _ = False
+    | Right executable =
+        global-find-symbol "__tls_get_addr" (global-executable-layout executable)
+          | Nothing = True
+          | _ = False
+
+gd63-local-field : List ExternalRelocation → Maybe Nat
+gd63-local-field [] = Nothing
+gd63-local-field (ReferenceAt at _ TLSLocalOffset32 _ ∷ _) = Just at
+gd63-local-field (_ ∷ rest) = gd63-local-field rest
+
+gd63-tamper-law : Bool
+gd63-tamper-law =
+  gd63-compiled
+    | Left _ = False
+    | Right executable =
+        static-layout-units (global-code-layout (global-executable-layout executable))
+          | unit ∷ _ =
+              gd63-local-field (static-input-references (static-placement-input unit))
+                | Nothing = False
+                | Just at =
+                    let fileAt = nat-add 4096 (nat-add (static-placement-offset unit) at) in
+                    patch-range fileAt (zero-bytes 4) (global-executable-bytes executable)
+                      | Left _ = False
+                      | Right file =
+                          verify-global-scalar-executable LegacySSE2 "main" [] gd63-definitions gd63-source file
+                            | Left _ = True
+                            | _ = False
+          | _ = False
+
+gd63-offset-prefix-law : Bool
+gd63-offset-prefix-law =
+  gd63-compiled
+    | Left _ = False
+    | Right executable =
+        static-layout-units (global-code-layout (global-executable-layout executable))
+          | unit ∷ _ =
+              gd63-local-field (static-input-references (static-placement-input unit))
+                | Nothing = False
+                | Just at =
+                    let fileAt = nat-add 4096 (nat-add (static-placement-offset unit) at) in
+                    byte-vector=? tls-address-prefix
+                      (take-octets 12 (drop-octets (nat-sub fileAt 12) (global-executable-bytes executable)))
+          | _ = False
+
+gd63-object-only-law : Bool
+gd63-object-only-law =
+  compile-global-scalar-objects LegacySSE2 [ScalarTLSContract "foreign63" ScalarI64] []
+    [ScalarDefinition "probe63" [] [ScalarTLSGDLoad "foreign63" ScalarI64] ScalarI64 (FPLocal 0)]
+    | Right (GlobalObjects [input] []) =
+        static-has-gd-reference? (static-input-references input) and
+        string-member? "__tls_get_addr" (static-input-imports input)
+    | _ = False
+
+gd63-store-barrier-law : Bool
+gd63-store-barrier-law =
+  vector-access (ScalarTLSGDDataWrite "local63" ScalarF64 (BaseAddress RBP (negsuc 7)))
+    | [VectorOpaque 7,VectorBarrier] = True
+    | _ = False
+
+gd63-live-across-resolver-law : Bool
+gd63-live-across-resolver-law =
+  vector-interval (VectorCandidate 31 32)
+    [VectorAt 0 (VectorWrite 31 32),VectorAt 1 VectorBarrier,VectorAt 2 (VectorRead 31 32)]
+    | Nothing = True
+    | _ = False
+
+gd63-idle-state-law : Bool
+gd63-idle-state-law =
+  scalar-machine-owned? (ScalarBounds [] 8 []) ScalarIdle (ScalarTLSGDDataAddress "local63")
+
+gd63-pending-call-reject-law : Bool
+gd63-pending-call-reject-law =
+  not (scalar-machine-owned? (ScalarBounds [] 8 []) (ScalarStaging 16 []) (ScalarTLSGDDataAddress "local63"))
+
+gd63-invalid-home-reject-law : Bool
+gd63-invalid-home-reject-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarI64] 8 []) ScalarIdle
+    (ScalarTLSGDDataWrite "local63" ScalarI64 (BaseAddress RBP (negsuc 15))))

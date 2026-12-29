@@ -7,7 +7,7 @@
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Linux%20CMake&label=Linux" alt="Linux build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Windows%20MSYS2%20UCRT64%20CMake&label=Windows" alt="Windows build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml"><img src="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml/badge.svg?branch=main" alt="Self-hosting status"></a>
-  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20128%20modules&amp;label=native%20modules&amp;color=c8402f" alt="Compiler modules that compile natively"></a>
+  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20138%20modules&amp;label=native%20modules&amp;color=c8402f" alt="Compiler modules that compile natively"></a>
   <a href="https://github.com/laluxx/monadc/releases"><img src="https://img.shields.io/github/v/release/laluxx/monadc?color=28483a" alt="Latest release"></a>
   <a href="https://github.com/laluxx/monadc/commits/main"><img src="https://img.shields.io/github/last-commit/laluxx/monadc?color=28483a" alt="Last commit"></a>
 </p>
@@ -113,6 +113,61 @@ build/bin/monad --backend=x86-64 answer.mon -o answer
 ./answer; echo $?   # 42
 ```
 
+On Linux x86-64, a top-level line declaring `main : Signed64`
+selects the owned driver automatically for ordinary
+executable builds and runs. Use `--backend=llvm` to select LLVM explicitly.
+A `Boolean64` entry is diagnosed by the owned resolver because the process
+entry must return a signed word. Other entry types default to LLVM.
+With `--backend=x86-64`, unshadowed `Int` and `Bool` in function signatures
+denote signed machine words and booleans. Declared constructors take
+precedence over the built-in `True` and `False` spellings.
+
+A type with one constructor can wrap a single signed word or boolean.
+The wrapper keeps its own type and uses one machine word without a tag.
+For example, passing a bare integer to `distance` is a type error.
+
+```monad
+module Trip where
+
+
+data Distance = Metres Int
+
+
+distance : Distance -> Int
+distance (Metres n) = n
+
+
+main : Int
+main = distance (Metres 42)
+```
+
+The native backend also accepts multi-field arguments and sums with signed
+word or boolean fields. Construct them at the call site, bind them with
+`let`, or forward an argument unchanged. Each clause can bind fields or ignore them with `_`.
+
+```monad
+module Example where
+
+
+data Reply = Empty | Pair Int Int | Ready Bool
+
+
+score : Reply -> Int
+score Empty = 0
+score (Pair x y) = x + y
+score (Ready b) = if b then 2 else 1
+
+
+main : Int
+main = score (Pair 20 20) + score (Ready True)
+```
+
+The internal calling convention passes a tag followed by one word per
+declared field across all alternatives. Unused fields are zero. This uses
+the existing argument limit and does not define a C struct ABI. A
+non-recursive function can also return one of these aggregates; recursive
+aggregate results and nested aggregates remain unsupported.
+
 The first run builds the driver with LLVM and caches it. After that, the backend
 compiles with an empty `PATH`.
 
@@ -124,7 +179,7 @@ compiles with an empty `PATH`.
 [reader written in Monad](core/Compiler/Reader), then compiles a small part of it on
 Linux x86-64: imports, functions over `Signed64`, `Boolean64`, and enumerations,
 recursion, operators, `if`, `let`, and pattern-matching clauses. Its own source
-also needs constructors with fields, type parameters, lists, and strings.
+also needs nested data, type parameters, lists, and strings.
 
 Self-hosting is counted, not claimed. CI compiles each of the compiler's own
 modules with the native backend and fails if the recorded count is wrong. The
@@ -138,6 +193,43 @@ rebuilt compiler can build itself again:
 ```sh
 python3 -m src.testing.self_hosting --detail   # what stops each module
 ```
+
+### Compare executable backends
+
+Run `./make bench backends --repeat 5 --json build/bench/backends.json`.
+Add `--no-build` to measure the current checkout binary. Owned x86-64 and
+LLVM compile the same Fibonacci source. C compiles an equivalent program.
+The LLVM and C rows use `-O2`. Each sample compiles to a fresh path and
+checks the executable's exit status. Process times include startup.
+The default warmup excludes the initial driver build. Ratios divide median
+compile time by the C median, so lower is faster. This single workload
+does not measure whole-language performance. Use
+`./make bench backends --compare before.json after.json` to compare saved
+medians and image sizes without rebuilding. The command checks the source
+texts and configuration and recomputes summaries from the raw samples.
+
+With matching libclang and Python clang bindings, add `--from-c` to parse the
+C workload and regenerate both sources before timing. The experimental
+importer handles signed 64-bit functions with one return expression,
+arithmetic, direct calls and less-than conditionals. It checks the generated
+C by parsing it again. It assumes defined signed arithmetic and compares only
+the exit byte of `main`. It does not import pointers, structures, mutation
+or arbitrary C. To inspect either output for your own file, run
+`python3 -m src.tooling.c_word_source input.c --emit monad` or use `--emit c`.
+
+For a single externally linked function such as
+`int64_t twice(int64_t x) { return x * 2; }`, include `<stdint.h>` in
+`twice.c` and use library mode on Linux x86-64.
+
+```sh
+python3 -m src.tooling.c_word_source twice.c --library --emit monad > twice.mon
+build/bin/monad --backend=x86-64 --emit-obj twice.mon -o twice.o
+cc caller.c twice.o -o caller
+```
+
+Declare `extern int64_t twice(int64_t);` in the caller. Library mode requires
+one non-static definition with at least one signed 64-bit argument and no
+`main`. Use `--library --emit c` to inspect the regenerated C definition.
 
 ## Repository Layout
 

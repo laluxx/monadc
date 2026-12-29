@@ -1,0 +1,404 @@
+;;; TypedCFG.mon --- Cycle 47 native source and machine canaries.
+;;; These are ordinary Bool laws; the executable reference campaign is
+;;; independent and never substitutes for native Monad evaluation.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Parallel
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Pass.TypedCFG.Emit
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.TypedCFG where
+
+cfg47-vector : ScalarType
+cfg47-vector = ScalarVector128 I64x2
+
+cfg47-leaf : TypedCFGFunction
+cfg47-leaf = cfg-from-scalar (ScalarDefinition "vleaf" [cfg47-vector,cfg47-vector]
+  [VectorBinary I64x2 PackedAdd (FPParameter 0) (FPParameter 1)] cfg47-vector (FPLocal 0))
+
+cfg47-main : TypedCFGFunction
+cfg47-main = CFGDefinition "main" [] [ScalarI64]
+  [CFGBlock []
+    [CFGValue (ScalarBits ScalarI64 3),CFGValue (ScalarBits cfg47-vector 73786976294838206467),
+     CFGValue (ScalarBits cfg47-vector 18446744073709551617),
+     CFGValue (ScalarBits ScalarI64 29),CFGWriteCell 0 (FPLocal 3)]
+      (CFGJump (CFGEdge 1 [FPLocal 0,FPLocal 1,FPLocal 2])),
+   CFGBlock [ScalarI64,cfg47-vector,cfg47-vector]
+    [CFGValue (ScalarBits ScalarI64 1),
+     CFGValue (ScalarWordBinary Sub (FPParameter 0) (FPLocal 0)),
+     CFGValue (ScalarCall "vleaf" [FPParameter 1,FPParameter 2])]
+      (CFGBranch (FPParameter 0) (CFGEdge 1 [FPLocal 1,FPLocal 2,FPParameter 2])
+        (CFGEdge 2 [FPParameter 1])),
+   CFGBlock [cfg47-vector]
+    [CFGValue (VectorReduceAdd I64x2 (FPParameter 0)),CFGReadCell 0,
+     CFGValue (ScalarWordBinary Add (FPLocal 0) (FPLocal 1))] (CFGReturn (FPLocal 2))]
+  ScalarI64
+
+cfg47-swap : TypedCFGFunction
+cfg47-swap = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 2),CFGValue (ScalarBits ScalarI64 10),
+    CFGValue (ScalarBits ScalarI64 20)] (CFGJump (CFGEdge 1 [FPLocal 0,FPLocal 1,FPLocal 2])),
+   CFGBlock [ScalarI64,ScalarI64,ScalarI64]
+    [CFGValue (ScalarBits ScalarI64 1),CFGValue (ScalarWordBinary Sub (FPParameter 0) (FPLocal 0))]
+    (CFGBranch (FPParameter 0) (CFGEdge 1 [FPLocal 1,FPParameter 2,FPParameter 1])
+      (CFGEdge 2 [FPParameter 1])),
+   CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 0))]
+  ScalarI64
+
+cfg47-image? : FPFeature → List TypedCFGFunction → Bool
+cfg47-image? feature sources =
+  compile-cfg-executable feature "main" sources
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable feature "main" sources (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+cfg47-mixed-image-law : Bool
+cfg47-mixed-image-law = cfg47-image? LegacySSE2Packed [cfg47-main,cfg47-leaf]
+
+cfg47-reordered-function-law : Bool
+cfg47-reordered-function-law = cfg47-image? LegacySSE2Packed [cfg47-leaf,cfg47-main]
+
+cfg47-swap-image-law : Bool
+cfg47-swap-image-law = cfg47-image? LegacySSE2 [cfg47-swap]
+
+cfg47-feature-off-law : Bool
+cfg47-feature-off-law =
+  cfg-check-module LegacySSE2 [cfg47-main,cfg47-leaf]
+    | Left _ = True
+    | Right _ = False
+
+cfg47-disabled-law : Bool
+cfg47-disabled-law =
+  cfg-check-module ScalarDisabled [cfg47-swap]
+    | Left CFGFeatureRejected = True
+    | _ = False
+
+cfg47-swap-check : Either CFGCheckError CheckedCFGFunction
+cfg47-swap-check = cfg-check-function LegacySSE2 [cfg-signature cfg47-swap] cfg47-swap
+
+cfg47-frame-size-law : Bool
+cfg47-frame-size-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        nat-equal? (length (cfg-frame-homes frame)) 8 and nat-equal? (cfg-frame-bytes frame) 64
+
+cfg47-placement-law : Bool
+cfg47-placement-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        cfg-frame-placements (cfg-build-frame-prefix checked)
+          | [CFGPlacedBlock 0 5 [] _,CFGPlacedBlock 0 5 _ _,CFGPlacedBlock 0 5 _ []] = True
+          | _ = False
+
+cfg47-block-layout-law : Bool
+cfg47-block-layout-law =
+  let plan = ScalarMappedHomes 5 16 32 2 9 in
+  nat-equal? (scalar-plan-ordinal plan 0) 0 and
+  nat-equal? (scalar-plan-ordinal plan 1) 1 and
+  nat-equal? (scalar-plan-ordinal plan 2) 9 and
+  nat-equal? (scalar-plan-ordinal plan 5) 12 and
+  nat-equal? (scalar-home-frame-bytes plan) 512
+
+cfg47-swap-edge? : CFGFramePlan → CFGBlockPlacement → Bool
+cfg47-swap-edge? frame placement =
+  cfg-lower-edge frame placement (CFGEdge 1 [FPLocal 1,FPParameter 2,FPParameter 1])
+    | Right (CFGHandoff 1 [CFGParallelMove ScalarI64 4 5 0,CFGParallelMove ScalarI64 2 6 1,
+                            CFGParallelMove ScalarI64 1 7 2]) = True
+    | _ = False
+
+cfg47-swap-edge-law : Bool
+cfg47-swap-edge-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        scalar-at 1 (cfg-frame-placements frame)
+          | Nothing = False
+          | Just placement = cfg47-swap-edge? frame placement
+
+cfg47-copy-staging-law : Bool
+cfg47-copy-staging-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        cfg-stage-moves frame [CFGParallelMove ScalarI64 2 6 1,CFGParallelMove ScalarI64 1 7 2]
+          | [ScalarLoadWord RAX (BaseAddress RBP (negsuc 23)),
+             ScalarStoreWord (BaseAddress RBP (negsuc 55)) RAX,
+             ScalarLoadWord RAX (BaseAddress RBP (negsuc 15)),
+             ScalarStoreWord (BaseAddress RBP (negsuc 63)) RAX] = True
+          | _ = False
+
+cfg47-edge-audit-law : Bool
+cfg47-edge-audit-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        scalar-at 1 (cfg-frame-placements frame)
+          | Nothing = False
+          | Just place =
+              cfg-audit-edge? frame place (CFGEdge 1 [FPLocal 1,FPParameter 2,FPParameter 1])
+                (CFGHandoff 1 [CFGParallelMove ScalarI64 4 5 0,CFGParallelMove ScalarI64 2 6 1,
+                               CFGParallelMove ScalarI64 1 7 2]) and
+              not (cfg-audit-edge? frame place (CFGEdge 1 [FPLocal 1,FPParameter 2,FPParameter 1])
+                (CFGHandoff 1 [CFGParallelMove ScalarI64 4 5 0,CFGParallelMove ScalarI64 2 1 1,
+                               CFGParallelMove ScalarI64 1 7 2]))
+
+cfg47-parallel-cycle-law : Bool
+cfg47-parallel-cycle-law =
+  cfg-schedule [CFGParallelMove ScalarI64 1 2 0,CFGParallelMove ScalarI64 0 3 1]
+    | Just [CFGCopy ScalarI64 1 2,CFGCopy ScalarI64 0 1,CFGCopy ScalarI64 2 0] = True
+    | _ = False
+
+cfg47-parallel-acyclic-law : Bool
+cfg47-parallel-acyclic-law =
+  cfg-schedule [CFGParallelMove ScalarI64 2 3 0,CFGParallelMove ScalarI64 0 4 1]
+    | Just [CFGCopy ScalarI64 0 1,CFGCopy ScalarI64 2 0] = True
+    | _ = False
+
+cfg47-parallel-identity-law : Bool
+cfg47-parallel-identity-law =
+  cfg-schedule [CFGParallelMove cfg47-vector 0 1 0]
+    | Just [] = True
+    | _ = False
+
+cfg47-parallel-replay-law : Bool
+cfg47-parallel-replay-law =
+  cfg-verify-copies? [ScalarI64,ScalarI64,ScalarI64,ScalarI64]
+    [CFGParallelMove ScalarI64 1 2 0,CFGParallelMove ScalarI64 0 3 1]
+    [CFGCopy ScalarI64 1 2,CFGCopy ScalarI64 0 1,CFGCopy ScalarI64 2 0] and
+  not (cfg-verify-copies? [ScalarI64,ScalarI64,ScalarI64,ScalarI64]
+    [CFGParallelMove ScalarI64 1 2 0,CFGParallelMove ScalarI64 0 3 1]
+    [CFGCopy ScalarI64 1 0,CFGCopy ScalarI64 0 1])
+
+cfg47-parallel-width-law : Bool
+cfg47-parallel-width-law =
+  not (cfg-verify-copies? [ScalarI64,cfg47-vector,ScalarI64]
+    [CFGParallelMove ScalarI64 0 2 1] [CFGCopy ScalarI64 0 1])
+
+cfg47-other-block-home-law : Bool
+cfg47-other-block-home-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        scalar-at 1 (cfg-frame-placements frame)
+          | Nothing = False
+          | Just place =
+              not (cfg-body-home? frame place False 5) and
+              not (cfg-body-home? frame place True 5) and
+              not (cfg-body-home? frame place True 0) and
+              cfg-body-home? frame place False 0 and cfg-body-home? frame place True 4
+
+cfg47-word-add-law : Bool
+cfg47-word-add-law =
+  encode-typed-word (TypedWordALU Add)
+    | Just bytes = byte-vector=? bytes [72,1,200]
+    | Nothing = False
+
+cfg47-word-mul-law : Bool
+cfg47-word-mul-law =
+  encode-typed-word (TypedWordALU Mul)
+    | Just bytes = byte-vector=? bytes [72,15,175,193]
+    | Nothing = False
+
+cfg47-signed-div-law : Bool
+cfg47-signed-div-law =
+  encode-typed-word (TypedWordALU WordSignedQuot)
+    | Just bytes = byte-vector=? bytes [72,153,72,247,249]
+    | Nothing = False
+
+cfg47-unsigned-rem-law : Bool
+cfg47-unsigned-rem-law =
+  encode-typed-word (TypedWordALU WordUnsignedRem)
+    | Just bytes = byte-vector=? bytes [49,210,72,247,241,72,137,208]
+    | Nothing = False
+
+cfg47-rotate-law : Bool
+cfg47-rotate-law =
+  encode-typed-word (TypedWordALU WordRotateRight)
+    | Just bytes = byte-vector=? bytes [72,211,200]
+    | Nothing = False
+
+cfg47-cmp-law : Bool
+cfg47-cmp-law =
+  encode-typed-word (TypedWordCompare WordSLT)
+    | Just bytes = byte-vector=? bytes [72,57,200,15,156,192,15,182,192]
+    | Nothing = False
+
+cfg47-bswap-law : Bool
+cfg47-bswap-law =
+  byte-vector=? (typed-word-unary-bytes WordByteSwap32) [15,200] and
+  byte-vector=? (typed-word-unary-bytes WordByteSwap64) [72,15,200]
+
+cfg47-rotate32-law : Bool
+cfg47-rotate32-law =
+  encode-typed-word TypedWordROR32
+    | Just bytes = byte-vector=? bytes [211,200]
+    | Nothing = False
+
+cfg47-popcount-fallback-law : Bool
+cfg47-popcount-fallback-law =
+  encode-typed-word (TypedWordUnaryOp WordPopcount64)
+    | Just bytes = nat-equal? (length bytes) 89
+    | Nothing = False
+
+cfg47-ambiguous-word-law : Bool
+cfg47-ambiguous-word-law =
+  encode-typed-word (TypedWordALU Quot)
+    | Nothing = True
+    | Just _ = False
+
+cfg47-forward-patch-law : Bool
+cfg47-forward-patch-law =
+  cfg-patch-all [CFGPosition 2 7] 0 [233,0,0,0,0,144,144,15,11] [CFGPatch 1 2]
+    | Right bytes = byte-vector=? bytes [233,2,0,0,0,144,144,15,11]
+    | Left _ = False
+
+cfg47-backward-patch-law : Bool
+cfg47-backward-patch-law =
+  cfg-patch-all [CFGPosition 0 0] 0 [144,233,0,0,0,0] [CFGPatch 2 0]
+    | Right bytes = byte-vector=? bytes [144,233,250,255,255,255]
+    | Left _ = False
+
+cfg47-missing-label-law : Bool
+cfg47-missing-label-law =
+  cfg-patch-all [] 0 [233,0,0,0,0] [CFGPatch 1 4]
+    | Left (CFGMissingLabel 4) = True
+    | _ = False
+
+cfg47-outside-label-law : Bool
+cfg47-outside-label-law =
+  cfg-patch-all [CFGPosition 0 5] 0 [233,0,0,0,0] [CFGPatch 1 0]
+    | Left (CFGInvalidLabelOffset 5) = True
+    | _ = False
+
+cfg47-overlapping-patch-law : Bool
+cfg47-overlapping-patch-law =
+  cfg-patch-all [CFGPosition 0 0] 0 [233,0,0,0,0,0] [CFGPatch 1 0,CFGPatch 2 0]
+    | Left (CFGOverlappingPatch 2) = True
+    | _ = False
+
+cfg47-call-overlap-law : Bool
+cfg47-call-overlap-law =
+  not (cfg-patches-disjoint-refs? [CFGPatch 1 0] [ReferenceAt 3 "call" PLTRelative32 (negsuc 3)]) and
+  cfg-patches-disjoint-refs? [CFGPatch 8 0] [ReferenceAt 1 "call" PLTRelative32 (negsuc 3)]
+
+cfg47-duplicate-label-law : Bool
+cfg47-duplicate-label-law =
+  cfg-assemble 0 [CFGLabel 1,CFGNearJump 1,CFGLabel 1,CFGEmitTrap]
+    | Left (CFGDuplicateLabel 1) = True
+    | _ = False
+
+cfg47-bad-edge? : TypedCFGEdge → Bool
+cfg47-bad-edge? edge =
+  cfg-check-module LegacySSE2 [CFGDefinition "main" [] []
+    [CFGBlock [] [CFGValue (ScalarBits ScalarI64 7)] (CFGJump edge),
+     CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 0))] ScalarI64]
+    | Left _ = True
+    | Right _ = False
+
+cfg47-invalid-target-law : Bool
+cfg47-invalid-target-law = cfg47-bad-edge? (CFGEdge 2 [FPLocal 0])
+
+cfg47-invalid-arity-law : Bool
+cfg47-invalid-arity-law = cfg47-bad-edge? (CFGEdge 1 [])
+
+cfg47-invalid-operand-law : Bool
+cfg47-invalid-operand-law = cfg47-bad-edge? (CFGEdge 1 [FPLocal 1])
+
+cfg47-reject? : TypedCFGFunction → Bool
+cfg47-reject? source =
+  cfg-check-module LegacySSE2Packed [source]
+    | Left _ = True
+    | Right _ = False
+
+cfg47-invalid-phi-type-law : Bool
+cfg47-invalid-phi-type-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarF64 0)] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 0))] ScalarI64)
+
+cfg47-entry-phi-law : Bool
+cfg47-entry-phi-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 0))] ScalarI64)
+
+cfg47-unreachable-law : Bool
+cfg47-unreachable-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 1)] (CFGReturn (FPLocal 0)),
+   CFGBlock [] [] CFGTrap] ScalarI64)
+
+cfg47-cross-block-local-law : Bool
+cfg47-cross-block-local-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 1)] (CFGJump (CFGEdge 1 [])),
+   CFGBlock [] [] (CFGReturn (FPLocal 0))] ScalarI64)
+
+cfg47-cell-read-law : Bool
+cfg47-cell-read-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [] [CFGReadCell 0] (CFGReturn (FPLocal 0))] ScalarI64)
+
+cfg47-cell-write-law : Bool
+cfg47-cell-write-law = cfg47-reject? (CFGDefinition "main" [] [ScalarF32]
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 0),CFGWriteCell 0 (FPLocal 0)] (CFGReturn (FPLocal 0))] ScalarI64)
+
+cfg47-store-not-value-law : Bool
+cfg47-store-not-value-law = cfg47-reject? (CFGDefinition "main" [] [ScalarI64]
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 0),CFGWriteCell 0 (FPLocal 0)] (CFGReturn (FPLocal 1))] ScalarI64)
+
+cfg47-branch-representation-law : Bool
+cfg47-branch-representation-law = cfg47-reject? (CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarF64 0)] (CFGBranch (FPLocal 0) (CFGEdge 1 []) (CFGEdge 1 [])),
+   CFGBlock [] [] CFGTrap] ScalarI64)
+
+cfg47-self-loop-law : Bool
+cfg47-self-loop-law =
+  cfg-check-module LegacySSE2 [CFGDefinition "spin" [] [] [CFGBlock [] [] (CFGJump (CFGEdge 0 []))] ScalarI64]
+    | Left _ = False
+    | Right _ = True
+
+cfg47-trap-image-law : Bool
+cfg47-trap-image-law = cfg47-image? LegacySSE2 [CFGDefinition "main" [] [] [CFGBlock [] [] CFGTrap] ScalarI64]
+
+cfg47-replay-mutation-law : Bool
+cfg47-replay-mutation-law =
+  compile-cfg-executable LegacySSE2 "main" [cfg47-swap]
+    | Left _ = False
+    | Right image =
+        patch-range 4112 [144] (static-executable-bytes image)
+          | Left _ = False
+          | Right bytes =
+              verify-cfg-executable LegacySSE2 "main" [cfg47-swap] bytes
+                | Left _ = True
+                | Right _ = False

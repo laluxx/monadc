@@ -34,16 +34,24 @@ data TypedObjectError :: Set
 | No source route can publish a typed object without the same relocation
 | inventory, canonical ELF writer and actual readback check.
 typed-write-object : String → Nat → ScalarEmission → Either TypedObjectError StaticInput
-typed-write-object name arity (ScalarCode bytes refs)
+typed-write-object name arity emission =
+  typed-link-input name arity emission
+    | Left err = Left err
+    | Right input =
+        readback-elf (static-input-elf input) (static-input-imports input)
+          | Left err = Left (TypedObjectRead err)
+          | Right _ = Right input
+
+| The static linker performs its own mandatory readback on every input.
+| Standalone object publication goes through typed-write-object above.
+typed-link-input : String → Nat → ScalarEmission → Either TypedObjectError StaticInput
+typed-link-input name arity (ScalarCode bytes refs)
   | not (symbol-relocation-invariants? bytes refs) -> Left TypedObjectRelocations
   | otherwise ->
       let imports = scalar-reference-names refs in
       write-elf64-call-object name bytes imports refs
         | Left err = Left (TypedObjectWrite err)
-        | Right object =
-            readback-elf object imports
-              | Left err = Left (TypedObjectRead err)
-              | Right _ = Right (StaticObject arity imports object)
+        | Right object = Right (StaticObject arity imports object)
 
 typed-compile-object : FPFeature → List ScalarSignature → TypedCFGFunction →
                        Either TypedObjectError StaticInput
@@ -51,14 +59,21 @@ typed-compile-object feature signatures source =
   cfg-check-function feature signatures source
     | Left err = Left (TypedObjectAdmission err)
     | Right checked =
-        let frame = cfg-build-frame checked in
-        cfg-lower-function-in-frame signatures frame checked
-          | Left err = Left (TypedObjectLower err)
-          | Right machine =
-              cfg-audit-checked-in-frame signatures checked frame machine
-                | Left err = Left (TypedObjectAudit err)
-                | Right _ =
-                    cfg-emit-for feature frame machine
-                      | Left err = Left (TypedObjectEmit err)
-                      | Right emission = typed-write-object (cfg-owner source)
-                          (length (cfg-params source)) emission
+        typed-emit-checked feature signatures checked
+          | Left err = Left err
+          | Right emission = typed-write-object (cfg-owner source)
+              (length (cfg-params source)) emission
+
+typed-emit-checked : FPFeature → List ScalarSignature → CheckedCFGFunction →
+                     Either TypedObjectError ScalarEmission
+typed-emit-checked feature signatures checked =
+  let frame = cfg-build-frame checked in
+  cfg-lower-function-in-frame signatures frame checked
+    | Left err = Left (TypedObjectLower err)
+    | Right machine =
+        cfg-audit-checked-in-frame signatures checked frame machine
+          | Left err = Left (TypedObjectAudit err)
+          | Right _ =
+              cfg-emit-for feature frame machine
+                | Left err = Left (TypedObjectEmit err)
+                | Right emission = Right emission

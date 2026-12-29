@@ -1,5 +1,7 @@
 ;;; NativeCli.mon --- Linux x86-64 source compiler with direct ELF publication
 
+import Builtin.Bool
+import Builtin.Char
 import Builtin.List
 import Builtin.Nat
 import Builtin.String
@@ -21,6 +23,8 @@ define native-argument :: I64 -foreign-> String
   index -> monad_process_argument index
 
 
+| Materialize the string once. Appending every nibble to the encoded
+| suffix copies the image quadratically, including the ELF padding.
 hex-digit : Nat → String
 hex-digit 0 = "0"
 hex-digit 1 = "1"
@@ -40,13 +44,17 @@ hex-digit 14 = "e"
 hex-digit _ = "f"
 
 
-hex-bytes : ByteVector → String
-hex-bytes [] = ""
-hex-bytes (byte ∷ rest) =
+hex-chars : ByteVector → List Char
+hex-chars [] = []
+hex-chars (byte ∷ rest) =
   divide-positive byte 16
     | Divided high low =
-        primStringAppend (hex-digit high)
-          (primStringAppend (hex-digit low) (hex-bytes rest))
+        Builtin.List._++_ (primStringToList (hex-digit high))
+          (Builtin.List._++_ (primStringToList (hex-digit low)) (hex-chars rest))
+
+
+hex-bytes : ByteVector → String
+hex-bytes bytes = primStringFromList (hex-chars bytes)
 
 
 | The working directory comes first, then the library, as for all modules.
@@ -64,18 +72,19 @@ define native-error :: String -io-> I64
     (I64 2)
 
 
-define native-publish :: String -> String -io-> I64
-  output bytes ->
-    def status (monad_binary_write_hex_file output bytes)
+define native-publish :: Bool -> String -> String -io-> I64
+  object output bytes ->
+    def status (if object (monad_object_write_hex_file output bytes) (monad_binary_write_hex_file output bytes))
     if status == (I64 0) then (I64 0)
-    else native-error "cannot publish executable"
+    else native-error "cannot publish output"
 
 
 define native-compiled :: String -> Loading -io-> I64
   output loading ->
-    compile-loaded loading
+    def object (primStringEquality (native-argument (I64 2)) "-c")
+    compile-loaded-as object loading
       | Left message -> native-error message
-      | Right bytes -> native-publish output (hex-bytes bytes)
+      | Right bytes -> native-publish object output (hex-bytes bytes)
 
 
 | The text of the first of these files that can be read, or nothing.
@@ -125,14 +134,14 @@ define native-core :: I64 -io-> String
 define native-cli :: I64 -io-> I64
   count ->
     if count == (I64 4) or count == (I64 5) then
-      if (primStringEquality (native-argument (I64 2)) "-o")
+      if (primStringEquality (native-argument (I64 2)) "-o") or (primStringEquality (native-argument (I64 2)) "-c")
       then native-file (native-argument (I64 1)) (native-argument (I64 3)) (native-core count)
-      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
+      else native-error "usage: monadc-x86-64 SOURCE.mon (-o EXECUTABLE | -c OBJECT) [CORE]"
     else if count == (I64 2) then
       if (primStringEquality (native-argument (I64 1)) "--version")
       then native-version (I64 0)
-      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
-    else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE [CORE]"
+      else native-error "usage: monadc-x86-64 SOURCE.mon (-o EXECUTABLE | -c OBJECT) [CORE]"
+    else native-error "usage: monadc-x86-64 SOURCE.mon (-o EXECUTABLE | -c OBJECT) [CORE]"
 
 
 monad_process_exit (native-cli (monad_process_argument_count))

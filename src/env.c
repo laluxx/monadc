@@ -1,3 +1,4 @@
+#include "debug_flag.h"
 #include "env.h"
 #include "dep.h"
 #include "effects/effect.h"
@@ -1292,6 +1293,11 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
   InferExpressionJudgment inferred_judgment = {0};
   (void)infer_toplevel_judgment(ctx, lambda_ast, &inferred_judgment);
   Type *inferred = inferred_judgment.type;
+  bool nullary_procedure =
+      ctx->env->lisp_semantics && lambda_ast->lambda.param_count == 0;
+  if (nullary_procedure && inferred && inferred->kind == TYPE_ARROW &&
+      inferred->arrow_is_nullary)
+    inferred = inferred_judgment.type = inferred->arrow_ret;
   TypeScheme *scheme = NULL;
   QttSourceGradeResult source_grades = {
       .status = QTT_SOURCE_GRADES_UNSUPPORTED,
@@ -1324,6 +1330,8 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
           READER_ERROR_ID(
               MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line, lambda_ast->column,
               "invalid class constraint in signature of '%s'", name);
+        if (scheme)
+          scheme->nullary_procedure = nullary_procedure;
         infer_env_insert(ienv, name, scheme);
         env_set_scheme(env, name, scheme_clone(scheme));
         infer_expression_judgment_free(&inferred_judgment);
@@ -1341,6 +1349,8 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
           READER_ERROR_ID(
               MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line, lambda_ast->column,
               "invalid class constraint in signature of '%s'", name);
+        if (scheme)
+          scheme->nullary_procedure = nullary_procedure;
         infer_env_insert(ienv, name, scheme);
         env_set_scheme(env, name, scheme_clone(scheme));
         infer_expression_judgment_free(&inferred_judgment);
@@ -1364,6 +1374,8 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
         READER_ERROR_ID(MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line,
                         lambda_ast->column,
                         "invalid class constraint in signature of '%s'", name);
+      if (scheme)
+        scheme->nullary_procedure = nullary_procedure;
       infer_env_insert(ienv, name, scheme);
       env_set_scheme(env, name, scheme_clone(scheme));
       infer_expression_judgment_free(&inferred_judgment);
@@ -1401,7 +1413,7 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     else
       core_msg = ctx->error_msg;
 
-    if (getenv("MONAD_MAT_LAMBDA_DEBUG")) {
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG")) {
       fprintf(stderr, "[matrix-scope] failed lambda %s AST: ", name);
       ast_print(lambda_ast);
       fprintf(stderr, "\n");
@@ -1675,7 +1687,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
 
     size_t failing_effect_stage = SIZE_MAX;
     const char *failing_effect_label = NULL;
-    if (require_explicit_effect_arrows && scheme && declared_t) {
+    /* Lisp procedures assign variables without declaring it. */
+    if (require_explicit_effect_arrows && !ctx->env->lisp_semantics &&
+        scheme && declared_t) {
       Type *arrow = scheme->type;
       for (size_t stage = 0; arrow && arrow->kind == TYPE_ARROW;
            stage++, arrow = arrow->arrow_ret) {
@@ -1718,7 +1732,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     if (qtt_compiler_analysis_enabled()) {
       source_grades = qtt_source_grade_scheme(lambda_ast, ctx,
                                               qtt_compiler_module_id(filename));
-      if (source_grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY)
+      /* It also says so of a function without parameters that returns another,
+       * which Lisp has many of. */
+      if (source_grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY &&
+          !ctx->env->lisp_semantics)
         READER_ERROR_ID(
             MON_DIAG_FRONTEND_OUT_OF_MEMORY, lambda_ast->line,
             lambda_ast->column,
@@ -1752,6 +1769,8 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     /* Sanity check: if HM poisoned the first param to an arrow type
      * EnvEntry gets its own clone so free_entry_fields() can
      * safely call scheme_free() without double-freeing.        */
+    if (scheme)
+      scheme->nullary_procedure = nullary_procedure;
     infer_env_insert(ienv, name, scheme);
     /* with '?' but the inferred return type resolves to Nil or
      * Optional, the function can return nil without declaring it.
@@ -1790,6 +1809,8 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       READER_ERROR_ID(MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line,
                       lambda_ast->column,
                       "invalid class constraint in signature of '%s'", name);
+    if (scheme)
+      scheme->nullary_procedure = nullary_procedure;
     infer_env_insert(ienv, name, scheme);
     env_set_scheme(env, name, scheme_clone(scheme));
   }
@@ -2101,6 +2122,14 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
     Type *orig_param = param;
     Type *orig_arg = arg;
 
+    /* In Lisp any function will do: calls through it are checked as they
+     * happen, and a host function's type says nothing. */
+    if (ienv->lisp_semantics && param && arg && param->kind == TYPE_ARROW &&
+        (arg->kind == TYPE_ARROW || arg->kind == TYPE_FN)) {
+      cursor = cursor->arrow_ret;
+      continue;
+    }
+
     bool is_rest_slot =
         ee && i + source_hidden_count == ee->param_count - 1 &&
         ee->source_ast && ee->source_ast->type == AST_LAMBDA &&
@@ -2374,8 +2403,9 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
   /* Cross-argument check: if argument i is a function (arrow) and argument j
    * is a collection, verify that the function's domain matches the
    * collection's element type.  This catches (my-map double "ciao") where
-   * double :: Int->Int but String elements are Char.                        */
-  {
+   * double :: Int->Int but String elements are Char.  In Lisp the two need
+   * not have to do with each other.                                          */
+  if (!ienv->lisp_semantics) {
     /* Find the first function arg and the first collection arg */
     int fn_idx = -1;
     int coll_idx = -1;

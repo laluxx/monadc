@@ -861,6 +861,27 @@ static bool render_registered_diagnostic(
                            NULL, is_error);
 }
 
+static FILE *held;
+static char *held_text;
+static size_t held_size;
+
+void mon_diag_hold(void) {
+  if (!held)
+    held = open_memstream(&held_text, &held_size);
+}
+
+void mon_diag_release(bool emit) {
+  if (!held)
+    return;
+  fclose(held);
+  held = NULL;
+  if (emit && held_size)
+    fwrite(held_text, 1, held_size, stderr);
+  free(held_text);
+  held_text = NULL;
+  held_size = 0;
+}
+
 bool mon_diag_emit_source_with_help(FILE *out,
                                     const MonDiagnosticPolicy *policy,
                                     MonDiagnosticId id, const char *file,
@@ -869,6 +890,8 @@ bool mon_diag_emit_source_with_help(FILE *out,
                                     const char *message,
                                     const char *source_text, const char *help) {
   FILE *target = out ? out : stderr;
+  if (held && target == stderr)
+    target = held;
   diagnostic_lock_file(target);
   DiagnosticWriter writer = {.file = target};
   bool is_error = false;

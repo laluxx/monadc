@@ -1,0 +1,349 @@
+;;; ScalarFP.mon --- encoding, IEEE, mixed ABI, admission and ELF laws
+;;; Native host must evaluate the nullary Bool laws. CPU/reference tests
+;;; are deliberately independent in Test/Reference/optimize_cycle45.py.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.FPClassify
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Driver.ScalarFP
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.ScalarFP where
+
+sse45-bytes? : SSEInstruction → ByteVector → Bool
+sse45-bytes? instruction expected =
+  encode-sse2 instruction
+    | Left _ = False
+    | Right actual = byte-vector=? actual expected
+
+scalar45-high-xmm-law : Bool
+scalar45-high-xmm-law =
+  sse45-bytes? (ScalarArithmetic Binary64 FPAdd XMM15 (XMMSource XMM8)) [242,69,15,88,248] and
+  sse45-bytes? (ScalarMove Binary32 XMM8 (XMMSource XMM15)) [243,69,15,16,199]
+
+scalar45-arithmetic-law : Bool
+scalar45-arithmetic-law =
+  sse45-bytes? (ScalarArithmetic Binary32 FPSub XMM0 (XMMSource XMM1)) [243,15,92,193] and
+  sse45-bytes? (ScalarArithmetic Binary64 FPMul XMM1 (XMMSource XMM2)) [242,15,89,202] and
+  sse45-bytes? (ScalarArithmetic Binary64 FPDiv XMM3 (XMMSource XMM4)) [242,15,94,220]
+
+scalar45-stack-memory-law : Bool
+scalar45-stack-memory-law =
+  sse45-bytes? (ScalarMove Binary64 XMM0 (FPMemorySource (BaseAddress RBP (negsuc 7))))
+    [242,15,16,69,248] and
+  sse45-bytes? (ScalarStore Binary32 (BaseAddress RSP (pos 0)) XMM15)
+    [243,68,15,17,60,36]
+
+scalar45-r13-zero-law : Bool
+scalar45-r13-zero-law =
+  sse45-bytes? (ScalarMove Binary64 XMM9 (FPMemorySource (BaseAddress R13 (pos 0))))
+    [242,69,15,16,77,0]
+
+scalar45-high-sib-law : Bool
+scalar45-high-sib-law =
+  sse45-bytes? (ScalarArithmetic Binary64 FPAdd XMM15
+    (FPMemorySource (BaseIndexAddress R12 R13 ScaleFour (pos 127))))
+    [242,71,15,88,124,172,127]
+
+scalar45-rip-law : Bool
+scalar45-rip-law =
+  sse45-bytes? (ScalarUCompare Binary32 XMM0
+    (FPMemorySource (InstructionPointerAddress (pos 4096))))
+    [15,46,5,0,16,0,0]
+
+scalar45-bad-index-law : Bool
+scalar45-bad-index-law =
+  encode-sse2 (ScalarMove Binary32 XMM0
+    (FPMemorySource (BaseIndexAddress RAX RSP ScaleOne (pos 0))))
+    | Left FieldStackPointerIndex = True
+    | _ = False
+
+scalar45-bad-disp-law : Bool
+scalar45-bad-disp-law =
+  encode-sse2 (ScalarStore Binary64 (BaseAddress RBP (pos 2147483648)) XMM0)
+    | Left _ = True
+    | Right _ = False
+
+scalar45-bitcast-law : Bool
+scalar45-bitcast-law =
+  sse45-bytes? (ScalarBitsIn Binary64 XMM15 R9) [102,77,15,110,249] and
+  sse45-bytes? (ScalarBitsOut Binary32 R9 XMM15) [102,69,15,126,249]
+
+scalar45-convert-law : Bool
+scalar45-convert-law =
+  sse45-bytes? (ScalarFromSigned64 Binary32 XMM9 R10) [243,77,15,42,202] and
+  sse45-bytes? (ScalarTruncateSigned64 Binary64 R10 XMM9) [242,77,15,44,209]
+
+scalar45-precision-law : Bool
+scalar45-precision-law =
+  sse45-bytes? (ScalarWiden32 XMM2 (XMMSource XMM3)) [243,15,90,211] and
+  sse45-bytes? (ScalarNarrow64 XMM15 (XMMSource XMM14)) [242,69,15,90,254]
+
+scalar45-sqrt-ucomi-law : Bool
+scalar45-sqrt-ucomi-law =
+  sse45-bytes? (ScalarSqrt Binary64 XMM0 (XMMSource XMM1)) [242,15,81,193] and
+  sse45-bytes? (ScalarUCompare Binary64 XMM8 (XMMSource XMM9)) [102,69,15,46,193]
+
+scalar45-eq-flag-law : Bool
+scalar45-eq-flag-law =
+  byte-vector=? (fp-materialize-predicate FPEqual) [15,148,192,15,155,194,32,208,15,182,192]
+
+scalar45-ne-flag-law : Bool
+scalar45-ne-flag-law =
+  byte-vector=? (fp-materialize-predicate FPNotEqual) [15,149,192,15,154,194,8,208,15,182,192]
+
+scalar45-predicate-result? : FPWidth → FPPredicate → Nat → Nat → Bool → Bool
+scalar45-predicate-result? width pred a b expected =
+  fp-bit-predicate width pred a b
+    | Just True = expected
+    | Just False = not expected
+    | Nothing = False
+
+scalar45-signed-zero-law : Bool
+scalar45-signed-zero-law =
+  scalar45-predicate-result? Binary32 FPEqual 0 2147483648 True and
+  scalar45-predicate-result? Binary64 FPLess 9223372036854775808 0 False
+
+scalar45-nan-law : Bool
+scalar45-nan-law =
+  scalar45-predicate-result? Binary32 FPEqual 2143289344 0 False and
+  scalar45-predicate-result? Binary32 FPNotEqual 2143289344 0 True and
+  scalar45-predicate-result? Binary32 FPLessEqual 2139095041 0 False and
+  scalar45-predicate-result? Binary64 FPUnordered 9221120237041090560 0 True and
+  scalar45-predicate-result? Binary64 FPOrdered 9221120237041090560 0 False
+
+scalar45-infinity-law : Bool
+scalar45-infinity-law =
+  scalar45-predicate-result? Binary64 FPGreater 9218868437227405312 4607182418800017408 True and
+  scalar45-predicate-result? Binary32 FPLess 4286578688 3212836864 True
+
+scalar45-subnormal-law : Bool
+scalar45-subnormal-law =
+  scalar45-predicate-result? Binary32 FPGreater 1 0 True and
+  scalar45-predicate-result? Binary32 FPLess 2147483649 0 True and
+  scalar45-predicate-result? Binary64 FPLess 13835058055282163712 13830554455654793216 True
+
+scalar45-class-law : Bool
+scalar45-class-law =
+  fp-classify Binary32 1
+    | Just FPSubnormal =
+        fp-classify Binary64 9218868437227405312
+          | Just FPInfinity = True
+          | _ = False
+    | _ = False
+
+scalar45-bits-overflow-law : Bool
+scalar45-bits-overflow-law =
+  fp-compare-bits Binary32 4294967296 0
+    | Nothing = True
+    | _ = False
+
+;;; ABI bank separation and stack slot order
+
+scalar45-wide-types : List ScalarType
+scalar45-wide-types =
+  [ScalarI64,ScalarF32,ScalarI64,ScalarF64,ScalarI64,ScalarF32,ScalarI64,ScalarF64,
+   ScalarI64,ScalarF32,ScalarI64,ScalarF64,ScalarI64,ScalarF32,ScalarF64,ScalarF32,ScalarI64]
+
+scalar45-wide-plan : ScalarABIPlan
+scalar45-wide-plan = scalar-classify scalar45-wide-types
+
+scalar45-abi-independent-law : Bool
+scalar45-abi-independent-law =
+  scalar-argument-locations scalar45-wide-plan
+    | [ScalarGPR RDI,ScalarXMM XMM0,ScalarGPR RSI,ScalarXMM XMM1,
+       ScalarGPR RDX,ScalarXMM XMM2,ScalarGPR RCX,ScalarXMM XMM3,
+       ScalarGPR R8,ScalarXMM XMM4,ScalarGPR R9,ScalarXMM XMM5,
+       ScalarStack 0,ScalarXMM XMM6,ScalarXMM XMM7,ScalarStack 1,ScalarStack 2] = True
+    | _ = False
+
+scalar45-abi-padding-law : Bool
+scalar45-abi-padding-law =
+  nat-equal? (scalar-stack-count scalar45-wide-plan) 3 and
+  nat-equal? (scalar-outgoing-size scalar45-wide-plan) 32 and
+  nat-equal? (scalar-aligned-bytes 0) 0 and
+  nat-equal? (scalar-aligned-bytes 3) 32
+
+scalar45-all-xmm-volatile-law : Bool
+scalar45-all-xmm-volatile-law = xmm-caller-saved? XMM0 and xmm-caller-saved? XMM15
+
+;;; Source admission, exact lower and native ELF readback
+
+scalar45-main : ScalarFunction
+scalar45-main = ScalarDefinition "main" []
+  [ScalarBits ScalarF64 4607182418800017408,
+   ScalarBits ScalarF64 4611686018427387904,
+   ScalarBinary Binary64 FPAdd (FPLocal 0) (FPLocal 1),
+   ScalarFloatToSigned Binary64 (FPLocal 2)]
+  ScalarI64 (FPLocal 3)
+
+scalar45-leaf : ScalarFunction
+scalar45-leaf = ScalarDefinition "leaf" [ScalarF32,ScalarI64]
+  [ScalarSignedToFloat Binary32 (FPParameter 1),
+   ScalarBinary Binary32 FPMul (FPParameter 0) (FPLocal 0)]
+   ScalarF32 (FPLocal 1)
+
+scalar45-caller : ScalarFunction
+scalar45-caller = ScalarDefinition "main" []
+  [ScalarBits ScalarF32 1073741824,ScalarBits ScalarI64 21,
+   ScalarCall "leaf" [FPLocal 0,FPLocal 1],
+   ScalarFloatToSigned Binary32 (FPLocal 2)]
+   ScalarI64 (FPLocal 3)
+
+scalar45-image? : List ScalarFunction → Bool
+scalar45-image? sources =
+  compile-scalar-executable LegacySSE2 "main" sources
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable LegacySSE2 "main" sources (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+scalar45-direct-image-law : Bool
+scalar45-direct-image-law = scalar45-image? [scalar45-main]
+
+scalar45-forward-call-law : Bool
+scalar45-forward-call-law = scalar45-image? [scalar45-caller,scalar45-leaf]
+
+scalar45-backward-call-law : Bool
+scalar45-backward-call-law = scalar45-image? [scalar45-leaf,scalar45-caller]
+
+scalar45-wide-leaf : ScalarFunction
+scalar45-wide-leaf = ScalarDefinition "wide" scalar45-wide-types [] ScalarF32 (FPParameter 15)
+
+scalar45-wide-caller : ScalarFunction
+scalar45-wide-caller = ScalarDefinition "main" []
+  [ScalarBits ScalarI64 1,ScalarBits ScalarF32 1073741824,ScalarBits ScalarI64 3,
+   ScalarBits ScalarF64 4616189618054758400,ScalarBits ScalarI64 5,ScalarBits ScalarF32 1086324736,
+   ScalarBits ScalarI64 7,ScalarBits ScalarF64 4620693217682128896,ScalarBits ScalarI64 9,
+   ScalarBits ScalarF32 1092616192,ScalarBits ScalarI64 11,ScalarBits ScalarF64 4622945017495814144,
+   ScalarBits ScalarI64 13,ScalarBits ScalarF32 1096810496,ScalarBits ScalarF64 4624633867356078080,
+   ScalarBits ScalarF32 1098907648,ScalarBits ScalarI64 17,
+   ScalarCall "wide" [FPLocal 0,FPLocal 1,FPLocal 2,FPLocal 3,FPLocal 4,FPLocal 5,
+      FPLocal 6,FPLocal 7,FPLocal 8,FPLocal 9,FPLocal 10,FPLocal 11,FPLocal 12,FPLocal 13,
+      FPLocal 14,FPLocal 15,FPLocal 16],
+   ScalarFloatToSigned Binary32 (FPLocal 17)]
+   ScalarI64 (FPLocal 18)
+
+scalar45-wide-call-law : Bool
+scalar45-wide-call-law = scalar45-image? [scalar45-wide-caller,scalar45-wide-leaf]
+
+scalar45-disabled-law : Bool
+scalar45-disabled-law =
+  compile-scalar-executable ScalarDisabled "main" [scalar45-main]
+    | Left (ScalarAdmissionFailure ScalarFeatureUnavailable) = True
+    | _ = False
+
+scalar45-duplicate-law : Bool
+scalar45-duplicate-law =
+  scalar-check-module LegacySSE2 [scalar45-main,scalar45-main]
+    | Left (ScalarDuplicateName _) = True
+    | _ = False
+
+scalar45-reject-source? : ScalarFunction → Bool
+scalar45-reject-source? source =
+  scalar-check-module LegacySSE2 [source]
+    | Left _ = True
+    | Right _ = False
+
+scalar45-forward-value-law : Bool
+scalar45-forward-value-law = scalar45-reject-source?
+  (ScalarDefinition "main" [] [ScalarCopy (FPLocal 0)] ScalarI64 (FPLocal 0))
+
+scalar45-literal-law : Bool
+scalar45-literal-law = scalar45-reject-source?
+  (ScalarDefinition "main" [] [ScalarBits ScalarF32 4294967296] ScalarF32 (FPLocal 0))
+
+scalar45-wrong-representation-law : Bool
+scalar45-wrong-representation-law = scalar45-reject-source?
+  (ScalarDefinition "main" [] [ScalarBits ScalarF32 0,ScalarRoot Binary64 (FPLocal 0)]
+    ScalarF64 (FPLocal 1))
+
+scalar45-bad-call-law : Bool
+scalar45-bad-call-law =
+  scalar-check-module LegacySSE2 [scalar45-leaf,
+    ScalarDefinition "main" [] [ScalarBits ScalarI64 0, ScalarCall "leaf" [FPLocal 0,FPLocal 0]]
+      ScalarF32 (FPLocal 1)]
+    | Left _ = True
+    | Right _ = False
+
+scalar45-missing-provider-law : Bool
+scalar45-missing-provider-law =
+  scalar-check-module LegacySSE2 [scalar45-caller]
+    | Left _ = True
+    | Right _ = False
+
+scalar45-entry-contract-law : Bool
+scalar45-entry-contract-law =
+  compile-scalar-executable LegacySSE2 "leaf" [scalar45-leaf]
+    | Left (ScalarEntrypointContract _) = True
+    | _ = False
+
+scalar45-replay-corruption-law : Bool
+scalar45-replay-corruption-law =
+  compile-scalar-executable LegacySSE2 "main" [scalar45-main]
+    | Left _ = False
+    | Right image =
+        patch-range 4101 [144] (static-executable-bytes image)
+          | Left _ = False
+          | Right file =
+              verify-scalar-executable LegacySSE2 "main" [scalar45-main] file
+                | Left _ = True
+                | Right _ = False
+
+;;; Mutate physical envelopes independently of numerical type checks.
+
+scalar45-audit-rejects? : ScalarFunction → List ScalarMachine → Bool
+scalar45-audit-rejects? source machine =
+  audit-scalar-machine [scalar-signature source,scalar-signature scalar45-leaf] source machine
+    | Left _ = True
+    | Right _ = False
+
+scalar45-audit-frame-law : Bool
+scalar45-audit-frame-law = scalar45-audit-rejects? scalar45-main [ScalarEnterFrame 16,ScalarLeaveFrame]
+
+scalar45-audit-home-law : Bool
+scalar45-audit-home-law = scalar45-audit-rejects? scalar45-main
+  [ScalarEnterFrame 32,ScalarLoadWord RAX (BaseAddress RBP (negsuc 39)),ScalarLeaveFrame]
+
+scalar45-audit-callee-save-law : Bool
+scalar45-audit-callee-save-law = scalar45-audit-rejects? scalar45-main
+  [ScalarEnterFrame 32,ScalarLoadWord RBX (BaseAddress RBP (negsuc 7)),ScalarLeaveFrame]
+
+scalar45-audit-reservation-law : Bool
+scalar45-audit-reservation-law = scalar45-audit-rejects? scalar45-caller
+  [ScalarEnterFrame 32,ScalarReserveStack 16,ScalarDirectCall "leaf",ScalarReleaseStack 16,ScalarLeaveFrame]
+
+scalar45-audit-missing-call-law : Bool
+scalar45-audit-missing-call-law = scalar45-audit-rejects? scalar45-caller
+  [ScalarEnterFrame 32,ScalarLeaveFrame]
+
+scalar45-audit-outgoing-law : Bool
+scalar45-audit-outgoing-law = scalar45-audit-rejects? scalar45-main
+  [ScalarEnterFrame 32,ScalarStoreWord (BaseAddress RSP (pos 0)) RAX,ScalarLeaveFrame]
+
+scalar45-audit-incoming-law : Bool
+scalar45-audit-incoming-law = scalar45-audit-rejects? scalar45-main
+  [ScalarEnterFrame 32,ScalarLoadWord RAX (BaseAddress RBP (pos 16)),ScalarLeaveFrame]
+
+scalar45-audit-unbalanced-law : Bool
+scalar45-audit-unbalanced-law = scalar45-audit-rejects? scalar45-caller
+  [ScalarEnterFrame 32,ScalarReserveStack 0,ScalarDirectCall "leaf",ScalarLeaveFrame]

@@ -1,0 +1,250 @@
+;;; Cycle 71 -- native obligations for integer/FP bit semantics, checked
+;;; source admission, fold selection, home ownership and byte envelopes.
+;;; A successful reference campaign is not evaluation of these laws.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ConstantDiv
+import Compiler.IR.FloatConvert
+import Compiler.IR.QwordVector
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.TypedCFG
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.FloatConvert
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Pass.ScalarFP.FloatConvertFold
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.FloatConvert where
+
+convert71-bits=? : Maybe Nat → Nat → Bool
+convert71-bits=? Nothing _ = False
+convert71-bits=? (Just actual) expected = nat-equal? actual expected
+
+convert71-width-law : Bool
+convert71-width-law =
+  nat-equal? (convert-two63 Binary32) 1593835520 and
+  nat-equal? (convert-two64 Binary32) 1602224128 and
+  nat-equal? (convert-two63 Binary64) 4890909195324358656 and
+  nat-equal? (convert-two64 Binary64) 4895412794951729152
+
+convert71-round-even-law : Bool
+convert71-round-even-law =
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundNearestEven False 16777217) 1266679808 and
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundNearestEven False 16777219) 1266679810
+
+convert71-directed-law : Bool
+convert71-directed-law =
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundTowardPositive False 16777217) 1266679809 and
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundTowardNegative False 16777217) 1266679808 and
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundTowardZero False 16777217) 1266679808 and
+  convert71-bits=? (convert-word-to-fp-model Binary32 RoundTowardNegative True (nat-sub magic-modulus 16777217)) 3414163457
+
+convert71-unsigned-max-law : Bool
+convert71-unsigned-max-law =
+  convert71-bits=? (convert-word-to-fp-model Binary64 RoundNearestEven False magic-max) (convert-two64 Binary64) and
+  convert71-bits=? (convert-word-to-fp-model Binary64 RoundTowardPositive False magic-max) (convert-two64 Binary64) and
+  convert71-bits=? (convert-word-to-fp-model Binary64 RoundTowardZero False magic-max) (nat-sub (convert-two64 Binary64) 1) and
+  convert71-bits=? (convert-word-to-fp-model Binary64 RoundTowardNegative False magic-max) (nat-sub (convert-two64 Binary64) 1)
+
+convert71-signed-min-law : Bool
+convert71-signed-min-law =
+  convert71-bits=? (convert-word-to-fp-model Binary64 RoundNearestEven True magic-sign)
+    (nat-add (convert-sign-mask Binary64) (convert-two63 Binary64))
+
+convert71-invalid-word-law : Bool
+convert71-invalid-word-law =
+  convert-word-to-fp-model Binary64 RoundNearestEven True magic-modulus
+    | Nothing = True
+    | _ = False
+
+convert71-unsigned-negative-law : Bool
+convert71-unsigned-negative-law =
+  convert71-bits=? (convert-fp-to-word-model Binary64 False 13826050856027422720) 0 and
+  convert71-bits=? (convert-fp-to-word-model Binary64 False 13830554455654793216) magic-max and
+  convert71-bits=? (convert-fp-to-word-model Binary32 False 2147483648) 0
+
+convert71-unsigned-range-law : Bool
+convert71-unsigned-range-law =
+  convert71-bits=? (convert-fp-to-word-model Binary64 False (convert-two63 Binary64)) magic-sign and
+  convert71-bits=? (convert-fp-to-word-model Binary64 False (nat-sub (convert-two64 Binary64) 1)) 18446744073709549568 and
+  convert71-bits=? (convert-fp-to-word-model Binary64 False (convert-two64 Binary64)) magic-max
+
+convert71-exception-law : Bool
+convert71-exception-law =
+  convert71-bits=? (convert-fp-to-word-model Binary64 False (convert-qnan Binary64)) magic-max and
+  convert71-bits=? (convert-fp-to-word-model Binary32 False 2139095041) magic-max and
+  convert71-bits=? (convert-fp-to-word-model Binary64 True (convert-qnan Binary64)) magic-sign and
+  convert71-bits=? (convert-fp-to-word-model Binary64 True (convert-two63 Binary64)) magic-sign
+
+convert71-subnormal-law : Bool
+convert71-subnormal-law =
+  convert71-bits=? (convert-fp-to-word-model Binary32 False 1) 0 and
+  convert71-bits=? (convert-fp-to-word-model Binary64 False (S (convert-sign-mask Binary64))) 0
+
+convert71-packed-law : Bool
+convert71-packed-law =
+  convert71-bits=? (convert-qword-model Qword128 ConvertSignedToFP RoundNearestEven (qword-append 1 magic-max))
+    (qword-append (convert-one Binary64) (nat-add (convert-sign-mask Binary64) (convert-one Binary64)))
+
+convert71-wide-order-law : Bool
+convert71-wide-order-law =
+  convert71-bits=? (convert-qword-model Qword256 ConvertFPToUnsigned RoundTowardZero
+    (qword-append (convert-one Binary64) (qword-append 0 (qword-append (convert-two63 Binary64) (convert-qnan Binary64)))))
+    (qword-append 1 (qword-append 0 (qword-append magic-sign magic-max)))
+
+convert71-trig-boundary-law : Bool
+convert71-trig-boundary-law =
+  trig-domain? Binary64 (nat-sub (convert-two63 Binary64) 1) and
+  not (trig-domain? Binary64 (convert-two63 Binary64)) and
+  not (trig-domain? Binary32 (convert-qnan Binary32))
+
+convert71-trig-special-law : Bool
+convert71-trig-special-law =
+  convert71-bits=? (trig-special-model Binary64 TrigSin magic-sign) magic-sign and
+  convert71-bits=? (trig-special-model Binary32 TrigCos (convert-sign-mask Binary32)) (convert-one Binary32) and
+  convert71-bits=? (trig-special-model Binary64 TrigCos (convert-two63 Binary64)) (convert-qnan Binary64)
+
+convert71-no-trig-fold-law : Bool
+convert71-no-trig-fold-law =
+  trig-special-model Binary64 TrigSin (convert-one Binary64)
+    | Nothing = True
+    | _ = False
+
+convert71-exact-fold-law : Bool
+convert71-exact-fold-law =
+  convert-fold [Just 1] (ScalarUnsignedToFloat Binary64 (FPLocal 0))
+    | Just (ScalarBits ScalarF64 value) = nat-equal? value (convert-one Binary64)
+    | _ = False
+
+convert71-inexact-fold-law : Bool
+convert71-inexact-fold-law =
+  convert-fold [Just magic-max] (ScalarUnsignedToFloat Binary64 (FPLocal 0))
+    | Nothing = True
+    | _ = False
+
+convert71-signed-truncate-fold-law : Bool
+convert71-signed-truncate-fold-law =
+  convert-exact-qword Qword128 ConvertFPToSigned (qword-append 0 (convert-one Binary64))
+    | Nothing = True
+    | _ = False
+
+convert71-vector-inexact-law : Bool
+convert71-vector-inexact-law =
+  convert-exact-qword Qword128 ConvertUnsignedToFP (qword-append 1 magic-max)
+    | Nothing = True
+    | _ = False
+
+convert71-fact-copy-law : Bool
+convert71-fact-copy-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 1,ScalarCopy (FPLocal 0),
+    ScalarUnsignedToFloat Binary64 (FPLocal 1),ScalarFloatToUnsigned Binary64 (FPLocal 2)]
+    | [_,_,ScalarBits ScalarF64 result,ScalarBits ScalarI64 1] =
+        nat-equal? result (convert-one Binary64)
+    | _ = False
+
+convert71-no-param-fact-law : Bool
+convert71-no-param-fact-law =
+  convert-fold [Just 1] (ScalarUnsignedToFloat Binary64 (FPParameter 0))
+    | Nothing = True
+    | _ = False
+
+convert71-admit-law : Bool
+convert71-admit-law =
+  scalar-infer [] (ScalarTypes [ScalarVector128 I64x2] [])
+    (QwordConvert Qword128 ConvertUnsignedToFP (FPParameter 0))
+    | Right (ScalarVector128 F64x2) = True
+    | _ = False
+
+convert71-reject-type-law : Bool
+convert71-reject-type-law =
+  scalar-infer [] (ScalarTypes [ScalarVector128 F64x2] [])
+    (QwordConvert Qword128 ConvertUnsignedToFP (FPParameter 0))
+    | Left _ = True
+    | _ = False
+
+convert71-home : EffectiveAddress
+convert71-home = BaseAddress RBP (negsuc 31)
+
+convert71-home-law : Bool
+convert71-home-law =
+  convert-private-home? convert71-home and
+  not (convert-private-home? (BaseAddress RBP (negsuc 6))) and
+  not (convert-private-home? (BaseAddress RSP (negsuc 7))) and
+  not (convert-private-home? (BaseAddress RBP (negsuc 1048583)))
+
+convert71-ownership-law : Bool
+convert71-ownership-law =
+  scalar-machine-owned? (ScalarBounds [ScalarVector256 I64x4] 32 []) ScalarIdle
+    (ScalarQwordConvert Qword256 ConvertUnsignedToFP convert71-home) and
+  not (scalar-machine-owned? (ScalarBounds [ScalarVector256 F64x4] 32 []) ScalarIdle
+    (ScalarQwordConvert Qword256 ConvertUnsignedToFP convert71-home))
+
+convert71-mixed-law : Bool
+convert71-mixed-law =
+  mixed-effect (ScalarQwordConvert Qword256 ConvertFPToUnsigned convert71-home)
+    | Just (MixedEffects [MixedRead 32 _] [XMM0,XMM10,XMM13,XMM14,XMM15] False) = True
+    | _ = False
+
+convert71-scalar-effect-law : Bool
+convert71-scalar-effect-law =
+  mixed-effect (ScalarConvertHome ConvertFPToUnsigned Binary32 convert71-home)
+    | Just (MixedEffects [MixedRead 4 _] [XMM0] False) = True
+    | _ = False
+
+convert71-branch-law : Bool
+convert71-branch-law =
+  convert-if ConditionUnsignedBelow (Right [144,144]) (Right [144])
+    | Right code = byte-vector=? code [15,131,7,0,0,0,144,144,233,1,0,0,0,144]
+    | _ = False
+
+convert71-x87-byte-law : Bool
+convert71-x87-byte-law =
+  trig-x87-memory Binary32 0
+    | Right load = trig-x87-memory Binary64 3
+        | Right store = byte-vector=? load [217,4,36] and byte-vector=? store [221,28,36]
+        | _ = False
+    | _ = False
+
+convert71-avx-byte-law : Bool
+convert71-avx-byte-law =
+  convert-avx-high Qword256
+    | Right code = byte-vector=? code [197,133,115,208,32]
+    | _ = False
+
+convert71-function : ScalarFunction
+convert71-function = ScalarDefinition "convert71" [ScalarI64]
+  [ScalarUnsignedToFloat Binary64 (FPParameter 0),
+   ScalarFloatToUnsigned Binary64 (FPLocal 0)] ScalarI64 (FPLocal 1)
+
+convert71-main : ScalarFunction
+convert71-main = ScalarDefinition "main" []
+  [ScalarBits ScalarI64 42,ScalarCall "convert71" [FPLocal 0]] ScalarI64 (FPLocal 1)
+
+convert71-cfg-image-law : Bool
+convert71-cfg-image-law =
+  compile-cfg-executable LegacySSE2Packed "main" [cfg-from-scalar convert71-main,cfg-from-scalar convert71-function]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable LegacySSE2Packed "main" [cfg-from-scalar convert71-main,cfg-from-scalar convert71-function]
+          (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False

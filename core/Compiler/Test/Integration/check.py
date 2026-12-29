@@ -35,6 +35,39 @@ FOCUSED = (
     'Compiler.Test.X64.CallPreservation',
     'Compiler.Test.X64.DeadHomeEmission',
     'Compiler.Test.X64.WordArithmetic',
+    'Compiler.Test.X64.NativeExecutable',
+    'Compiler.Test.X64.ScalarFP',
+    'Compiler.Test.X64.PackedSSE2',
+    'Compiler.Test.X64.TypedCFG',
+    'Compiler.Test.X64.CFGGlobalOptimization',
+    'Compiler.Test.X64.CFGValueAllocation',
+    'Compiler.Test.X64.UnifiedTypedBackend',
+    'Compiler.Test.X64.WordRegisterAllocation',
+    'Compiler.Test.X64.MixedRegisterAllocation',
+    'Compiler.Test.X64.WideRegisterAllocation',
+    'Compiler.Test.X64.WideVector',
+    'Compiler.Test.X64.WideABI',
+    'Compiler.Test.X64.VectorAlloc',
+    'Compiler.Test.X64.VectorFold',
+    'Compiler.Test.X64.MagicDivide',
+    'Compiler.Test.X64.QwordVector',
+    'Compiler.Test.X64.FloatConvert',
+    'Compiler.Test.X64.BMI',
+    'Compiler.Test.X64.FusedFP',
+    'Compiler.Test.X64.PointerMemory',
+    'Compiler.Test.X64.ExternalEffects',
+    'Compiler.Test.X64.SymbolCalls',
+    'Compiler.Test.X64.Globals',
+    'Compiler.Test.X64.VariadicABI',
+    'Compiler.Test.X64.AggregateABI',
+    'Compiler.Test.X64.AggregateVariadicABI',
+    'Compiler.Test.X64.GlobalStorage',
+    'Compiler.Test.X64.TLS',
+    'Compiler.Test.X64.TLSExecutable',
+    'Compiler.Test.X64.GOT',
+    'Compiler.Test.X64.TLSGeneralDynamic',
+    'Compiler.Driver.Globals',
+    'Compiler.Driver.Symbols',
     'Compiler.Test.X64.Calls',
     'Compiler.Test.Effects',
     'Compiler.Test.X64.Object',
@@ -218,7 +251,7 @@ def check(args: argparse.Namespace) -> int:
     if not args.no_reference:
         # Explicit inventory; a missing historical suite cannot silently
         # reduce the number of tests executed. Do not inherit Python -O.
-        for cycle in range(22, 44):
+        for cycle in range(22, 72):
             path = root / 'Compiler' / 'Test' / 'Reference' / f'optimize_cycle{cycle}.py'
             if not path.is_file():
                 result = {'status': 'FAIL', 'error': f'absent suite: {path}'}

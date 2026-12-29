@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -290,14 +291,49 @@ typedef struct RuntimeProof {
   char *conclusion;
 } RuntimeProof;
 
+/// Allocation
+//
+// Compiled programs never reset g_eval_arena, and list builders use the heap
+// so that a REPL can.  An embedded evaluator collects instead, which needs one
+// rule: while RT_ALLOCATE_COLLECTED is set every value, cell, list and string
+// comes from the arena, so whatever lies outside it is already safe to keep.
+
+static _Thread_local RuntimeAllocation allocation;
+static _Thread_local Arena permanent_arena;
+
+RuntimeAllocation rt_set_allocation(RuntimeAllocation next) {
+  RuntimeAllocation previous = allocation;
+  allocation = next;
+  return previous;
+}
+
+/* Storage reset by the evaluator between evaluations. */
+static inline void *evaluation_alloc(size_t size) {
+  return arena_alloc(allocation == RT_ALLOCATE_PERMANENT ? &permanent_arena
+                                                         : &g_eval_arena,
+                     size);
+}
+
+/* Storage that outlives an evaluation, unless values are collected. */
+static inline void *lasting_alloc(size_t size) {
+  return allocation == RT_ALLOCATE_COLLECTED ? arena_alloc(&g_eval_arena, size)
+                                             : malloc(size);
+}
+
+static char *lasting_string(const char *text) {
+  size_t size = strlen(text) + 1;
+  char *copy = lasting_alloc(size);
+  return copy ? memcpy(copy, text, size) : NULL;
+}
+
 static inline ConsCell *heap_cons_cell(void) {
-  return malloc(sizeof(ConsCell));
+  return lasting_alloc(sizeof(ConsCell));
 }
 static inline RuntimeList *heap_list_wrapper(void) {
-  return malloc(sizeof(RuntimeList));
+  return lasting_alloc(sizeof(RuntimeList));
 }
 static inline RuntimeValue *heap_value(void) {
-  return malloc(sizeof(RuntimeValue));
+  return lasting_alloc(sizeof(RuntimeValue));
 }
 
 volatile int rt_interrupted = 0;
@@ -383,8 +419,9 @@ static int process_hex_digit(unsigned char character) {
 }
 #endif
 
-int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
+static int64_t process_write_hex_file(const char *path, const char *hex, int mode) {
 #ifdef _WIN32
+  (void)mode;
   (void)path;
   (void)hex;
   return -ENOSYS;
@@ -425,7 +462,7 @@ int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
       }
     }
     if (status == 0 && fflush(file) != 0) status = process_io_error();
-    if (status == 0 && fchmod(descriptor, 0755) != 0) status = process_io_error();
+    if (status == 0 && fchmod(descriptor, mode) != 0) status = process_io_error();
     if (fclose(file) != 0 && status == 0) status = process_io_error();
     if (status == 0 && monad_replace_file(temporary, path) != 0) status = process_io_error();
   }
@@ -433,6 +470,14 @@ int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
   free(temporary);
   return status;
 #endif
+}
+
+int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
+  return process_write_hex_file(path, hex, 0755);
+}
+
+int64_t monad_object_write_hex_file(const char *path, const char *hex) {
+  return process_write_hex_file(path, hex, 0644);
 }
 
 int64_t monad_process_shell(const char *command) {
@@ -632,15 +677,43 @@ static RuntimeList *_empty_list = &_empty_list_val;
 ///  Internal allocation helpers
 
 static inline ConsCell *alloc_cons_cell(void) {
-  return arena_alloc(&g_eval_arena, sizeof(ConsCell));
+  return evaluation_alloc(sizeof(ConsCell));
 }
 
 static inline RuntimeList *alloc_list_wrapper(void) {
-  return arena_alloc(&g_eval_arena, sizeof(RuntimeList));
+  return evaluation_alloc(sizeof(RuntimeList));
 }
 
 static inline RuntimeValue *alloc_value(void) {
-  return arena_alloc(&g_eval_arena, sizeof(RuntimeValue));
+  return evaluation_alloc(sizeof(RuntimeValue));
+}
+
+/// Young objects
+
+typedef struct ValueList {
+  RuntimeValue **items;
+  size_t count, capacity;
+} ValueList;
+
+static bool value_list_add(ValueList *list, RuntimeValue *value) {
+  if (list->count == list->capacity) {
+    size_t capacity = list->capacity ? list->capacity * 2 : 256;
+    RuntimeValue **items = realloc(list->items, capacity * sizeof(*items));
+    if (!items)
+      return false;
+    list->items = items;
+    list->capacity = capacity;
+  }
+  list->items[list->count++] = value;
+  return true;
+}
+
+static _Thread_local ValueList young;       /* closures and cells */
+static _Thread_local ValueList reached;     /* to scan, in this collection */
+static _Thread_local ValueList dirty_cells; /* OLD cells to rescan */
+
+static bool young_add(RuntimeValue *value) {
+  return allocation == RT_ALLOCATE_COLLECTED && value_list_add(&young, value);
 }
 
 /// Closure
@@ -659,9 +732,10 @@ RuntimeValue *rt_value_closure(void *fn_ptr, void **env, int env_size,
   } else {
     c->env = NULL;
   }
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = malloc(sizeof(*v));
   v->type = RT_CLOSURE;
   v->data.closure_val = c;
+  c->age = young_add(v) ? RT_AGE_YOUNG : RT_AGE_OLD;
   return v;
 }
 
@@ -675,7 +749,10 @@ RuntimeValue *rt_value_closure_named(void *fn_ptr, void **env, int env_size,
 
 RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context,
                                             int arity) {
+  /* The host refers to these in ways a collection cannot see. */
+  RuntimeAllocation previous = rt_set_allocation(RT_ALLOCATE_PERMANENT);
   RuntimeValue *v = rt_value_closure(fn_ptr, NULL, 0, arity);
+  rt_set_allocation(previous);
   if (v)
     v->data.closure_val->opaque_env = context;
   return v;
@@ -712,10 +789,10 @@ void rt_profile_call_enter(const char *name) {
   if (!rt_profile_call_stack_enabled)
     return;
   sig_atomic_t depth = g_profile_call_stack_depth;
-  if (depth >= RT_PROFILE_CALL_STACK_CAPACITY)
-    return;
   g_profile_call_stack_sequence++;
-  g_profile_call_stack[(size_t)depth] = name && name[0] ? name : "<anonymous>";
+  if (depth < RT_PROFILE_CALL_STACK_CAPACITY) /* Deeper ones only count */
+    g_profile_call_stack[(size_t)depth] =
+        name && name[0] ? name : "<anonymous>";
   g_profile_call_stack_depth = depth + 1;
   g_profile_call_stack_sequence++;
 }
@@ -731,6 +808,17 @@ void rt_profile_call_exit(void) {
   g_profile_call_stack_sequence++;
 }
 
+int rt_profile_call_depth(void) { return (int)g_profile_call_stack_depth; }
+
+void rt_profile_call_restore(int depth) {
+  if (!rt_profile_call_stack_enabled || depth < 0 ||
+      depth >= g_profile_call_stack_depth)
+    return;
+  g_profile_call_stack_sequence++;
+  g_profile_call_stack_depth = depth;
+  g_profile_call_stack_sequence++;
+}
+
 size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity) {
   if (!frames || capacity == 0 || !rt_profile_call_stack_enabled)
     return 0;
@@ -740,6 +828,8 @@ size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity) {
   sig_atomic_t depth = g_profile_call_stack_depth;
   if (depth < 0)
     return 0;
+  if (depth > RT_PROFILE_CALL_STACK_CAPACITY)
+    depth = RT_PROFILE_CALL_STACK_CAPACITY;
   size_t count = (size_t)depth;
   if (count > capacity)
     count = capacity;
@@ -747,6 +837,15 @@ size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity) {
     const char *name = g_profile_call_stack[(size_t)depth - i - 1];
     if (!name || !name[0])
       name = "<anonymous>";
+    /* Definitions made while running carry their generation in front. */
+    static const char raw[] = "__monad_raw_", generation[] = "__repl_";
+    if (strncmp(name, raw, sizeof(raw) - 1) == 0)
+      name += sizeof(raw) - 1;
+    if (strncmp(name, generation, sizeof(generation) - 1) == 0) {
+      const char *dot = strchr(name, '.');
+      if (dot && dot[1])
+        name = dot + 1;
+    }
     size_t j = 0;
     while (j < 63 && name[j]) {
       frames[i][j] = name[j];
@@ -756,6 +855,23 @@ size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity) {
   }
   return sequence == g_profile_call_stack_sequence ? count : 0;
 }
+
+/* The calls that were running when the last error was signaled. */
+static _Thread_local char g_error_calls[RT_ERROR_CALLS][64];
+static _Thread_local size_t g_error_call_count;
+
+void rt_profile_note_error(void) {
+  g_error_call_count =
+      rt_profile_call_stack_snapshot(g_error_calls, RT_ERROR_CALLS);
+}
+
+size_t rt_profile_error_calls(const char (**calls)[64]) {
+  if (calls)
+    *calls = (const char (*)[64])g_error_calls;
+  return g_error_call_count;
+}
+
+void rt_profile_forget_error(void) { g_error_call_count = 0; }
 
 RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n,
                                RuntimeValue **args) {
@@ -775,6 +891,18 @@ void *rt_closure_get_env(RuntimeValue *closure) {
   if (!closure || closure->type != RT_CLOSURE)
     return NULL;
   return closure->data.closure_val->env;
+}
+
+/* A tail call replaces the running closure without returning through
+ * rt_closure_calln, so it has to publish the callee itself: host adapters find
+ * their primitive through the current closure.  The enclosing rt_closure_calln
+ * restores the caller. */
+void *rt_closure_tail_env(RuntimeValue *closure) {
+  if (!closure || closure->type != RT_CLOSURE)
+    return NULL;
+  RuntimeClosure *c = closure->data.closure_val;
+  g_current_call_closure = closure;
+  return c->opaque_env ? c->opaque_env : (void *)c->env;
 }
 
 void *rt_closure_get_fn_ptr(RuntimeValue *closure) {
@@ -849,7 +977,7 @@ static RuntimeValue *_force_tail(ConsCell *c) {
 //  Legacy RuntimeThunk API  (used by rt_force, rt_thunk_of_value, etc.)
 //  These are kept for compatibility with generated code that calls rt_force().
 RuntimeThunk *rt_thunk_of_value(RuntimeValue *val) {
-  RuntimeThunk *t = arena_alloc(&g_eval_arena, sizeof(RuntimeThunk));
+  RuntimeThunk *t = evaluation_alloc(sizeof(RuntimeThunk));
   t->fn = NULL;
   t->env = NULL;
   t->value = val;
@@ -858,7 +986,7 @@ RuntimeThunk *rt_thunk_of_value(RuntimeValue *val) {
 }
 
 RuntimeThunk *rt_thunk_create(ThunkFn fn, void *env) {
-  RuntimeThunk *t = arena_alloc(&g_eval_arena, sizeof(RuntimeThunk));
+  RuntimeThunk *t = evaluation_alloc(sizeof(RuntimeThunk));
   t->fn = fn;
   t->env = env;
   t->value = NULL;
@@ -1244,7 +1372,7 @@ static RuntimeList *_rt_list_append_lists_raw(RuntimeList *a, RuntimeList *b) {
   c->head_val = _force_head(a->cell);
   c->head_forced = 1;
 
-  AppendEnv *env = arena_alloc(&g_eval_arena, sizeof(AppendEnv));
+  AppendEnv *env = evaluation_alloc(sizeof(AppendEnv));
   env->rest = rt_list_cdr(a);
   env->b = b;
   c->tail_fn = _rt_append_tail_fn;
@@ -1304,7 +1432,7 @@ typedef struct {
 
 static RuntimeValue *_rt_range_tail_fn(void *e) {
   RangeEnv *env = (RangeEnv *)e;
-  RuntimeValue *rv = malloc(sizeof(RuntimeValue)); // was: alloc_value()
+  RuntimeValue *rv = heap_value();
   rv->type = RT_LIST;
   rv->data.list_val = rt_list_range(env->lo, env->hi);
   return rv;
@@ -1321,7 +1449,7 @@ RuntimeList *rt_list_range(int64_t lo, int64_t hi) {
   c->head_val = head_val;
   c->head_forced = 1;
 
-  RangeEnv *env = malloc(sizeof(RangeEnv)); // was: arena_alloc
+  RangeEnv *env = lasting_alloc(sizeof(RangeEnv));
   env->lo = lo + 1;
   env->hi = hi;
   c->tail_fn = _rt_range_tail_fn;
@@ -1342,7 +1470,7 @@ typedef struct {
 static RuntimeValue *_rt_from_tail_fn(void *e) {
   FromEnv *env = (FromEnv *)e;
   RuntimeList *result = rt_list_from(env->n); // now heap-allocates recursively
-  RuntimeValue *rv = malloc(sizeof(RuntimeValue)); // was: alloc_value()
+  RuntimeValue *rv = heap_value();
   rv->type = RT_LIST;
   rv->data.list_val = result;
   return rv;
@@ -1352,20 +1480,20 @@ static RuntimeValue *_rt_from_tail_fn(void *e) {
 RuntimeList *rt_list_from(int64_t lo) {
   RuntimeValue *head_val = rt_value_int(lo);
 
-  ConsCell *c = heap_cons_cell(); // was: alloc_cons_cell()
+  ConsCell *c = heap_cons_cell();
   c->head_fn = NULL;
   c->head_env = NULL;
   c->head_val = head_val;
   c->head_forced = 1;
 
-  FromEnv *env = malloc(sizeof(FromEnv)); // was: arena_alloc(...)
+  FromEnv *env = lasting_alloc(sizeof(FromEnv));
   env->n = lo + 1;
   c->tail_fn = _rt_from_tail_fn;
   c->tail_env = env;
   c->tail_val = NULL;
   c->tail_forced = 0;
 
-  RuntimeList *lst = heap_list_wrapper(); // was: alloc_list_wrapper()
+  RuntimeList *lst = heap_list_wrapper();
   lst->cell = c;
   return lst;
 }
@@ -1378,7 +1506,7 @@ typedef struct {
 
 static RuntimeValue *_rt_from_step_tail_fn(void *e) {
   FromStepEnv *env = (FromStepEnv *)e;
-  RuntimeValue *rv = malloc(sizeof(RuntimeValue)); // was: alloc_value()
+  RuntimeValue *rv = heap_value();
   rv->type = RT_LIST;
   rv->data.list_val = rt_list_from_step(env->n, env->step);
   return rv;
@@ -1393,7 +1521,7 @@ RuntimeList *rt_list_from_step(int64_t lo, int64_t step) {
   c->head_val = head_val;
   c->head_forced = 1;
 
-  FromStepEnv *env = malloc(sizeof(FromStepEnv)); // was: arena_alloc
+  FromStepEnv *env = lasting_alloc(sizeof(FromStepEnv));
   env->n = lo + step;
   env->step = step;
   c->tail_fn = _rt_from_step_tail_fn;
@@ -1553,9 +1681,54 @@ static void *core_nat_finish(CoreNatural *natural) {
   return natural;
 }
 
+/* Byte offsets and loop counters repeatedly visit the same small naturals.
+ * Publish immutable values lazily. Their lifetime must outlast the thread
+ * that constructed them, just like ordinary compact naturals. */
+enum { CORE_NAT_LIMIT = 8192 };
+
+static void *core_nat_small(unsigned long n) {
+#if defined(__GNUC__) || defined(__clang__)
+  static CoreNatural *cache[CORE_NAT_LIMIT];
+  CoreNatural *known = __atomic_load_n(&cache[n], __ATOMIC_ACQUIRE);
+  if (known) return known;
+#endif
+  CoreNatural *fresh = core_nat_new();
+  mpz_set_ui(fresh->magnitude, n);
+  core_nat_finish(fresh);
+#if defined(__GNUC__) || defined(__clang__)
+  if (!__atomic_compare_exchange_n(&cache[n], &known, fresh, false,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    mpz_clear(fresh->magnitude);
+    free(fresh);
+    return known;
+  }
+#endif
+  return fresh;
+}
+
+/* Return a sentinel for chains or large values. Never truncate a GMP limb. */
+static unsigned long core_nat_index(const CorePrimitiveAdt *node) {
+  if (!node) return CORE_NAT_LIMIT;
+  if (node->tag == 0) return 0;
+  if (node->tag != 1 || node->padding != CORE_NAT_COMPACT)
+    return CORE_NAT_LIMIT;
+  const CoreNatural *natural = (const CoreNatural *)node;
+  return mpz_cmp_ui(natural->magnitude, CORE_NAT_LIMIT) < 0
+      ? mpz_get_ui(natural->magnitude) : CORE_NAT_LIMIT;
+}
+
 void *rt_nat_from_literal(const char *text) {
   if (!text || !*text || *text == '-')
     abort();
+  /* Decimal source constants dominate byte encoders. Stop accumulating
+   * at the cache boundary and leave other spellings to the exact parser. */
+  unsigned long n = 0;
+  const char *digit = text;
+  while (n < CORE_NAT_LIMIT && *digit >= '0' && *digit <= '9') {
+    n = 10 * n + (unsigned long)(*digit - '0');
+    ++digit;
+  }
+  if (!*digit && n < CORE_NAT_LIMIT) return core_nat_small(n);
   int radix = 10;
   if (text[0] == '0' && text[1]) {
     if (text[1] == 'x' || text[1] == 'X') radix = 16;
@@ -1572,6 +1745,7 @@ void *rt_nat_from_literal(const char *text) {
 void *rt_nat_from_int(int64_t value) {
   if (value < 0)
     return NULL;
+  if (value < CORE_NAT_LIMIT) return core_nat_small((unsigned long)value);
   CoreNatural *natural = core_nat_new();
   uint64_t bits = (uint64_t)value;
   mpz_import(natural->magnitude, 1, 1, sizeof(bits), 0, 0, &bits);
@@ -1579,6 +1753,8 @@ void *rt_nat_from_int(int64_t value) {
 }
 
 void *rt_nat_successor(void *value) {
+  unsigned long n = core_nat_index(value);
+  if (n + 1 < CORE_NAT_LIMIT) return core_nat_small(n + 1);
   CoreNatural *natural = core_nat_new();
   core_nat_read(natural->magnitude, value);
   mpz_add_ui(natural->magnitude, natural->magnitude, 1);
@@ -1591,12 +1767,20 @@ void *rt_nat_predecessor(void *value) {
     abort();
   if (node->padding != CORE_NAT_COMPACT)
     return (void *)node->fields[0];
+  unsigned long n = core_nat_index(node);
+  if (n > 0 && n < CORE_NAT_LIMIT) return core_nat_small(n - 1);
   CoreNatural *natural = core_nat_new();
   mpz_sub_ui(natural->magnitude, ((CoreNatural *)node)->magnitude, 1);
   return core_nat_finish(natural);
 }
 
 static void *core_nat_arithmetic(void *left, void *right, int operation) {
+  unsigned long x = core_nat_index(left), y = core_nat_index(right);
+  if (x < CORE_NAT_LIMIT && y < CORE_NAT_LIMIT) {
+    unsigned long result = operation == 0 ? x + y :
+                           operation == 1 ? (x > y ? x - y : 0) : x * y;
+    if (result < CORE_NAT_LIMIT) return core_nat_small(result);
+  }
   CoreNatural *natural = core_nat_new();
   mpz_t other;
   mpz_init(other);
@@ -1617,6 +1801,8 @@ void *rt_nat_sub(void *a, void *b) { return core_nat_arithmetic(a, b, 1); }
 void *rt_nat_mul(void *a, void *b) { return core_nat_arithmetic(a, b, 2); }
 
 static int core_nat_compare(void *a, void *b) {
+  unsigned long x = core_nat_index(a), y = core_nat_index(b);
+  if (x < CORE_NAT_LIMIT && y < CORE_NAT_LIMIT) return (x > y) - (x < y);
   mpz_t left, right;
   mpz_inits(left, right, NULL);
   core_nat_read(left, a);
@@ -2111,6 +2297,45 @@ static bool rt_is_bare_empty_text(const RuntimeValue *value) {
          *(const char *)value == '\0';
 }
 
+/* The elements of LIST followed by TAIL, which is shared: `append' of the
+ * editor dialect. */
+RuntimeValue *rt_lisp_append(RuntimeValue *list, RuntimeValue *tail) {
+  if (list && rt_is_bare_list(list))
+    list = rt_value_list((RuntimeList *)list);
+  if (tail && rt_is_bare_list(tail))
+    tail = rt_value_list((RuntimeList *)tail);
+  if (!tail)
+    tail = rt_value_nil();
+  if (!list || list->type == RT_NIL)
+    return tail;
+  if (list->type != RT_LIST)
+    return rt_coll_concat(list, tail);
+
+  RuntimeValue *local[64];
+  RuntimeValue **heads = local;
+  size_t count = 0, capacity = sizeof(local) / sizeof(local[0]);
+  for (RuntimeList *at = list->data.list_val; !rt_list_is_empty_list(at);
+       at = rt_list_cdr(at)) {
+    if (count == capacity) {
+      RuntimeValue **grown = malloc(capacity * 2 * sizeof(*grown));
+      if (!grown)
+        break;
+      memcpy(grown, heads, count * sizeof(*grown));
+      if (heads != local)
+        free(heads);
+      heads = grown;
+      capacity *= 2;
+    }
+    heads[count++] = rt_list_car(at);
+  }
+  RuntimeValue *result = tail;
+  while (count)
+    result = rt_value_cons(heads[--count], result);
+  if (heads != local)
+    free(heads);
+  return result;
+}
+
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
   if (!a)
     return b;
@@ -2469,6 +2694,7 @@ static RuntimeMap *map_alloc(size_t cap) {
   m->capacity = cap;
   m->count = 0;
   m->tombstones = 0;
+  m->kept = false;
   return m;
 }
 
@@ -2588,6 +2814,10 @@ RuntimeMap *rt_map_assoc(RuntimeMap *m, RuntimeValue *key, RuntimeValue *val) {
 
 RuntimeMap *rt_map_assoc_mut(RuntimeMap *m, RuntimeValue *key,
                              RuntimeValue *val) {
+  if (m && m->kept) {
+    key = rt_survive(key);
+    val = rt_survive(val);
+  }
   return map_insert(m, key, val);
 }
 
@@ -2657,7 +2887,7 @@ RuntimeValue *rt_map_find(RuntimeMap *m, RuntimeValue *key) {
       pair->cell = NULL;
       rt_list_append(pair, e->key);
       rt_list_append(pair, e->val);
-      RuntimeValue *v = malloc(sizeof(RuntimeValue));
+      RuntimeValue *v = heap_value();
       v->type = RT_LIST;
       v->data.list_val = pair;
       return v;
@@ -2751,7 +2981,7 @@ void rt_map_free(RuntimeMap *m) {
 }
 
 RuntimeValue *rt_value_map(RuntimeMap *m) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_MAP;
   v->data.map_val = m;
   return v;
@@ -2875,6 +3105,7 @@ static RuntimeSet *set_alloc(size_t cap) {
   s->range_step = 1;
   s->range_end = 0;
   s->membership_predicate = NULL;
+  s->kept = false;
   return s;
 }
 
@@ -3077,6 +3308,8 @@ RuntimeSet *rt_set_disj(RuntimeSet *s, RuntimeValue *val) {
 
 /* Mutable — modify in place, return s */
 RuntimeSet *rt_set_conj_mut(RuntimeSet *s, RuntimeValue *val) {
+  if (s && s->kept)
+    val = rt_survive(val);
   return set_insert(s, val);
 }
 
@@ -3250,7 +3483,7 @@ void rt_set_free(RuntimeSet *s) {
 }
 
 RuntimeValue *rt_value_set(RuntimeSet *s) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_SET;
   v->data.set_val = s;
   return v;
@@ -3264,9 +3497,33 @@ RuntimeSet *rt_unbox_set(RuntimeValue *v) {
 
 ///  Equality
 
-int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
+/* Lisp has one false value and one true value, however they are spelled:
+ * 'n' for nil, False, the empty list and the symbol `nil'; 't' for True and
+ * the symbol `t'; 0 for everything else. */
+static char lisp_constant(const RuntimeValue *value) {
+  if (!value)
+    return 'n';
+  switch (value->type) {
+  case RT_NIL:
+    return 'n';
+  case RT_BOOL:
+    return value->data.int_val ? 't' : 'n';
+  case RT_LIST:
+    return rt_list_is_empty_list(value->data.list_val) ? 'n' : 0;
+  case RT_SYMBOL: {
+    const char *name = value->data.symbol_val;
+    return strcmp(name, "nil") == 0 ? 'n' : strcmp(name, "t") == 0 ? 't' : 0;
+  }
+  default:
+    return 0;
+  }
+}
+
+static int values_equal(RuntimeValue *a, RuntimeValue *b, bool lisp) {
   if (!a && !b)
     return 1;
+  if (lisp && (lisp_constant(a) || lisp_constant(b)))
+    return lisp_constant(a) == lisp_constant(b);
   if (!a || !b)
     return 0;
   // Normalize: if a pointer has an out-of-range type tag, treat as raw
@@ -3276,13 +3533,13 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
     if (ta < 0 || ta >= RT_VALUE_TYPE_COUNT) {
       RuntimeValue tmp_a = {.type = RT_LIST,
                             .data = {.list_val = (RuntimeList *)a}};
-      return rt_equal_p(&tmp_a, b);
+      return values_equal(&tmp_a, b, lisp);
     }
     int tb = (int)b->type;
     if (tb < 0 || tb >= RT_VALUE_TYPE_COUNT) {
       RuntimeValue tmp_b = {.type = RT_LIST,
                             .data = {.list_val = (RuntimeList *)b}};
-      return rt_equal_p(a, &tmp_b);
+      return values_equal(a, &tmp_b, lisp);
     }
   }
   if (a->type == RT_THUNK)
@@ -3296,15 +3553,19 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
     for (size_t i = 0; i < a->data.array_val.length; i++) {
       if (rt_list_is_empty_list(lb))
         return 0;
-      if (!rt_equal_p(a->data.array_val.elements[i], rt_list_car(lb)))
+      if (!values_equal(a->data.array_val.elements[i], rt_list_car(lb), lisp))
         return 0;
       lb = rt_list_cdr(lb);
     }
     return rt_list_is_empty_list(lb);
   }
   if (a->type == RT_LIST && b->type == RT_ARRAY) {
-    return rt_equal_p(b, a);
+    return values_equal(b, a, lisp);
   }
+  if (lisp && a->type == RT_CHAR && b->type == RT_INT)
+    return (unsigned char)a->data.char_val == b->data.int_val;
+  if (lisp && a->type == RT_INT && b->type == RT_CHAR)
+    return values_equal(b, a, true);
   if (a->type != b->type)
     return 0;
   switch (a->type) {
@@ -3340,25 +3601,52 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   case RT_BINDING:
     return strcmp(a->data.binding.name, b->data.binding.name) == 0 &&
            strcmp(a->data.binding.type, b->data.binding.type) == 0 &&
-           rt_equal_p(a->data.binding.value, b->data.binding.value);
+           values_equal(a->data.binding.value, b->data.binding.value, lisp);
   case RT_ARRAY: {
     if (b->type != RT_ARRAY)
       return 0;
     if (a->data.array_val.length != b->data.array_val.length)
       return 0;
     for (size_t i = 0; i < a->data.array_val.length; i++) {
-      if (!rt_equal_p(a->data.array_val.elements[i],
-                      b->data.array_val.elements[i]))
+      if (!values_equal(a->data.array_val.elements[i],
+                      b->data.array_val.elements[i], lisp))
         return 0;
     }
     return 1;
+  }
+  case RT_CLOSURE: {
+    if (!lisp)
+      return 0;
+    /* Every mention of a function makes a value for it, and that of a typed
+     * function its own adapter too, so the name tells those apart. */
+    const RuntimeClosure *left = a->data.closure_val;
+    const RuntimeClosure *right = b->data.closure_val;
+    if (left && right && left != right && !left->env_size &&
+        !right->env_size && !left->opaque_env && !right->opaque_env &&
+        left->name && isalpha((unsigned char)left->name[0]) && right->name)
+      return strcmp(left->name, right->name) == 0;
+    return left == right ||
+           (left && right && left->fn_ptr == right->fn_ptr &&
+            left->opaque_env == right->opaque_env &&
+            left->env_size == right->env_size &&
+            (left->env_size == 0 ||
+             memcmp(left->env, right->env,
+                    (size_t)left->env_size * sizeof(*left->env)) == 0));
   }
   case RT_LIST: {
     RuntimeList *la = a->data.list_val;
     RuntimeList *lb = b->data.list_val;
     while (!rt_list_is_empty_list(la) && !rt_list_is_empty_list(lb)) {
-      if (!rt_equal_p(rt_list_car(la), rt_list_car(lb)))
+      if (!values_equal(rt_list_car(la), rt_list_car(lb), lisp))
         return 0;
+      if (lisp) { // The last pair may hold any value
+        RuntimeValue *ta = rt_list_cdr_value(la), *tb = rt_list_cdr_value(lb);
+        if (ta->type != RT_LIST || tb->type != RT_LIST)
+          return values_equal(ta, tb, true);
+        la = ta->data.list_val;
+        lb = tb->data.list_val;
+        continue;
+      }
       la = rt_list_cdr(la);
       lb = rt_list_cdr(lb);
     }
@@ -3366,6 +3654,176 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   }
   default:
     return 0;
+  }
+}
+
+int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
+  return values_equal(a, b, false);
+}
+
+/* `equal' as Emacs Lisp defines it. */
+int rt_lisp_equal_p(RuntimeValue *a, RuntimeValue *b) {
+  return values_equal(a, b, true);
+}
+
+RuntimePrimitiveCall rt_lisp_call_primitive;
+
+static const char *lisp_string_text(RuntimeValue *boxed, const char *text) {
+  return !boxed ? text : boxed->type == RT_STRING ? boxed->data.string_val : NULL;
+}
+
+/* Lisp strings are sequences of characters, here encoded as UTF-8. */
+static bool starts_character(char byte) { return ((unsigned char)byte & 0xC0) != 0x80; }
+
+static int64_t character_at(const char *text) {
+  const unsigned char *byte = (const unsigned char *)text;
+  int more = *byte >= 0xF0 ? 3 : *byte >= 0xE0 ? 2 : *byte >= 0xC0 ? 1 : 0;
+  int64_t code = more ? *byte & (0x3F >> more) : *byte;
+  for (int i = 1; i <= more; i++) {
+    if (starts_character(text[i]) || !text[i])
+      return *byte; // Not UTF-8
+    code = code << 6 | (byte[i] & 0x3F);
+  }
+  return code;
+}
+
+static size_t encode_character(int64_t code, char out[5]) {
+  size_t length = 0;
+  if (code < 0x80) {
+    out[length++] = (char)code;
+  } else {
+    int more = code < 0x800 ? 1 : code < 0x10000 ? 2 : 3;
+    out[length++] = (char)((0xFF00 >> (more + 1) & 0xFF) | code >> 6 * more);
+    while (more--)
+      out[length++] = (char)(0x80 | (code >> 6 * more & 0x3F));
+  }
+  out[length] = '\0';
+  return length;
+}
+
+/* Compiled code has 8 bits for a character: others become SUB. */
+RuntimeValue *rt_lisp_string_ref(RuntimeValue *boxed, const char *text,
+                                 RuntimeValue *index) {
+  const char *string = lisp_string_text(boxed, text);
+  if (string && index && index->type == RT_INT && index->data.int_val >= 0) {
+    int64_t left = index->data.int_val;
+    for (; *string; string++)
+      if (starts_character(*string) && left-- == 0) {
+        int64_t code = character_at(string);
+        return rt_value_int(code > 0xFF ? 0x1A : code);
+      }
+  }
+  RuntimeValue *arguments[] = {boxed ? boxed : rt_value_string(text), index};
+  return rt_lisp_call_primitive
+             ? rt_lisp_call_primitive("string-ref", 2, arguments)
+             : rt_value_nil();
+}
+
+RuntimeValue *rt_lisp_string_length(RuntimeValue *boxed, const char *text) {
+  const char *string = lisp_string_text(boxed, text);
+  if (string) {
+    int64_t length = 0;
+    for (; *string; string++)
+      length += starts_character(*string);
+    return rt_value_int(length);
+  }
+  return rt_lisp_call_primitive
+             ? rt_lisp_call_primitive("string-length", 1, &boxed)
+             : rt_value_nil();
+}
+
+char *rt_lisp_character_string(int64_t code) {
+  char text[5];
+  encode_character(code, text);
+  return strdup(text);
+}
+
+/* What `String' makes of a value of unknown type. */
+char *rt_lisp_to_string(RuntimeValue *value) {
+  return value && value->type == RT_CHAR
+             ? rt_lisp_character_string((unsigned char)value->data.char_val)
+             : rt_unbox_string(value);
+}
+
+char *rt_lisp_make_string(int64_t count, int64_t code) {
+  char character[5];
+  size_t width = encode_character(code, character);
+  size_t length = count > 0 ? (size_t)count : 0;
+  char *result = malloc(length * width + 1);
+  if (!result)
+    return NULL;
+  for (size_t i = 0; i < length; i++)
+    memcpy(result + i * width, character, width);
+  result[length * width] = '\0';
+  return result;
+}
+
+typedef struct LispNumber {
+  bool number, real;
+  int64_t integer;
+  double value;
+} LispNumber;
+
+static LispNumber lisp_number(RuntimeValue **boxed, int64_t integer) {
+  RuntimeValue *value = *boxed;
+  if (value && value->type == RT_THUNK)
+    *boxed = value = rt_force(value->data.thunk_val);
+  if (!value || value->type == RT_INT)
+    integer = value ? value->data.int_val : integer;
+  else if (value->type == RT_CHAR)
+    integer = (unsigned char)value->data.char_val;
+  else if (value->type == RT_FLOAT)
+    return (LispNumber){true, true, 0, value->data.float_val};
+  else
+    return (LispNumber){0};
+  return (LispNumber){true, false, integer, (double)integer};
+}
+
+int rt_lisp_compare(int operation, RuntimeValue *left, int64_t left_integer,
+                    RuntimeValue *right, int64_t right_integer) {
+  LispNumber a = lisp_number(&left, left_integer);
+  LispNumber b = lisp_number(&right, right_integer);
+  if (!a.number || !b.number) {
+    RuntimeValue *arguments[] = {left ? left : rt_value_int(left_integer),
+                                 right ? right : rt_value_int(right_integer)};
+    /* Modules compare strings and symbols with `=' too. */
+    if ((operation == RT_LISP_EQUAL || operation == RT_LISP_UNEQUAL) &&
+        (a.number || arguments[0]->type != RT_OPAQUE) &&
+        (b.number || arguments[1]->type != RT_OPAQUE))
+      return rt_lisp_equal_p(arguments[0], arguments[1]) ==
+             (operation == RT_LISP_EQUAL);
+    /* The host knows objects that stand for numbers, and reports others. */
+    static const char *const names[] = {
+        [RT_LISP_EQUAL] = "builtin-=",
+        [RT_LISP_UNEQUAL] = "builtin-/=",
+        [RT_LISP_LESS] = "builtin-<",
+        [RT_LISP_AT_MOST] = "builtin-<=",
+        [RT_LISP_GREATER] = "builtin->",
+        [RT_LISP_AT_LEAST] = "builtin->="};
+    RuntimeValue *holds =
+        rt_lisp_call_primitive
+            ? rt_lisp_call_primitive(names[operation], 2, arguments)
+            : NULL;
+    return holds && holds->type != RT_NIL &&
+           !(holds->type == RT_BOOL && !holds->data.int_val);
+  }
+  bool real = a.real || b.real;
+  bool less = real ? a.value < b.value : a.integer < b.integer;
+  bool equal = real ? a.value == b.value : a.integer == b.integer;
+  bool greater = real ? a.value > b.value : a.integer > b.integer;
+  switch (operation) {
+  case RT_LISP_EQUAL:
+    return equal;
+  case RT_LISP_UNEQUAL:
+    return !equal;
+  case RT_LISP_LESS:
+    return less;
+  case RT_LISP_AT_MOST:
+    return less || equal;
+  case RT_LISP_GREATER:
+    return greater;
+  default:
+    return greater || equal;
   }
 }
 
@@ -3396,6 +3854,9 @@ int rt_symbol_equal_p(const void *a, const void *b) {
 ///  Unboxing
 
 // TODO UNBOX BIGNUM
+/* What number an object of the host stands for, if it knows. */
+int64_t (*rt_lisp_object_number)(RuntimeValue *object);
+
 int64_t rt_unbox_int(RuntimeValue *v) {
   /* Raw integer values (e.g. I4, U15) are passed directly as iN —
    * any pointer below the minimum heap address is the value itself. */
@@ -3411,6 +3872,8 @@ int64_t rt_unbox_int(RuntimeValue *v) {
     return (int64_t)v->data.float_val;
   if (v->type == RT_CHAR)
     return (int64_t)v->data.char_val;
+  if (v->type == RT_OPAQUE && rt_lisp_object_number)
+    return rt_lisp_object_number(v);
   return 0;
 }
 
@@ -3425,6 +3888,8 @@ double rt_unbox_float(RuntimeValue *v) {
     return (double)v->data.int_val;
   if (v->type == RT_CHAR)
     return (double)v->data.char_val;
+  if (v->type == RT_OPAQUE && rt_lisp_object_number)
+    return (double)rt_lisp_object_number(v);
   return 0.0;
 }
 
@@ -3565,6 +4030,15 @@ int rt_value_truthy(RuntimeValue *v) {
   }
 }
 
+int rt_value_lisp_truthy(RuntimeValue *v) {
+  if ((uintptr_t)v < 0x10000)
+    return (uintptr_t)v != 0;
+  if (v->type == RT_THUNK)
+    v = rt_force(v->data.thunk_val);
+  return !rt_value_is_nil_or_empty_list(v) &&
+         (v->type != RT_BOOL || v->data.int_val != 0);
+}
+
 void rt_print_value_newline(RuntimeValue *v) {
   rt_print_value(v);
   printf("\n");
@@ -3680,50 +4154,156 @@ RuntimeValue *rt_binding_get(RuntimeValue *context, const char *name,
   exit(1);
 }
 
-/* Values produced by a JIT form normally live in g_eval_arena, which is
- * reset after each REPL submission.  Live-image globals need an explicit heap
- * snapshot instead.  This deliberately copies the data-bearing Lisp kinds
- * used by the editor (scalars, strings, symbols, and lists); closures and
- * opaque host handles already have process lifetime and can be shared. */
-static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth);
+/// Survival
 
-static RuntimeList *persist_list_depth(RuntimeList *source, unsigned depth) {
-  RuntimeList *copy = calloc(1, sizeof(*copy));
-  if (!copy || !source || depth > 128)
-    return copy;
-  /* The empty-list singleton is represented by a wrapper whose cell is
-   * NULL.  It is a valid list value and is the tail of every proper list;
-   * there is no cons payload to copy in that case.  The old code
-   * dereferenced `cell` unconditionally, so persisting a live-image list
-   * such as a timer record walked into NULL and left the published value
-   * malformed. */
-  if (!source->cell)
-    return copy;
-  ConsCell *cell = source->cell;
-  ConsCell *next = calloc(1, sizeof(*next));
-  if (!next)
-    return copy;
-  next->head_fn = cell->head_fn;
-  next->head_env = cell->head_env;
-  next->head_forced = cell->head_forced;
-  next->head_val =
-      cell->head_forced ? persist_value_depth(cell->head_val, depth + 1) : NULL;
-  next->tail_fn = cell->tail_fn;
-  next->tail_env = cell->tail_env;
-  next->tail_forced = cell->tail_forced;
-  next->tail_val =
-      cell->tail_forced ? persist_value_depth(cell->tail_val, depth + 1) : NULL;
-  copy->cell = next;
-  return copy;
+/* Heap copies made since the last collection, by arena address. */
+static _Thread_local struct {
+  RuntimeValue **from, **to;
+  size_t count, capacity;
+} moved;
+
+static size_t moved_slot(const RuntimeValue *from) {
+  size_t slot = ((uintptr_t)from >> 4) * UINT64_C(0x9e3779b97f4a7c15) >> 20;
+  for (slot &= moved.capacity - 1; moved.from[slot] && moved.from[slot] != from;)
+    slot = (slot + 1) & (moved.capacity - 1);
+  return slot;
 }
 
-static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
-  if (!value || depth > 128)
+static RuntimeValue *moved_find(const RuntimeValue *from) {
+  if (!moved.count)
     return NULL;
-  RuntimeValue *copy = calloc(1, sizeof(*copy));
+  size_t slot = moved_slot(from);
+  return moved.from[slot] ? moved.to[slot] : NULL;
+}
+
+static void moved_add(RuntimeValue *from, RuntimeValue *to) {
+  if (moved.count * 2 >= moved.capacity) {
+    size_t old_capacity = moved.capacity;
+    RuntimeValue **old_from = moved.from, **old_to = moved.to;
+    size_t capacity = old_capacity ? old_capacity * 2 : 1024;
+    RuntimeValue **grown_from = calloc(capacity, sizeof(*grown_from));
+    RuntimeValue **grown_to = calloc(capacity, sizeof(*grown_to));
+    if (!grown_from || !grown_to) {
+      free(grown_from);
+      free(grown_to);
+      if (moved.count + 1 >= moved.capacity)
+        return; /* sharing is lost, values are not */
+    } else {
+      moved.from = grown_from;
+      moved.to = grown_to;
+      moved.capacity = capacity;
+      for (size_t i = 0; i < old_capacity; i++)
+        if (old_from[i]) {
+          size_t slot = moved_slot(old_from[i]);
+          moved.from[slot] = old_from[i];
+          moved.to[slot] = old_to[i];
+        }
+      free(old_from);
+      free(old_to);
+    }
+  }
+  size_t slot = moved_slot(from);
+  moved.from[slot] = from;
+  moved.to[slot] = to;
+  moved.count++;
+}
+
+static void moved_clear(void) {
+  if (moved.capacity > 65536) {
+    free(moved.from);
+    free(moved.to);
+    moved.from = moved.to = NULL;
+    moved.capacity = 0;
+  } else if (moved.count) {
+    memset(moved.from, 0, moved.capacity * sizeof(*moved.from));
+  }
+  moved.count = 0;
+}
+
+static uint8_t *collectable_age(RuntimeValue *value) {
+  return value->type == RT_CLOSURE ? &value->data.closure_val->age
+         : value->type == RT_CELL  ? &value->data.cell.age
+                                   : NULL;
+}
+
+static void reach(RuntimeValue *value) {
+  uint8_t *age = collectable_age(value);
+  if (age && *age == RT_AGE_YOUNG) {
+    *age = RT_AGE_REACHED;
+    value_list_add(&reached, value);
+  }
+}
+
+/* A range computes its tail from two integers of its own.  Any other delayed
+ * element refers to values that are about to disappear, so it is computed now;
+ * an infinite list built that way cannot be kept. */
+static bool cell_can_stay_delayed(const ConsCell *cell) {
+  return cell->tail_fn == _rt_range_tail_fn ||
+         cell->tail_fn == _rt_from_tail_fn ||
+         cell->tail_fn == _rt_from_step_tail_fn;
+}
+
+/* Move a list cell by cell: its length must not cost stack. */
+static void survive_list(RuntimeValue *copy, RuntimeValue *value) {
+  for (;;) {
+    RuntimeList *source = value->data.list_val;
+    if (source && !arena_contains(&g_eval_arena, source)) {
+      copy->data.list_val = source;
+      return;
+    }
+    RuntimeList *list = calloc(1, sizeof(*list));
+    copy->data.list_val = list;
+    if (!list || !source || !source->cell)
+      return;
+    ConsCell *cell = source->cell;
+    ConsCell *next = calloc(1, sizeof(*next));
+    if (!next)
+      return;
+    if (!cell->head_forced && cell->head_fn)
+      _force_head(cell);
+    if (!cell->tail_forced && cell->tail_fn && !cell_can_stay_delayed(cell))
+      _force_tail(cell);
+    *next = *cell;
+    list->cell = next;
+    next->head_val = cell->head_forced ? rt_survive(cell->head_val) : NULL;
+    next->tail_val = NULL;
+    if (!cell->tail_forced)
+      return;
+    RuntimeValue *tail = cell->tail_val;
+    if (!tail || tail->type != RT_LIST ||
+        !arena_contains(&g_eval_arena, tail) || moved_find(tail)) {
+      next->tail_val = rt_survive(tail);
+      return;
+    }
+    RuntimeValue *tail_copy = calloc(1, sizeof(*tail_copy));
+    if (!tail_copy)
+      return;
+    tail_copy->type = RT_LIST;
+    moved_add(tail, tail_copy);
+    next->tail_val = tail_copy;
+    copy = tail_copy;
+    value = tail;
+  }
+}
+
+RuntimeValue *rt_survive(RuntimeValue *value) {
+  if ((uintptr_t)value < 0x10000)
+    return value;
+  if (!arena_contains(&g_eval_arena, value)) {
+    if (value->type == RT_CLOSURE || value->type == RT_CELL)
+      reach(value);
+    return value;
+  }
+  if (value->type == RT_THUNK)
+    return rt_survive(rt_force(value->data.thunk_val));
+  RuntimeValue *copy = moved_find(value);
+  if (copy)
+    return copy;
+  copy = calloc(1, sizeof(*copy));
   if (!copy)
     return NULL;
   copy->type = value->type;
+  moved_add(value, copy);
   switch (value->type) {
   case RT_STRING:
     copy->data.string_val =
@@ -3740,14 +4320,13 @@ static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
   case RT_BINDING:
     copy->data.binding.name = strdup(value->data.binding.name);
     copy->data.binding.type = strdup(value->data.binding.type);
-    copy->data.binding.value =
-        persist_value_depth(value->data.binding.value, depth + 1);
+    copy->data.binding.value = rt_survive(value->data.binding.value);
     break;
   case RT_SET: {
     RuntimeSet *source = value->data.set_val;
     RuntimeSet *set = rt_set_new();
     if (source) {
-      set->membership_predicate = source->membership_predicate;
+      set->membership_predicate = rt_survive(source->membership_predicate);
       set->is_integer_range = source->is_integer_range;
       set->range_has_end = source->range_has_end;
       set->range_start = source->range_start;
@@ -3755,35 +4334,43 @@ static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
       set->range_end = source->range_end;
       for (size_t i = 0; i < source->capacity; i++)
         if (source->buckets[i] && source->buckets[i] != TOMBSTONE)
-          set = rt_set_conj_mut(
-              set, persist_value_depth(source->buckets[i], depth + 1));
+          set = rt_set_conj_mut(set, rt_survive(source->buckets[i]));
     }
+    set->kept = true;
     copy->data.set_val = set;
     break;
   }
+  case RT_MAP: {
+    RuntimeMap *source = value->data.map_val;
+    RuntimeMap *map = rt_map_new();
+    for (size_t i = 0; source && i < source->capacity; i++)
+      if (source->buckets[i].key)
+        map = rt_map_assoc_mut(map, rt_survive(source->buckets[i].key),
+                               rt_survive(source->buckets[i].val));
+    map->kept = true;
+    copy->data.map_val = map;
+    break;
+  }
   case RT_LIST:
-    copy->data.list_val = persist_list_depth(value->data.list_val, depth + 1);
+    survive_list(copy, value);
     break;
   case RT_ARRAY:
     copy->data.array_val.length = value->data.array_val.length;
     if (copy->data.array_val.length) {
       copy->data.array_val.elements = calloc(
           copy->data.array_val.length, sizeof(*copy->data.array_val.elements));
-      if (!copy->data.array_val.elements) {
-        free(copy);
+      if (!copy->data.array_val.elements)
         return NULL;
-      }
       for (size_t i = 0; i < copy->data.array_val.length; ++i)
         copy->data.array_val.elements[i] =
-            persist_value_depth(value->data.array_val.elements[i], depth + 1);
+            rt_survive(value->data.array_val.elements[i]);
     }
     break;
   case RT_BIGNUM:
     mpz_init_set(copy->data.bignum_val, value->data.bignum_val);
     break;
   default:
-    /* Integers, floats, chars, nil, opaque handles, and compiled
-     * closures contain no arena-owned payload at this boundary. */
+    /* The other kinds hold no arena-owned payload. */
     copy->data = value->data;
     break;
   }
@@ -3791,7 +4378,77 @@ static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
 }
 
 RuntimeValue *rt_value_persist(RuntimeValue *value) {
-  return persist_value_depth(value, 0);
+  return rt_survive(value);
+}
+
+void rt_closure_retain(RuntimeValue *closure) {
+  if (closure && closure->type == RT_CLOSURE)
+    reach(closure);
+}
+
+static void free_young(RuntimeValue *value) {
+  if (value->type == RT_CLOSURE) {
+    free(value->data.closure_val->env);
+    free(value->data.closure_val->name);
+    free(value->data.closure_val);
+  }
+  free(value);
+}
+
+void rt_collect(void) {
+  for (size_t i = 0; i < dirty_cells.count; i++) {
+    RuntimeValue *cell = dirty_cells.items[i];
+    cell->data.cell.dirty = false;
+    cell->data.cell.value = rt_survive(cell->data.cell.value);
+  }
+  dirty_cells.count = 0;
+  /* Scanning one object may reach more. */
+  for (size_t i = 0; i < reached.count; i++) {
+    RuntimeValue *value = reached.items[i];
+    if (value->type == RT_CELL) {
+      value->data.cell.value = rt_survive(value->data.cell.value);
+    } else {
+      RuntimeClosure *closure = value->data.closure_val;
+      for (int k = 0; k < closure->env_size; k++)
+        closure->env[k] = rt_survive(closure->env[k]);
+    }
+    *collectable_age(value) = RT_AGE_OLD;
+  }
+  reached.count = 0;
+  for (size_t i = 0; i < young.count; i++)
+    if (*collectable_age(young.items[i]) == RT_AGE_YOUNG)
+      free_young(young.items[i]);
+  young.count = 0;
+  moved_clear();
+  arena_reset(&g_eval_arena);
+}
+
+/// Cells
+
+RuntimeValue *rt_lisp_cell(RuntimeValue *value) {
+  RuntimeValue *cell = malloc(sizeof(*cell));
+  if (!cell)
+    return NULL;
+  cell->type = RT_CELL;
+  cell->data.cell.value = value;
+  cell->data.cell.dirty = false;
+  cell->data.cell.age = RT_AGE_YOUNG;
+  if (!young_add(cell))
+    cell->data.cell.age = RT_AGE_OLD;
+  return cell;
+}
+
+RuntimeValue *rt_lisp_cell_get(RuntimeValue *cell) {
+  return cell && cell->type == RT_CELL ? cell->data.cell.value : cell;
+}
+
+RuntimeValue *rt_lisp_cell_set(RuntimeValue *cell, RuntimeValue *value) {
+  if (cell && cell->type == RT_CELL) {
+    cell->data.cell.value = value;
+    if (cell->data.cell.age == RT_AGE_OLD && !cell->data.cell.dirty)
+      cell->data.cell.dirty = value_list_add(&dirty_cells, cell);
+  }
+  return value;
 }
 
 void *rt_unbox_opaque(RuntimeValue *v) {
@@ -3823,28 +4480,32 @@ RuntimeValue *rt_value_thunk(RuntimeThunk *thunk) {
 }
 
 // Heap-allocated (long-lived)
+void (*rt_string_copied)(const char *from, const char *to);
+
 RuntimeValue *rt_value_string(const char *val) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_STRING;
-  v->data.string_val = strdup(val);
+  v->data.string_val = lasting_string(val);
+  if (rt_string_copied)
+    rt_string_copied(val, v->data.string_val);
   return v;
 }
 RuntimeValue *rt_value_string_take(char *val) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_STRING;
   v->data.string_val = val;
   return v;
 }
 RuntimeValue *rt_value_symbol(const char *val) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_SYMBOL;
-  v->data.symbol_val = strdup(val);
+  v->data.symbol_val = lasting_string(val);
   return v;
 }
 RuntimeValue *rt_value_keyword(const char *val) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_KEYWORD;
-  v->data.keyword_val = strdup(val);
+  v->data.keyword_val = lasting_string(val);
   return v;
 }
 
@@ -4006,6 +4667,9 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
   case RT_PROOF:
     printf("proof : %s",
            val->data.proof_val ? val->data.proof_val->conclusion : "?");
+    break;
+  case RT_CELL:
+    rt_print_value_indent(val->data.cell.value, indent);
     break;
   case RT_BINDING:
     printf("%s : %s", val->data.binding.name, val->data.binding.type);
@@ -4217,6 +4881,8 @@ void rt_value_free(RuntimeValue *val) {
     return;
   // Only free the heap-allocated payload inside the value.
   // The RuntimeValue struct itself is arena memory — do NOT free(val).
+  if (allocation == RT_ALLOCATE_COLLECTED)
+    return; /* the collector owns it */
   switch (val->type) {
   case RT_STRING:
     free(val->data.string_val);
@@ -4266,14 +4932,14 @@ void rt_list_free(RuntimeList *list) {
 /// Bignum
 
 RuntimeValue *rt_value_bignum_from_i64(int64_t n) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_BIGNUM;
   mpz_init_set_si(v->data.bignum_val, n);
   return v;
 }
 
 RuntimeValue *rt_value_bignum_from_str(const char *s) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_BIGNUM;
   mpz_init_set_str(v->data.bignum_val, s, 10);
   return v;
@@ -4291,7 +4957,7 @@ static inline RuntimeValue *rt_int_add_safe(RuntimeValue *a, RuntimeValue *b) {
 }
 
 RuntimeValue *rt_bignum_add(RuntimeValue *a, RuntimeValue *b) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_BIGNUM;
   mpz_init(v->data.bignum_val);
   mpz_add(v->data.bignum_val, a->data.bignum_val, b->data.bignum_val);
@@ -4326,7 +4992,7 @@ RuntimeList *rt_list_map(RuntimeList *list, void *env, RT_UnaryFn fn) {
   }
   c->head_forced = 1;
 
-  LazyMapEnv *lenv = malloc(sizeof(LazyMapEnv));
+  LazyMapEnv *lenv = lasting_alloc(sizeof(LazyMapEnv));
   lenv->rest = rt_list_cdr(list);
   lenv->fn = fn;
   lenv->env = env;
@@ -4365,7 +5031,7 @@ RuntimeValue *__rt_coll_map_closure(RuntimeValue *closure,
 
 static RuntimeValue *_rt_lazy_map_tail_fn(void *e) {
   LazyMapEnv *env = (LazyMapEnv *)e;
-  RuntimeValue *rv = malloc(sizeof(RuntimeValue));
+  RuntimeValue *rv = heap_value();
   rv->type = RT_LIST;
   rv->data.list_val = rt_list_map(env->rest, env->env, env->fn);
   return rv;
@@ -4437,7 +5103,7 @@ RuntimeList *rt_list_filter(RuntimeList *list, void *env, RT_UnaryFn pred) {
       c->head_val = val;
       c->head_forced = 1;
 
-      LazyFilterEnv *fenv = malloc(sizeof(LazyFilterEnv));
+      LazyFilterEnv *fenv = lasting_alloc(sizeof(LazyFilterEnv));
       fenv->rest = rt_list_cdr(cur);
       fenv->fn = pred;
       fenv->env = env;
@@ -4457,7 +5123,7 @@ RuntimeList *rt_list_filter(RuntimeList *list, void *env, RT_UnaryFn pred) {
 
 static RuntimeValue *_rt_lazy_filter_tail_fn(void *e) {
   LazyFilterEnv *fenv = (LazyFilterEnv *)e;
-  RuntimeValue *rv = malloc(sizeof(RuntimeValue));
+  RuntimeValue *rv = heap_value();
   rv->type = RT_LIST;
   rv->data.list_val = rt_list_filter(fenv->rest, fenv->env, fenv->fn);
   return rv;
@@ -4548,7 +5214,7 @@ RuntimeValue *rt_value_ratio(int64_t n, int64_t d) {
     n /= g;
     d /= g;
   }
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_RATIO;
   v->data.ratio_val.numerator = n;
   v->data.ratio_val.denominator = d;
@@ -4556,7 +5222,7 @@ RuntimeValue *rt_value_ratio(int64_t n, int64_t d) {
 }
 
 RuntimeValue *rt_value_array(size_t length) {
-  RuntimeValue *v = malloc(sizeof(RuntimeValue));
+  RuntimeValue *v = heap_value();
   v->type = RT_ARRAY;
   v->data.array_val.length = length;
   v->data.array_val.elements = calloc(length, sizeof(RuntimeValue *));
@@ -4572,7 +5238,15 @@ void rt_array_set(RuntimeValue *array, size_t index, RuntimeValue *value) {
                         0, 0, "array index out of bounds");
     exit(1);
   }
-  array->data.array_val.elements[index] = value;
+  /* An array that has left the arena must not refer back into it, and one
+   * that has a heap copy is the same object as that copy. */
+  if (arena_contains(&g_eval_arena, array)) {
+    array->data.array_val.elements[index] = value;
+    array = moved_find(array);
+    if (!array)
+      return;
+  }
+  array->data.array_val.elements[index] = rt_survive(value);
 }
 
 RuntimeValue *rt_array_get(RuntimeValue *array, size_t index) {
@@ -4719,10 +5393,10 @@ void __print_u128(unsigned __int128 v) {
 // Called directly from JIT code — builds a RuntimeValue* list from an AST*
 // entirely in C so all allocations use heap (survive arena reset).
 
-#define HEAP_VAL() ((RuntimeValue *)malloc(sizeof(RuntimeValue)))
+#define HEAP_VAL() ((RuntimeValue *)heap_value())
 #define HEAP_LIST()                                                            \
   ({                                                                           \
-    RuntimeList *_l = malloc(sizeof(RuntimeList));                             \
+    RuntimeList *_l = heap_list_wrapper();                             \
     _l->cell = NULL;                                                           \
     _l;                                                                        \
   })
@@ -4737,12 +5411,12 @@ void __print_u128(unsigned __int128 v) {
   ({                                                                           \
     RuntimeValue *_v = HEAP_VAL();                                             \
     _v->type = RT_SYMBOL;                                                      \
-    _v->data.symbol_val = strdup(s);                                           \
+    _v->data.symbol_val = lasting_string(s);                                           \
     _v;                                                                        \
   })
 
 static void heap_list_append(RuntimeList *list, RuntimeValue *value) {
-  ConsCell *new_c = malloc(sizeof(ConsCell));
+  ConsCell *new_c = heap_cons_cell();
   new_c->head_fn = NULL;
   new_c->head_env = NULL;
   new_c->head_val = value;
@@ -4765,9 +5439,9 @@ static void heap_list_append(RuntimeList *list, RuntimeValue *value) {
     RuntimeValue *tv = cc->tail_val;
     if (!tv || tv->type == RT_NIL ||
         (tv->type == RT_LIST && rt_list_is_empty_list(tv->data.list_val))) {
-      RuntimeValue *link = malloc(sizeof(RuntimeValue));
+      RuntimeValue *link = heap_value();
       link->type = RT_LIST;
-      link->data.list_val = malloc(sizeof(RuntimeList));
+      link->data.list_val = heap_list_wrapper();
       link->data.list_val->cell = new_c;
       cc->tail_val = link;
       cc->tail_forced = 1;
@@ -4931,7 +5605,7 @@ RuntimeValue *rt_ast_to_runtime_value(AST *ast) {
         case PAT_LITERAL_INT: {
           char buf[32];
           snprintf(buf, sizeof(buf), "%lld", (long long)pat->lit_value);
-          pv->data.symbol_val = strdup(buf);
+          pv->data.symbol_val = lasting_string(buf);
           break;
         }
         case PAT_LITERAL_NIL:

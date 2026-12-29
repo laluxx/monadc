@@ -107,9 +107,11 @@
         monad_value_make_i64;
         monad_value_make_procedure;
         monad_value_procedure_info;
+        monad_value_procedure_target;
         monad_value_make_string;
         monad_value_nil;
         monad_value_release;
+        monad_value_set_allocation_hook;
         monad_value_retain;
         monad_variable_compare_exchange_i64;
         monad_variable_get_i64;

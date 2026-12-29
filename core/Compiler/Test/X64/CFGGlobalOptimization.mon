@@ -1,0 +1,155 @@
+;;; Cycle 64 --- certified private-cell and shared-frame native canaries.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.CellLiveness
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Support.NatSet
+import Compiler.Test.X64.TypedCFG
+
+module Compiler.Test.X64.CFGGlobalOptimization where
+
+| Cell 0 is read across a loop backedge and at exit. Cell 1 is dead
+| everywhere. Cell 2 is read before a subsequent overwrite and requires
+| one entry zero despite the loop.
+cfg64-loop : TypedCFGFunction
+cfg64-loop = CFGDefinition "main" [] [ScalarI64,ScalarI64,ScalarI64]
+  [CFGBlock []
+    [CFGValue (ScalarBits ScalarI64 2),CFGWriteCell 0 (FPLocal 0),
+     CFGWriteCell 1 (FPLocal 0)] (CFGJump (CFGEdge 1 [])),
+   CFGBlock []
+    [CFGReadCell 0,CFGReadCell 2,CFGValue (ScalarBits ScalarI64 1),
+     CFGValue (ScalarWordBinary Sub (FPLocal 0) (FPLocal 2)),
+     CFGWriteCell 0 (FPLocal 3),CFGWriteCell 1 (FPLocal 2),
+     CFGWriteCell 2 (FPLocal 2)]
+    (CFGBranch (FPLocal 3) (CFGEdge 1 []) (CFGEdge 2 [])),
+   CFGBlock [] [CFGReadCell 0,CFGReadCell 2,
+     CFGValue (ScalarWordBinary Add (FPLocal 0) (FPLocal 1)),
+     CFGWriteCell 0 (FPLocal 2)] (CFGReturn (FPLocal 2))]
+  ScalarI64
+
+cfg64-checked : Either CFGCheckError CheckedCFGFunction
+cfg64-checked = cfg-check-function LegacySSE2 [cfg-signature cfg64-loop] cfg64-loop
+
+cfg64-live? : Maybe (List Nat) → List Nat → Bool
+cfg64-live? Nothing _ = False
+cfg64-live? (Just actual) expected = set=? actual expected
+
+cfg64-loop-liveness-law : Bool
+cfg64-loop-liveness-law =
+  cfg64-checked
+    | Left _ = False
+    | Right checked =
+        cfg-cell-liveness checked
+          | Nothing = False
+          | Just verified =
+              cfg64-live? (verified-in 0 verified) [2] and
+              cfg64-live? (verified-out 0 verified) [0,2] and
+              cfg64-live? (verified-in 1 verified) [0,2] and
+              cfg64-live? (verified-out 1 verified) [0,2] and
+              cfg64-live? (verified-out 2 verified) []
+
+cfg64-store-count : List CheckedCFGStep → Nat
+cfg64-store-count [] = 0
+cfg64-store-count (CheckedCFGWrite _ _ _ ∷ rest) = S (cfg64-store-count rest)
+cfg64-store-count (_ ∷ rest) = cfg64-store-count rest
+
+cfg64-block-store-count : List CheckedCFGBlock → List Nat
+cfg64-block-store-count [] = []
+cfg64-block-store-count (block ∷ rest) =
+  cfg64-store-count (cfg-checked-steps block) ∷ cfg64-block-store-count rest
+
+cfg64-prune-law : Bool
+cfg64-prune-law =
+  cfg64-checked
+    | Left _ = False
+    | Right checked =
+        cfg64-block-store-count (cfg-checked-blocks checked)
+          | [2,3,1] =
+              cfg64-block-store-count (cfg-checked-blocks (cfg-prune-cells checked))
+                | [1,2,0] = True
+                | _ = False
+          | _ = False
+
+cfg64-empty-cycle-law : Bool
+cfg64-empty-cycle-law =
+  cfg-prune-cell-steps [] [CheckedCFGWrite 0 ScalarI64 (FPParameter 0)]
+    | CFGCellPrunedBody [] [] = True
+    | _ = False
+
+cfg64-overwrite-law : Bool
+cfg64-overwrite-law =
+  cfg-prune-cell-steps [] [CheckedCFGWrite 0 ScalarI64 (FPParameter 0),
+    CheckedCFGWrite 0 ScalarI64 (FPParameter 1),CheckedCFGRead 0 ScalarI64]
+    | CFGCellPrunedBody [] [CheckedCFGWrite 0 ScalarI64 (FPParameter 1),CheckedCFGRead 0 ScalarI64] = True
+    | _ = False
+
+cfg64-expression-preservation-law : Bool
+cfg64-expression-preservation-law =
+  cfg-prune-cell-steps [] [CheckedCFGValue (ScalarCall "effect" []) ScalarI64,
+    CheckedCFGWrite 0 ScalarI64 (FPLocal 0),CheckedCFGValue (ScalarBits ScalarI64 1) ScalarI64]
+    | CFGCellPrunedBody [] [CheckedCFGValue (ScalarCall "effect" []) ScalarI64,
+      CheckedCFGValue (ScalarBits ScalarI64 1) ScalarI64] = True
+    | _ = False
+
+cfg64-entry-zero-law : Bool
+cfg64-entry-zero-law =
+  cfg64-checked
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        let all-code = cfg-zero-cells frame 0 (cfg-frame-cells frame) in
+        let live = cfg-zero-live-cells frame 0 0 (Just [2]) (cfg-frame-cells frame) in
+        nat-less? 0 (length live) and nat-less? (length live) (length all) and
+        not (cfg-cell-initial-live? (Just [2]) 0) and cfg-cell-initial-live? (Just [2]) 2
+
+cfg64-prefix-law : Bool
+cfg64-prefix-law =
+  cfg-banks 2 [[ScalarI64],[ScalarI64,ScalarF32],[ScalarF64],[ScalarI64]]
+    | CFGBanks _ [ScalarI64,ScalarF32,ScalarF64] [2,2,4,2] = True
+    | _ = False
+
+cfg64-frame-law : Bool
+cfg64-frame-law =
+  cfg64-checked
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame-prefix checked in
+        cfg-audit-frame? checked frame and nat-equal? (length (cfg-frame-homes frame)) 7
+
+cfg64-stage-mutant-law : Bool
+cfg64-stage-mutant-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        cfg-build-frame-prefix checked
+          | CFGFrame params cells homes physical [first,CFGPlacedBlock base _ ps ls,last] =
+              not (cfg-audit-frame? checked (CFGFrame params cells homes physical
+                [first,CFGPlacedBlock base base ps ls,last]))
+          | _ = False
+
+cfg64-physical-mutant-law : Bool
+cfg64-physical-mutant-law =
+  cfg47-swap-check
+    | Left _ = False
+    | Right checked =
+        cfg-build-frame-prefix checked
+          | CFGFrame params cells homes _ placements =
+              not (cfg-audit-frame? checked (CFGFrame params cells homes (ScalarHomes 0 32 8) placements))
+
+cfg64-native-image-law : Bool
+cfg64-native-image-law = cfg47-image? LegacySSE2 [cfg64-loop]

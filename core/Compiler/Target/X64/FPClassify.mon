@@ -1,0 +1,114 @@
+;;; FPClassify.mon --- independent IEEE bit-pattern comparison model
+;;; No floating host primitive. IEEE finite/infinite numeric comparison
+;;; follows sign/magnitude order for equal formats, apart from +/- zero
+;;; and NaNs. Arithmetic rounding is deliberately NOT modeled here.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.FPClassify where
+
+data FPClass :: Set
+  FPZero : FPClass
+  FPSubnormal : FPClass
+  FPNormal : FPClass
+  FPInfinity : FPClass
+  FPNaN : FPClass
+
+data FPOrdering :: Set
+  FPOrderLess : FPOrdering
+  FPOrderEqual : FPOrdering
+  FPOrderGreater : FPOrdering
+  FPOrderUnordered : FPOrdering
+
+fp-sign-boundary : FPWidth → Nat
+fp-sign-boundary Binary32 = 2147483648
+fp-sign-boundary Binary64 = 9223372036854775808
+
+fp-fraction-scale : FPWidth → Nat
+fp-fraction-scale Binary32 = 8388608
+fp-fraction-scale Binary64 = 4503599627370496
+
+fp-infinity-magnitude : FPWidth → Nat
+fp-infinity-magnitude Binary32 = 2139095040
+fp-infinity-magnitude Binary64 = 9218868437227405312
+
+fp-negative? : FPWidth → Nat → Bool
+fp-negative? width bits = nat-leq? (fp-sign-boundary width) bits
+
+fp-magnitude : FPWidth → Nat → Nat
+fp-magnitude width bits
+  | fp-negative? width bits -> nat-sub bits (fp-sign-boundary width)
+  | otherwise -> bits
+
+fp-class-magnitude : FPWidth → Nat → FPClass
+fp-class-magnitude width magnitude
+  | nat-equal? magnitude 0 -> FPZero
+  | nat-less? magnitude (fp-fraction-scale width) -> FPSubnormal
+  | nat-less? magnitude (fp-infinity-magnitude width) -> FPNormal
+  | nat-equal? magnitude (fp-infinity-magnitude width) -> FPInfinity
+  | otherwise -> FPNaN
+
+fp-classify : FPWidth → Nat → Maybe FPClass
+fp-classify width bits
+  | fits-unsigned? (fp-byte-width width) bits ->
+      Just (fp-class-magnitude width (fp-magnitude width bits))
+  | otherwise -> Nothing
+
+fp-unordered-bits? : FPWidth → Nat → Bool
+fp-unordered-bits? width bits =
+  nat-less? (fp-infinity-magnitude width) (fp-magnitude width bits)
+
+fp-opposite-signs? : FPWidth → Nat → Nat → Bool
+fp-opposite-signs? width a b =
+  (fp-negative? width a and not (fp-negative? width b)) or
+  (not (fp-negative? width a) and fp-negative? width b)
+
+fp-ordered-compare : FPWidth → Nat → Nat → FPOrdering
+fp-ordered-compare width a b
+  | nat-equal? (fp-magnitude width a) 0 and nat-equal? (fp-magnitude width b) 0 ->
+      FPOrderEqual
+  | nat-equal? a b -> FPOrderEqual
+  | fp-opposite-signs? width a b ->
+      if fp-negative? width a then FPOrderLess else FPOrderGreater
+  | fp-negative? width a ->
+      if nat-less? b a then FPOrderLess else FPOrderGreater
+  | otherwise ->
+      if nat-less? a b then FPOrderLess else FPOrderGreater
+
+fp-compare-bits : FPWidth → Nat → Nat → Maybe FPOrdering
+fp-compare-bits width a b
+  | not (fits-unsigned? (fp-byte-width width) a and fits-unsigned? (fp-byte-width width) b) -> Nothing
+  | fp-unordered-bits? width a or fp-unordered-bits? width b -> Just FPOrderUnordered
+  | otherwise -> Just (fp-ordered-compare width a b)
+
+fp-evaluate-predicate : FPPredicate → FPOrdering → Bool
+fp-evaluate-predicate FPEqual FPOrderEqual = True
+fp-evaluate-predicate FPEqual _ = False
+fp-evaluate-predicate FPNotEqual FPOrderEqual = False
+fp-evaluate-predicate FPNotEqual _ = True
+fp-evaluate-predicate FPLess FPOrderLess = True
+fp-evaluate-predicate FPLess _ = False
+fp-evaluate-predicate FPLessEqual FPOrderLess = True
+fp-evaluate-predicate FPLessEqual FPOrderEqual = True
+fp-evaluate-predicate FPLessEqual _ = False
+fp-evaluate-predicate FPGreater FPOrderGreater = True
+fp-evaluate-predicate FPGreater _ = False
+fp-evaluate-predicate FPGreaterEqual FPOrderGreater = True
+fp-evaluate-predicate FPGreaterEqual FPOrderEqual = True
+fp-evaluate-predicate FPGreaterEqual _ = False
+fp-evaluate-predicate FPOrdered FPOrderUnordered = False
+fp-evaluate-predicate FPOrdered _ = True
+fp-evaluate-predicate FPUnordered FPOrderUnordered = True
+fp-evaluate-predicate FPUnordered _ = False
+
+fp-bit-predicate : FPWidth → FPPredicate → Nat → Nat → Maybe Bool
+fp-bit-predicate width predicate a b =
+  fp-compare-bits width a b
+    | Nothing = Nothing
+    | Just order = Just (fp-evaluate-predicate predicate order)

@@ -607,10 +607,19 @@ char *ast_to_json(AST *ast);
 
 /// ERROR Handling
 
+/* In Lisp `error' is an ordinary function rather than a statement whose words
+ * are the message, and a list may start with a keyword. */
+void reader_set_lisp_dialect(bool enabled);
+
 #include <setjmp.h>
 #include <stdbool.h>
 extern MONAD_THREAD_LOCAL jmp_buf g_reader_escape;
 extern MONAD_THREAD_LOCAL bool g_reader_escape_set;
+/* Where an error reported outside the reader goes, for programs that must
+ * outlive it.  RAISE does not return when it can recover. */
+void reader_set_error_recovery(void (*raise)(void *context,
+                                             const char *message),
+                               void *context);
 extern MONAD_THREAD_LOCAL char g_reader_error_msg[4096];
 
 // Source map: set by the lexer when it sees a #line N COL directive

@@ -69,6 +69,9 @@ typedef struct {
 // Initialise arena.  block_size=0 uses ARENA_DEFAULT_BLOCK.
 void arena_init(Arena *a, size_t block_size);
 
+// True when P points into memory handed out by the arena.
+bool arena_contains(const Arena *a, const void *p);
+
 // Free ALL memory owned by the arena.  The Arena struct itself is not freed.
 // After this call arena_init may be used again.
 void arena_free(Arena *a);

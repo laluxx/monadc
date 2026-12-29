@@ -897,11 +897,10 @@ static bool parse_common_flag(int argc, char **argv, int *index,
   if (diagnostic_option == MON_DIAG_OPTION_APPLIED)
     return true;
 
-  if (!strcmp(arg, "--backend=x86-64"))
-    flags->native_x86_64 = true;
-  else if (!strcmp(arg, "--backend=llvm"))
-    flags->native_x86_64 = false;
-  else if (!strcmp(arg, "--emit-ir") || !strcmp(arg, "emit-ir") ||
+  if (!strcmp(arg, "--backend=x86-64") || !strcmp(arg, "--backend=llvm")) {
+    flags->backend_explicit = true;
+    flags->native_x86_64 = !strcmp(arg, "--backend=x86-64");
+  } else if (!strcmp(arg, "--emit-ir") || !strcmp(arg, "emit-ir") ||
       !strcmp(arg, "--emit-llvm") || !strcmp(arg, "emit-llvm"))
     flags->emit_ir = true;
   else if (!strcmp(arg, "--emit-bc") || !strcmp(arg, "emit-bc") ||

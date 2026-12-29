@@ -1,0 +1,508 @@
+;;; AggregateBridge.mon --- checked SysV by-value adapters.
+;;; The normalized interface consists of ordinary scalar/ptr arguments:
+;;; optional indirect target, optional record-result destination, then
+;;; each scalar by value and each record as an address. Export adapters
+;;; materialize private records, invoke a normalized typed body, and
+;;; publish the foreign return. No register allocator or assembler needed.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.PointerMemory
+import Compiler.IR.Aggregates
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PointerMemory
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.AggregateABI
+import Compiler.Target.X64.VariadicABI
+
+module Compiler.Target.X64.AggregateBridge where
+
+data BridgeAddress :: Set
+  BridgeFrame : Nat → BridgeAddress
+  BridgeIncoming : Nat → BridgeAddress
+  BridgeOutgoing : Nat → BridgeAddress
+  BridgeBorrowed : BridgeAddress
+
+bridge-address : BridgeAddress → Nat → EffectiveAddress
+bridge-address (BridgeFrame magnitude) offset =
+  BaseAddress RBP (negative-natural (nat-sub magnitude offset))
+bridge-address (BridgeIncoming slot) offset =
+  BaseAddress RBP (pos (nat-add 16 (nat-add (nat-mul 8 slot) offset)))
+bridge-address (BridgeOutgoing slot) offset =
+  BaseAddress RSP (pos (nat-add (nat-mul 8 slot) offset))
+bridge-address BridgeBorrowed offset = BaseAddress R10 (pos offset)
+
+bridge-home : Nat → BridgeAddress
+bridge-home ordinal = BridgeFrame (nat-mul 8 (S ordinal))
+
+bridge-home-address : Nat → EffectiveAddress
+bridge-home-address ordinal = bridge-address (bridge-home ordinal) 0
+
+bridge-append : Either FieldError ByteVector → Either FieldError ByteVector → Either FieldError ByteVector
+bridge-append (Left err) _ = Left err
+bridge-append (Right a) (Left err) = Left err
+bridge-append (Right a) (Right b) = Right (a ++ b)
+
+bridge-sequence : List (Either FieldError ByteVector) → Either FieldError ByteVector
+bridge-sequence [] = Right []
+bridge-sequence (code ∷ rest) = bridge-append code (bridge-sequence rest)
+
+bridge-adjust : Nat → Nat → Either FieldError ByteVector
+bridge-adjust _ Z = Right []
+bridge-adjust extension size
+  | nat-less? 1048576 size -> Left (FieldInvalidCount size)
+  | otherwise -> field-group-immediate extension RSP (pos size)
+
+bridge-enter : Nat → Either FieldError ByteVector
+bridge-enter bytes = bridge-append (Right [85,72,137,229]) (bridge-adjust 5 bytes)
+
+| Every natural layout admitted here has a word or dword chunk.
+| Read and write exactly that width, including a final singleton float.
+bridge-load-word : Nat → GPR → EffectiveAddress → Either FieldError ByteVector
+bridge-load-word 4 reg address = encode-pointer-small-load PointerDword PointerZeroExtend reg address
+bridge-load-word 8 reg address = field-load64 reg address
+bridge-load-word width _ _ = Left (FieldInvalidCount width)
+
+bridge-store-word : Nat → EffectiveAddress → GPR → Either FieldError ByteVector
+bridge-store-word 4 address reg = encode-pointer-small-store PointerDword address reg
+bridge-store-word 8 address reg = field-store64 address reg
+bridge-store-word width _ _ = Left (FieldInvalidCount width)
+
+bridge-load-float : Nat → XMM → EffectiveAddress → Either FieldError ByteVector
+bridge-load-float 4 reg address = encode-sse2 (ScalarMove Binary32 reg (FPMemorySource address))
+bridge-load-float 8 reg address = encode-sse2 (ScalarMove Binary64 reg (FPMemorySource address))
+bridge-load-float width _ _ = Left (FieldInvalidCount width)
+
+bridge-store-float : Nat → EffectiveAddress → XMM → Either FieldError ByteVector
+bridge-store-float 4 address reg = encode-sse2 (ScalarStore Binary32 address reg)
+bridge-store-float 8 address reg = encode-sse2 (ScalarStore Binary64 address reg)
+bridge-store-float width _ _ = Left (FieldInvalidCount width)
+
+bridge-load-piece : Nat → AggregatePiece → EffectiveAddress → Either FieldError ByteVector
+bridge-load-piece width (AggregateGP reg) address = bridge-load-word width reg address
+bridge-load-piece width (AggregateSSE reg) address = bridge-load-float width reg address
+
+bridge-store-piece : Nat → EffectiveAddress → AggregatePiece → Either FieldError ByteVector
+bridge-store-piece width address (AggregateGP reg) = bridge-store-word width address reg
+bridge-store-piece width address (AggregateSSE reg) = bridge-store-float width address reg
+
+bridge-load-pieces : AggregateValue → BridgeAddress → Nat → List AggregatePiece → Either FieldError ByteVector
+bridge-load-pieces _ _ _ [] = Right []
+bridge-load-pieces value from index (piece ∷ rest) =
+  bridge-append (bridge-load-piece (aggregate-chunk-width value index) piece
+      (bridge-address from (nat-mul 8 index)))
+    (bridge-load-pieces value from (S index) rest)
+
+bridge-store-pieces : AggregateValue → BridgeAddress → Nat → List AggregatePiece → Either FieldError ByteVector
+bridge-store-pieces _ _ _ [] = Right []
+bridge-store-pieces value to index (piece ∷ rest) =
+  bridge-append (bridge-store-piece (aggregate-chunk-width value index)
+      (bridge-address to (nat-mul 8 index)) piece)
+    (bridge-store-pieces value to (S index) rest)
+
+| RAX is never an argument register. This copy does not use REP MOVS or
+| any of RDI/RSI/RCX and is safe interleaved with placed arguments.
+bridge-copy-chunks : AggregateValue → BridgeAddress → BridgeAddress → Nat → Nat → Either FieldError ByteVector
+bridge-copy-chunks _ _ _ Z _ = Right []
+bridge-copy-chunks value from to (S count) index =
+  let width = aggregate-chunk-width value index in
+  let offset = nat-mul 8 index in
+  bridge-sequence [bridge-load-word width RAX (bridge-address from offset),
+    bridge-store-word width (bridge-address to offset) RAX,
+    bridge-copy-chunks value from to count (S index)]
+
+bridge-copy : AggregateValue → BridgeAddress → BridgeAddress → Either FieldError ByteVector
+bridge-copy value from to = bridge-copy-chunks value from to (aggregate-chunks value) 0
+
+bridge-receive : AggregateValue → BridgeAddress → AggregateLocation → Either FieldError ByteVector
+bridge-receive value home (AggregateInRegisters pieces) = bridge-store-pieces value home 0 pieces
+bridge-receive value home (AggregateOnStack slot) = bridge-copy value (BridgeIncoming slot) home
+
+bridge-send : AggregateValue → BridgeAddress → AggregateLocation → Either FieldError ByteVector
+bridge-send value home (AggregateInRegisters pieces) = bridge-load-pieces value home 0 pieces
+bridge-send value home (AggregateOnStack slot) = bridge-copy value home (BridgeOutgoing slot)
+
+bridge-normal-values : List ScalarType → List AggregateValue
+bridge-normal-values [] = []
+bridge-normal-values (type ∷ rest) = AggregateScalar type ∷ bridge-normal-values rest
+
+bridge-normal-plan : List ScalarType → AggregatePlan
+bridge-normal-plan params = aggregate-plan-many (bridge-normal-values params) 0 0 0
+
+bridge-snapshot-normal : Nat → List ScalarType → List AggregateLocation → Either FieldError ByteVector
+bridge-snapshot-normal _ [] [] = Right []
+bridge-snapshot-normal ordinal (type ∷ types) (location ∷ locations) =
+  bridge-append (bridge-receive (AggregateScalar type) (bridge-home ordinal) location)
+    (bridge-snapshot-normal (S ordinal) types locations)
+bridge-snapshot-normal _ _ _ = Left (FieldInvalidCount 0)
+
+bridge-stage-normal : Nat → List ScalarType → List AggregateLocation → Either FieldError ByteVector
+bridge-stage-normal _ [] [] = Right []
+bridge-stage-normal ordinal (type ∷ types) (location ∷ locations) =
+  bridge-append (bridge-send (AggregateScalar type) (bridge-home ordinal) location)
+    (bridge-stage-normal (S ordinal) types locations)
+bridge-stage-normal _ _ _ = Left (FieldInvalidCount 0)
+
+bridge-result-ordinal : Bool → Nat
+bridge-result-ordinal True = 1
+bridge-result-ordinal False = 0
+
+bridge-arg-start : Bool → AggregateValue → Nat
+bridge-arg-start indirect result =
+  nat-add (bridge-result-ordinal indirect) (length (aggregate-result-prefix result))
+
+bridge-import-params : Bool → AggregateSignature → List ScalarType
+bridge-import-params indirect signature =
+  (if indirect then [ScalarPtr] else []) ++ aggregate-normal-params signature
+
+| Borrowed record storage is consumed before CALL; only canonical scalar
+| homes and R10 scratch are accessed. Indirect target R11 is loaded last.
+bridge-send-foreign : Nat → List AggregateValue → List AggregateLocation → Either FieldError ByteVector
+bridge-send-foreign _ [] [] = Right []
+bridge-send-foreign ordinal (AggregateScalar type ∷ rest) (location ∷ locations) =
+  bridge-append (bridge-send (AggregateScalar type) (bridge-home ordinal) location)
+    (bridge-send-foreign (S ordinal) rest locations)
+bridge-send-foreign ordinal (AggregateRecord fields ∷ rest) (location ∷ locations) =
+  bridge-sequence [field-load64 R10 (bridge-home-address ordinal),
+    bridge-send (AggregateRecord fields) BridgeBorrowed location,
+    bridge-send-foreign (S ordinal) rest locations]
+bridge-send-foreign _ _ _ = Left (FieldInvalidCount 0)
+
+bridge-import-sret : Bool → AggregateValue → Either FieldError ByteVector
+bridge-import-sret indirect result
+  | aggregate-sret? result -> field-load64 RDI (bridge-home-address (bridge-result-ordinal indirect))
+  | otherwise -> Right []
+
+bridge-import-target : Bool → Either FieldError ByteVector
+bridge-import-target True = field-load64 R11 (bridge-home-address 0)
+bridge-import-target False = Right []
+
+bridge-import-result : Bool → AggregateValue → Either FieldError ByteVector
+bridge-import-result _ (AggregateScalar _) = Right []
+bridge-import-result indirect (AggregateRecord fields) =
+  let home = bridge-home-address (bridge-result-ordinal indirect) in
+  aggregate-return (AggregateRecord fields)
+    | AggregateReturnMemory = field-load64 RAX home
+    | AggregateReturnPieces pieces =
+        bridge-sequence [field-load64 R10 home,
+          bridge-store-pieces (AggregateRecord fields) BridgeBorrowed 0 pieces,
+          field-load64 RAX home]
+    | AggregateReturnInvalid = Left (FieldInvalidCount 0)
+
+data BridgeEmission :: Set
+  BridgeBytes : ByteVector → Maybe Nat → BridgeEmission
+
+bridge-code : BridgeEmission → ByteVector
+bridge-code (BridgeBytes bytes _) = bytes
+
+bridge-relocation-offset : BridgeEmission → Maybe Nat
+bridge-relocation-offset (BridgeBytes _ offset) = offset
+
+bridge-join-call : Bool → Either FieldError ByteVector → Either FieldError ByteVector → Either FieldError BridgeEmission
+bridge-join-call _ (Left err) _ = Left err
+bridge-join-call _ (Right _) (Left err) = Left err
+bridge-join-call False (Right prefix) (Right suffix) =
+  Right (BridgeBytes (prefix ++ [232,0,0,0,0] ++ suffix) (Just (S (length prefix))))
+bridge-join-call True (Right prefix) (Right suffix) =
+  Right (BridgeBytes (prefix ++ field-call-register R11 ++ suffix) Nothing)
+
+bridge-encode-import-plan : Bool → AggregateSignature → AggregatePlan → Either FieldError BridgeEmission
+bridge-encode-import-plan indirect signature plan
+  | aggregate-variadic? signature or not (aggregate-plan-audit? signature plan) -> Left (FieldInvalidCount 0)
+  | otherwise ->
+      let normal = bridge-import-params indirect signature in
+      let snapshot = bridge-normal-plan normal in
+      let result = aggregate-result signature in
+      let reserve = aggregate-outgoing-bytes plan in
+      bridge-join-call indirect
+        (bridge-sequence [bridge-enter (scalar-aligned-bytes (length normal)),
+          bridge-snapshot-normal 0 normal (aggregate-locations snapshot),
+          bridge-adjust 5 reserve,bridge-import-sret indirect result,
+          bridge-send-foreign (bridge-arg-start indirect result) (aggregate-params signature) (aggregate-locations plan),
+          bridge-import-target indirect])
+        (bridge-sequence [bridge-adjust 0 reserve,bridge-import-result indirect result,Right [201,195]])
+
+bridge-encode-import : Bool → AggregateSignature → Either FieldError BridgeEmission
+bridge-encode-import indirect signature = bridge-encode-import-plan indirect signature (aggregate-plan signature)
+
+;;; Export adapters allocate separate storage for each by-value parameter.
+;;; The normalized scalar/ptr homes form the first region. Small returns
+;;; have a zeroed private object; oversized returns use the original sret.
+data BridgeRegions :: Set
+  BridgeRegionPlan : List Nat → Nat → BridgeRegions
+
+bridge-record-regions : Nat → List AggregateValue → BridgeRegions
+bridge-record-regions used [] = BridgeRegionPlan [] used
+bridge-record-regions used (AggregateScalar _ ∷ rest) =
+  bridge-record-regions used rest
+    | BridgeRegionPlan regions final = BridgeRegionPlan (0 ∷ regions) final
+bridge-record-regions used (AggregateRecord fields ∷ rest) =
+  let end = nat-add used (nat-mul 8 (aggregate-chunks (AggregateRecord fields))) in
+  bridge-record-regions end rest
+    | BridgeRegionPlan regions final = BridgeRegionPlan (end ∷ regions) final
+
+| Independently replay the private frame extent and each record region.
+| Scalars reserve only the original normalized homes; a record region
+| must advance by its entire rounded size. No two copies may alias, and
+| no record may start in the scalar home bank or the return buffer.
+bridge-region-replay? : Nat → List AggregateValue → List Nat → Nat → Bool
+bridge-region-replay? used [] [] final = nat-equal? used final
+bridge-region-replay? used (AggregateScalar _ ∷ rest) (Z ∷ regions) final =
+  bridge-region-replay? used rest regions final
+bridge-region-replay? used (AggregateRecord fields ∷ rest) (region ∷ regions) final =
+  let expected = nat-add used (nat-mul 8 (aggregate-chunks (AggregateRecord fields))) in
+  nat-equal? region expected and bridge-region-replay? expected rest regions final
+bridge-region-replay? _ _ _ _ = False
+
+bridge-result-region : Nat → AggregateValue → Nat
+bridge-result-region used (AggregateScalar _) = used
+bridge-result-region used (AggregateRecord fields)
+  | aggregate-sret? (AggregateRecord fields) -> used
+  | otherwise -> nat-add used (nat-mul 8 (aggregate-chunks (AggregateRecord fields)))
+
+bridge-region-audit? : AggregateSignature → Nat → BridgeRegions → Bool
+bridge-region-audit? signature region (BridgeRegionPlan regions final) =
+  aggregate-signature-valid? signature and
+    nat-equal? region (bridge-result-region (nat-mul 8 (length (aggregate-export-params signature)))
+      (aggregate-result signature)) and
+    nat-leq? (aggregate-align final 16) 1048576 and
+    bridge-region-replay? region (aggregate-params signature) regions final
+
+bridge-zero-chunks : Nat → BridgeAddress → Nat → Either FieldError ByteVector
+bridge-zero-chunks Z _ _ = Right []
+bridge-zero-chunks (S count) home index =
+  bridge-append (field-store64 (bridge-address home (nat-mul 8 index)) RAX)
+    (bridge-zero-chunks count home (S index))
+
+bridge-export-result-init : AggregateValue → Nat → Either FieldError ByteVector
+bridge-export-result-init (AggregateScalar _) _ = Right []
+bridge-export-result-init (AggregateRecord fields) region
+  | aggregate-sret? (AggregateRecord fields) -> field-store64 (bridge-home-address 0) RDI
+  | otherwise ->
+      bridge-sequence [field-move-zero-extended RAX 0,
+        bridge-zero-chunks (aggregate-chunks (AggregateRecord fields)) (BridgeFrame region) 0,
+        field-lea64 RAX (bridge-address (BridgeFrame region) 0),
+        field-store64 (bridge-home-address 0) RAX]
+
+bridge-receive-foreign : Nat → List AggregateValue → List Nat → List AggregateLocation → Either FieldError ByteVector
+bridge-receive-foreign _ [] [] [] = Right []
+bridge-receive-foreign ordinal (AggregateScalar type ∷ rest) (Z ∷ regions) (location ∷ locations) =
+  bridge-append (bridge-receive (AggregateScalar type) (bridge-home ordinal) location)
+    (bridge-receive-foreign (S ordinal) rest regions locations)
+bridge-receive-foreign ordinal (AggregateRecord fields ∷ rest) (S region ∷ regions) (location ∷ locations) =
+  let home = BridgeFrame (S region) in
+  bridge-sequence [bridge-receive (AggregateRecord fields) home location,
+    field-lea64 RAX (bridge-address home 0),field-store64 (bridge-home-address ordinal) RAX,
+    bridge-receive-foreign (S ordinal) rest regions locations]
+bridge-receive-foreign _ _ _ _ = Left (FieldInvalidCount 0)
+
+bridge-export-return : AggregateValue → Nat → Either FieldError ByteVector
+bridge-export-return (AggregateScalar _) _ = Right []
+bridge-export-return (AggregateRecord fields) region =
+  aggregate-return (AggregateRecord fields)
+    | AggregateReturnMemory = field-load64 RAX (bridge-home-address 0)
+    | AggregateReturnPieces pieces = bridge-load-pieces (AggregateRecord fields) (BridgeFrame region) 0 pieces
+    | AggregateReturnInvalid = Left (FieldInvalidCount 0)
+
+| The named placement accounts for hidden memory-return RDI and
+| entire spilled records, not just the number of source parameters.
+aggregate-cursor-layout : AggregateSignature → AggregatePlan → VariadicLayout
+aggregate-cursor-layout signature plan =
+  let gp = nat-add (if aggregate-sret? (aggregate-result signature) then 1 else 0)
+    (aggregate-used-gp (aggregate-locations plan)) in
+  VariadicOffsets (nat-mul 8 gp)
+    (nat-add 48 (nat-mul 16 (aggregate-used-sse (aggregate-locations plan)))) (aggregate-stack-slots plan)
+
+bridge-export-save : AggregateSignature → Nat → Either FieldError ByteVector
+bridge-export-save signature frame
+  | aggregate-variadic? signature -> encode-variadic-save frame
+  | otherwise -> Right []
+
+bridge-export-cursor : AggregateSignature → AggregatePlan → Nat → Either FieldError ByteVector
+bridge-export-cursor signature plan frame
+  | aggregate-variadic? signature ->
+      bridge-sequence [variadic-start-layout frame (aggregate-cursor-layout signature plan),
+        field-store64 (bridge-home-address (length (aggregate-normal-params signature))) RAX]
+  | otherwise -> Right []
+
+bridge-encode-export-regions : AggregateSignature → AggregatePlan → Nat → BridgeRegions → Either FieldError BridgeEmission
+bridge-encode-export-regions signature foreign region (BridgeRegionPlan regions total)
+  | not (aggregate-plan-audit? signature foreign and
+         bridge-region-audit? signature region (BridgeRegionPlan regions total)) -> Left (FieldInvalidCount 0)
+  | otherwise ->
+      let normal = aggregate-export-params signature in
+      let normalPlan = bridge-normal-plan normal in
+      let reserve = aggregate-outgoing-bytes normalPlan in
+      let result = aggregate-result signature in
+      let frame = aggregate-align total 16 in
+      bridge-join-call False
+        (bridge-sequence [bridge-enter (variadic-frame-size (aggregate-variadic? signature) frame),
+          bridge-export-save signature frame,
+          bridge-export-result-init result region,
+          bridge-receive-foreign (length (aggregate-result-prefix result)) (aggregate-params signature)
+            regions (aggregate-locations foreign),
+          bridge-export-cursor signature foreign frame,
+          bridge-adjust 5 reserve,bridge-stage-normal 0 normal (aggregate-locations normalPlan)])
+        (bridge-sequence [bridge-adjust 0 reserve,bridge-export-return result region,Right [201,195]])
+
+bridge-encode-export-plan : AggregateSignature → AggregatePlan → Either FieldError BridgeEmission
+bridge-encode-export-plan signature foreign
+  | not (aggregate-plan-audit? signature foreign) -> Left (FieldInvalidCount 0)
+  | otherwise ->
+      let used = nat-mul 8 (length (aggregate-export-params signature)) in
+      let region = bridge-result-region used (aggregate-result signature) in
+      bridge-encode-export-regions signature foreign region
+        (bridge-record-regions region (aggregate-params signature))
+
+bridge-encode-export : AggregateSignature → Either FieldError BridgeEmission
+bridge-encode-export signature = bridge-encode-export-plan signature (aggregate-plan signature)
+
+| A raw aggregate function address can cross the normalized boundary
+| without registering the foreign symbol as a scalar-callable contract.
+| LEA returns a code pointer (PC32), not a direct scalar call.
+bridge-encode-address : Either FieldError BridgeEmission
+bridge-encode-address =
+  field-lea64 RAX (InstructionPointerAddress (pos 0))
+    | Left err = Left err
+    | Right bytes = Right (BridgeBytes (bytes ++ [195]) (Just 3))
+
+;;; Specialized variadic outbound adapters preserve the original normalized
+;;; ABI (a float tail is still stored as binary32). Only the foreign
+;;; placement sees the promoted type. Record fields are never promoted.
+bridge-send-varfloat : Nat → AggregateLocation → Either FieldError ByteVector
+bridge-send-varfloat ordinal (AggregateInRegisters [AggregateSSE reg]) =
+  variadic-send-float True Binary32 (bridge-home-address ordinal) (ScalarXMM reg)
+bridge-send-varfloat ordinal (AggregateOnStack slot) =
+  variadic-send-float True Binary32 (bridge-home-address ordinal) (ScalarStack slot)
+bridge-send-varfloat _ _ = Left (FieldInvalidCount 0)
+
+bridge-send-var-one : Nat → Bool → AggregateValue → AggregateLocation → Either FieldError ByteVector
+bridge-send-var-one ordinal True (AggregateScalar ScalarF32) location = bridge-send-varfloat ordinal location
+bridge-send-var-one ordinal _ value location = bridge-send-foreign ordinal [value] [location]
+
+bridge-send-var-many : Nat → Nat → List AggregateValue → List AggregateLocation → Either FieldError ByteVector
+bridge-send-var-many _ _ [] [] = Right []
+bridge-send-var-many ordinal Z (value ∷ rest) (location ∷ locations) =
+  bridge-append (bridge-send-var-one ordinal True value location)
+    (bridge-send-var-many (S ordinal) 0 rest locations)
+bridge-send-var-many ordinal (S named) (value ∷ rest) (location ∷ locations) =
+  bridge-append (bridge-send-var-one ordinal False value location)
+    (bridge-send-var-many (S ordinal) named rest locations)
+bridge-send-var-many _ _ _ _ = Left (FieldInvalidCount 0)
+
+bridge-encode-varimport-plan : Bool → AggregateSignature → List AggregateValue → AggregatePlan →
+                              Either FieldError BridgeEmission
+bridge-encode-varimport-plan indirect signature tail plan
+  | not (aggregate-varcall-valid? signature tail and
+         aggregate-plan-audit? (aggregate-promoted-shape signature tail) plan) -> Left (FieldInvalidCount 0)
+  | otherwise ->
+      let raw = aggregate-call-shape signature tail in
+      let normal = bridge-import-params indirect raw in
+      let snapshot = bridge-normal-plan normal in
+      let result = aggregate-result signature in
+      let reserve = aggregate-outgoing-bytes plan in
+      bridge-join-call indirect
+        (bridge-sequence [bridge-enter (scalar-aligned-bytes (length normal)),
+          bridge-snapshot-normal 0 normal (aggregate-locations snapshot),
+          bridge-adjust 5 reserve,bridge-import-sret indirect result,
+          bridge-send-var-many (bridge-arg-start indirect result) (length (aggregate-params signature))
+            (aggregate-params raw) (aggregate-locations plan),
+          bridge-import-target indirect,
+          Right [176,aggregate-used-sse (aggregate-locations plan)]])
+        (bridge-sequence [bridge-adjust 0 reserve,bridge-import-result indirect result,Right [201,195]])
+
+bridge-encode-varimport : Bool → AggregateSignature → List AggregateValue → Either FieldError BridgeEmission
+bridge-encode-varimport indirect signature tail =
+  bridge-encode-varimport-plan indirect signature tail (aggregate-plan (aggregate-promoted-shape signature tail))
+
+;;; Cursor record reads use only caller-saved registers. The caller supplies
+;;; disjoint storage for the result, at least the exact record size.
+;;; RDI = cursor, RSI = destination, R8 = save/overflow base,
+;;; ECX/EDX = GP/SSE offsets, RAX = exact-width transfer scratch.
+;;; Test both capacities BEFORE any read or mutation. If either bank
+;;; cannot fit the entire record, ONLY overflow_arg_area advances.
+bridge-cursor-piece : AggregateValue → Nat → GPR → Nat → Either FieldError ByteVector
+bridge-cursor-piece value index reg step =
+  let size = aggregate-chunk-width value index in
+  bridge-sequence [bridge-load-word size RAX (BaseIndexAddress R8 reg ScaleOne (pos 0)),
+    bridge-store-word size (BaseAddress RSI (pos (nat-mul 8 index))) RAX,
+    field-group-immediate 0 reg (pos step)]
+
+bridge-cursor-pieces : AggregateValue → Nat → List EightbyteClass → Either FieldError ByteVector
+bridge-cursor-pieces _ _ [] = Right []
+bridge-cursor-pieces value index (EightInteger ∷ rest) =
+  bridge-append (bridge-cursor-piece value index RCX 8) (bridge-cursor-pieces value (S index) rest)
+bridge-cursor-pieces value index (EightSSE ∷ rest) =
+  bridge-append (bridge-cursor-piece value index RDX 16) (bridge-cursor-pieces value (S index) rest)
+
+bridge-cursor-overflow-copy : AggregateValue → Nat → Nat → Either FieldError ByteVector
+bridge-cursor-overflow-copy _ _ Z = Right []
+bridge-cursor-overflow-copy value index (S count) =
+  let size = aggregate-chunk-width value index in
+  let offset = pos (nat-mul 8 index) in
+  bridge-sequence [bridge-load-word size RAX (BaseAddress R8 offset),
+    bridge-store-word size (BaseAddress RSI offset) RAX,
+    bridge-cursor-overflow-copy value (S index) count]
+
+bridge-cursor-overflow : AggregateValue → Either FieldError ByteVector
+bridge-cursor-overflow value =
+  bridge-sequence [field-load64 R8 (BaseAddress RDI (pos 8)),
+    bridge-cursor-overflow-copy value 0 (aggregate-chunks value),
+    field-lea64 R8 (BaseAddress R8 (pos (nat-mul 8 (aggregate-chunks value)))),
+    field-store64 (BaseAddress RDI (pos 8)) R8]
+
+bridge-cursor-registers : AggregateValue → List EightbyteClass → Either FieldError ByteVector
+bridge-cursor-registers value classes =
+  bridge-sequence [field-load64 R8 (BaseAddress RDI (pos 16)),
+    bridge-cursor-pieces value 0 classes,
+    encode-pointer-small-store PointerDword (BaseAddress RDI (pos 0)) RCX,
+    encode-pointer-small-store PointerDword (BaseAddress RDI (pos 4)) RDX]
+
+| Short conditional branches target the same overflow fallback. Their
+| displacement is derived from the exact register fragment and the
+| optional remaining check, and is bounded before emission.
+bridge-cursor-check : Nat → Nat → Nat → Nat → Either FieldError ByteVector
+bridge-cursor-check Z _ _ _ = Right []
+bridge-cursor-check _ modrm limit skip
+  | nat-less? 127 skip -> Left (FieldInvalidCount skip)
+  | otherwise -> Right [129,modrm,limit,0,0,0,119,skip]
+
+bridge-cursor-return : ByteVector
+bridge-cursor-return = [72,137,240,195]
+
+bridge-cursor-select : List EightbyteClass → Either FieldError ByteVector → Either FieldError ByteVector →
+                       Either FieldError ByteVector
+bridge-cursor-select _ (Left err) _ = Left err
+bridge-cursor-select _ _ (Left err) = Left err
+bridge-cursor-select classes (Right bank) (Right overflow)
+  | nat-less? 127 (length overflow) -> Left (FieldInvalidCount (length overflow))
+  | otherwise ->
+      let gp = aggregate-gp-count classes in
+      let fp = aggregate-sse-count classes in
+      let skip = nat-add (length bank) 2 in
+      let fpCheck = bridge-cursor-check fp 250 (nat-sub 176 (nat-mul 16 fp)) skip in
+      bridge-sequence [Right [139,15,139,87,4],
+        bridge-cursor-check gp 249 (nat-sub 48 (nat-mul 8 gp)) (nat-add skip (if nat-equal? fp 0 then 0 else 8)),
+        fpCheck,Right (bank ++ [235,length overflow] ++ overflow)]
+
+bridge-cursor-emission : Either FieldError ByteVector → Either FieldError BridgeEmission
+bridge-cursor-emission (Left err) = Left err
+bridge-cursor-emission (Right bytes) = Right (BridgeBytes (bytes ++ bridge-cursor-return) Nothing)
+
+bridge-encode-cursor-read : AggregateValue → Either FieldError BridgeEmission
+bridge-encode-cursor-read value
+  | not (aggregate-record? value and aggregate-valid? value) -> Left (FieldInvalidCount 0)
+  | otherwise ->
+      aggregate-classify value
+        | AggregateMemory _ = bridge-cursor-emission (bridge-cursor-overflow value)
+        | AggregateRegisters classes = bridge-cursor-emission
+            (bridge-cursor-select classes (bridge-cursor-registers value classes) (bridge-cursor-overflow value))

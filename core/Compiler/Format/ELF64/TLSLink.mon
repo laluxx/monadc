@@ -1,0 +1,318 @@
+;;; Closed TLS linker. It intentionally shares canonical input checking,
+;;; ordinary code/data placement and ABS64/PC32/PLT32 patching with the
+;;; non-TLS linker, while TPOFF32 remains a separate relocation domain.
+;;; The public prepared layout contains only ordinary absolute symbols;
+;;; per-thread symbols resolve through the audited Variant II template.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.GOT
+import Compiler.Format.ELF64.TLSLayout
+import Compiler.Format.ELF64.TLSImage
+import Compiler.Format.ELF64.TLSStartup
+import Compiler.Format.ELF64.TLSRelax
+
+module Compiler.Format.ELF64.TLSLink where
+
+data TLSLinkError :: Set
+  TLSLinkOrdinaryFailure : GlobalLinkError → TLSLinkError
+  TLSLinkStaticFailure : StaticLinkError → TLSLinkError
+  TLSLinkRelaxFailure : TLSRelaxError → TLSLinkError
+  TLSLinkLayoutFailure : TLSLayoutError → TLSLinkError
+  TLSLinkImageFailure : TLSImageError → TLSLinkError
+  TLSLinkStartupFailure : TLSStartupError → TLSLinkError
+  TLSLinkByteFailure : ByteError → TLSLinkError
+  TLSLinkWrongRole : String → String → TLSLinkError
+  TLSLinkWrongOffset : String → Nat → TLSLinkError
+  TLSLinkDuplicate : String → TLSLinkError
+  TLSLinkCount : Nat → TLSLinkError
+  TLSLinkOutsideCodeChanged : TLSLinkError
+
+data TLSLinkLayout :: Set
+  TLSLinkedLayout : GlobalLinkLayout → TLSLayout → TLSImagePlan → TLSLinkLayout
+
+tls-linked-ordinary : TLSLinkLayout → GlobalLinkLayout
+tls-linked-ordinary (TLSLinkedLayout ordinary _ _) = ordinary
+
+tls-linked-template : TLSLinkLayout → TLSLayout
+tls-linked-template (TLSLinkedLayout _ template _) = template
+
+tls-linked-image : TLSLinkLayout → TLSImagePlan
+tls-linked-image (TLSLinkedLayout _ _ image) = image
+
+tls-select-providers : Bool → List DataELF → List DataELF
+tls-select-providers _ [] = []
+tls-select-providers role (object ∷ rest)
+  | global-bool=? role (data-object-tls? object) -> object ∷ tls-select-providers role rest
+  | otherwise -> tls-select-providers role rest
+
+| Source admission cannot substitute for link-time checking: canonical
+| ET_REL objects may be assembled separately. Every code reference has
+| its correct provider role, including TLS to TLS only, PLT32 to a
+| function only, PC32 to ordinary code/storage only. No TLS name enters the
+| ordinary absolute64 namespace (checks in global-link-lane enforce it).
+tls-check-provider-roles : String → List String → List String → List String → List ExternalRelocation →
+                           Either TLSLinkError ()
+tls-check-provider-roles _ _ _ _ [] = Right ()
+tls-check-provider-roles owner codes ordinary local (ReferenceAt _ target kind _ ∷ rest) =
+  if tls-target-role? codes ordinary local target kind
+  then tls-check-provider-roles owner codes ordinary local rest
+  else Left (TLSLinkWrongRole owner target)
+
+tls-target-role? : List String → List String → List String → String → RelocationKind → Bool
+tls-target-role? _ _ local target TLSLocalOffset32 = string-member? target local
+tls-target-role? _ _ local target TLSInitialExec32 = string-member? target local
+tls-target-role? codes ordinary _ target GOTRelative32 = string-member? target codes or string-member? target ordinary
+tls-target-role? codes _ _ target PLTRelative32 = string-member? target codes
+tls-target-role? codes ordinary _ target PCRelative32 = string-member? target codes or string-member? target ordinary
+tls-target-role? _ _ _ _ TLSGeneralDynamic32 = False
+tls-target-role? _ _ _ _ Absolute64 = False
+
+tls-check-all-provider-roles : List String → List String → List String → List StaticInput → Either TLSLinkError ()
+tls-check-all-provider-roles _ _ _ [] = Right ()
+tls-check-all-provider-roles codes ordinary local (input ∷ rest) =
+  tls-check-provider-roles (static-input-name input) codes ordinary local (static-input-references input)
+    | Left err = Left err
+    | Right _ = tls-check-all-provider-roles codes ordinary local rest
+
+prepare-tls-layout : String → List StaticInput → List DataELF → Either TLSLinkError TLSLinkLayout
+prepare-tls-layout entry codes objects
+  | nat-less? static-max-objects (nat-add (length codes) (length objects)) ->
+      Left (TLSLinkCount (nat-add (length codes) (length objects)))
+  | otherwise ->
+      let names = static-input-names codes ++ global-data-names objects in
+      first-duplicate-string names
+        | Just duplicate = Left (TLSLinkDuplicate duplicate)
+        | Nothing = tls-prepare-checked entry codes objects names
+
+tls-prepare-checked : String → List StaticInput → List DataELF → List String → Either TLSLinkError TLSLinkLayout
+tls-prepare-checked entry codes objects names =
+  check-static-entry entry codes
+    | Left err = Left (TLSLinkStaticFailure err)
+    | Right _ =
+        tls-relax-checked names codes
+          | Left (TLSRelaxStaticFailure err) = Left (TLSLinkStaticFailure err)
+          | Left err = Left (TLSLinkRelaxFailure err)
+          | Right relaxed = tls-prepare-providers relaxed objects names
+
+tls-prepare-providers : List StaticInput → List DataELF → List String → Either TLSLinkError TLSLinkLayout
+tls-prepare-providers codes objects names =
+  let local = tls-select-providers True objects in
+  let ordinary = tls-select-providers False objects in
+  tls-check-all-provider-roles (static-input-names codes) (global-data-names ordinary)
+    (global-data-names local) codes
+    | Left err = Left err
+    | Right _ =
+        global-check-objects ordinary
+          | Left err = Left (TLSLinkOrdinaryFailure err)
+          | Right _ =
+              tls-plan local
+                | Left err = Left (TLSLinkLayoutFailure err)
+                | Right template = tls-place-with-got codes ordinary names template
+
+| Reserve the exact startup extent before function alignment. Its fixed
+| template/TP constants do not affect any function or data placement.
+| Emit and install those constants only after all segment addresses exist.
+tls-got-offset : TLSLayout → String → Either GOTError Int
+tls-got-offset template name =
+  tls-offset name template
+    | Left _ = Left (GOTMissingOffset name)
+    | Right offset = Right offset
+
+tls-place-with-got : List StaticInput → List DataELF → List String → TLSLayout →
+                     Either TLSLinkError TLSLinkLayout
+tls-place-with-got codes ordinary names template =
+  global-check-data-targets (static-input-names codes ++ global-data-names ordinary) ordinary
+    | Left err = Left (TLSLinkOrdinaryFailure err)
+    | Right _ =
+        got-build codes names (tls-got-offset template)
+          | Left err = Left (TLSLinkOrdinaryFailure (GlobalGOTFailure err))
+          | Right slots = tls-place-ordinary codes (ordinary ++ slots) template
+
+tls-place-ordinary : List StaticInput → List DataELF → TLSLayout → Either TLSLinkError TLSLinkLayout
+tls-place-ordinary codes ordinary template =
+  static-place-many codes tls-startup-skeleton
+    | Left err = Left (TLSLinkStaticFailure err)
+    | Right code =
+        global-place-lanes code ordinary
+          | Left err = Left (TLSLinkOrdinaryFailure err)
+          | Right placed =
+              tls-image-plan (global-layout-segments placed) (length (tls-template-bytes template))
+                (tls-memory-size template) (tls-alignment template) (tls-block-size template)
+                | Left err = Left (TLSLinkImageFailure err)
+                | Right image = tls-install-startup placed template image
+
+tls-install-startup : GlobalLinkLayout → TLSLayout → TLSImagePlan → Either TLSLinkError TLSLinkLayout
+tls-install-startup placed template image =
+  tls-startup-bytes image
+    | Left err = Left (TLSLinkStartupFailure err)
+    | Right startup =
+        let code = global-code-layout placed in
+        patch-range 0 startup (static-layout-original code)
+          | Left err = Left (TLSLinkByteFailure err)
+          | Right original =
+              let patchedCode = StaticText (static-layout-units code) original in
+              Right (TLSLinkedLayout
+                (GlobalTLSPlaced patchedCode (global-ro-lane placed) (global-rw-lane placed) image)
+                template image)
+
+;;; Relocate using caller-local sites converted into the global text
+;;; coordinate space. TPOFF32 has no relative-to-instruction term.
+
+tls-global-reference : StaticPlacement → ExternalRelocation → ExternalRelocation
+tls-global-reference unit (ReferenceAt site name kind addend) =
+  ReferenceAt (nat-add (static-placement-offset unit) site) name kind addend
+
+tls-link-site : TLSLinkLayout → StaticPlacement → ExternalRelocation → ByteVector → Either TLSLinkError ByteVector
+tls-link-site layout unit (ReferenceAt at name TLSLocalOffset32 addend) bytes =
+  tls-patch-site (tls-linked-template layout) (tls-global-reference unit (ReferenceAt at name TLSLocalOffset32 addend)) bytes
+    | Left err = Left (TLSLinkLayoutFailure err)
+    | Right patched = Right patched
+tls-link-site layout unit ref bytes =
+  global-patch-code-sites (tls-linked-ordinary layout) unit [ref] bytes
+    | Left err = Left (TLSLinkOrdinaryFailure err)
+    | Right patched = Right patched
+
+tls-link-sites : TLSLinkLayout → StaticPlacement → List ExternalRelocation → ByteVector → Either TLSLinkError ByteVector
+tls-link-sites _ _ [] bytes = Right bytes
+tls-link-sites layout unit (ref ∷ rest) bytes =
+  tls-link-site layout unit ref bytes
+    | Left err = Left err
+    | Right patched = tls-link-sites layout unit rest patched
+
+tls-link-units : TLSLinkLayout → List StaticPlacement → ByteVector → Either TLSLinkError ByteVector
+tls-link-units _ [] bytes = Right bytes
+tls-link-units layout (unit ∷ rest) bytes =
+  tls-link-sites layout unit (static-input-references (static-placement-input unit)) bytes
+    | Left err = Left err
+    | Right patched = tls-link-units layout rest patched
+
+tls-link-code : String → TLSLinkLayout → Either TLSLinkError ByteVector
+tls-link-code entry layout =
+  let code = global-code-layout (tls-linked-ordinary layout) in
+  let units = static-layout-units code in
+  tls-link-units layout units (static-layout-original code)
+    | Left err = Left err
+    | Right patched =
+        static-find-offset entry units
+          | Nothing = Left (TLSLinkStaticFailure (StaticMissingEntry entry))
+          | Just target =
+              static-patch-call entry tls-startup-entry-field target patched
+                | Left err = Left (TLSLinkStaticFailure err)
+                | Right linked = Right linked
+
+;;; Readback checks both relocation domains, the exact startup constants
+;;; and entry target, then masks only validated relocation holes. All
+;;; other instructions, padding and data must match original placement.
+
+tls-check-code-site : TLSLinkLayout → StaticPlacement → ExternalRelocation → ByteVector → Either TLSLinkError ()
+tls-check-code-site layout unit (ReferenceAt at name TLSLocalOffset32 addend) bytes =
+  if tls-check-site? (tls-linked-template layout)
+       (tls-global-reference unit (ReferenceAt at name TLSLocalOffset32 addend)) bytes
+  then Right ()
+  else Left (TLSLinkWrongOffset (static-placement-name unit) at)
+tls-check-code-site layout unit ref bytes =
+  global-check-code-sites (tls-linked-ordinary layout) unit [ref] bytes
+    | Left err = Left (TLSLinkOrdinaryFailure err)
+    | Right _ = Right ()
+
+tls-check-code-sites : TLSLinkLayout → StaticPlacement → List ExternalRelocation → ByteVector → Either TLSLinkError ()
+tls-check-code-sites _ _ [] _ = Right ()
+tls-check-code-sites layout unit (ref ∷ rest) bytes =
+  tls-check-code-site layout unit ref bytes
+    | Left err = Left err
+    | Right _ = tls-check-code-sites layout unit rest bytes
+
+tls-check-code-units : TLSLinkLayout → List StaticPlacement → ByteVector → Either TLSLinkError ()
+tls-check-code-units _ [] _ = Right ()
+tls-check-code-units layout (unit ∷ rest) bytes =
+  tls-check-code-sites layout unit (static-input-references (static-placement-input unit)) bytes
+    | Left err = Left err
+    | Right _ = tls-check-code-units layout rest bytes
+
+tls-code-mask? : StaticLayout → ByteVector → Bool
+tls-code-mask? code text
+  | not (nat-equal? (length text) (length (static-layout-original code))) -> False
+  | otherwise ->
+      patch-range tls-startup-entry-field (zero-bytes 4) text
+        | Left _ = False
+        | Right entryMasked =
+            static-mask-units (static-layout-units code) entryMasked
+              | Left _ = False
+              | Right masked = byte-vector=? masked (static-layout-original code)
+
+tls-check-code : String → TLSLinkLayout → ByteVector → Either TLSLinkError ()
+tls-check-code entry layout text =
+  let code = global-code-layout (tls-linked-ordinary layout) in
+  let units = static-layout-units code in
+  static-find-offset entry units
+    | Nothing = Left (TLSLinkStaticFailure (StaticMissingEntry entry))
+    | Just target =
+        tls-check-startup (tls-linked-image layout) target text
+          | Left err = Left (TLSLinkStartupFailure err)
+          | Right _ =
+              tls-check-code-units layout units text
+                | Left err = Left err
+                | Right _
+                  | tls-code-mask? code text -> Right ()
+                  | otherwise -> Left TLSLinkOutsideCodeChanged
+
+tls-check-payloads : String → TLSLinkLayout → TLSImagePayloads → Either TLSLinkError ()
+tls-check-payloads entry layout (TLSImagePayload text ro rw _) =
+  tls-check-code entry layout text
+    | Left err = Left err
+    | Right _ =
+        let ordinary = tls-linked-ordinary layout in
+        global-check-lane ordinary (global-ro-lane ordinary) ro
+          | Left err = Left (TLSLinkOrdinaryFailure err)
+          | Right _ =
+              global-check-lane ordinary (global-rw-lane ordinary) rw
+                | Left err = Left (TLSLinkOrdinaryFailure err)
+                | Right _ = Right ()
+
+verify-tls-executable : String → List StaticInput → List DataELF → ByteVector → Either TLSLinkError ()
+verify-tls-executable entry codes objects file =
+  prepare-tls-layout entry codes objects
+    | Left err = Left err
+    | Right layout =
+        read-tls-linux-image (tls-linked-image layout) (tls-template-bytes (tls-linked-template layout)) file
+          | Left err = Left (TLSLinkImageFailure err)
+          | Right payloads = tls-check-payloads entry layout payloads
+
+tls-write-linked : String → List StaticInput → List DataELF → TLSLinkLayout → ByteVector → ByteVector → ByteVector →
+                   Either TLSLinkError GlobalExecutable
+tls-write-linked entry codes objects layout text ro rw =
+  write-tls-linux-image (tls-linked-image layout) text ro rw (tls-template-bytes (tls-linked-template layout))
+    | Left err = Left (TLSLinkImageFailure err)
+    | Right file =
+        verify-tls-executable entry codes objects file
+          | Left err = Left err
+          | Right _ = Right (LinkedGlobalImage entry (tls-linked-ordinary layout) file)
+
+link-tls-executable : String → List StaticInput → List DataELF → Either TLSLinkError GlobalExecutable
+link-tls-executable entry codes objects =
+  prepare-tls-layout entry codes objects
+    | Left err = Left err
+    | Right layout =
+        tls-link-code entry layout
+          | Left err = Left err
+          | Right text =
+              let ordinary = tls-linked-ordinary layout in
+              global-link-lane ordinary (global-ro-lane ordinary)
+                | Left err = Left (TLSLinkOrdinaryFailure err)
+                | Right ro =
+                    global-link-lane ordinary (global-rw-lane ordinary)
+                      | Left err = Left (TLSLinkOrdinaryFailure err)
+                      | Right rw = tls-write-linked entry codes objects layout text ro rw

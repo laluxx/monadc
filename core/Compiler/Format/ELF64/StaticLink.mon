@@ -426,10 +426,15 @@ verify-static-executable : String → List StaticInput → ByteVector → Either
 verify-static-executable entry inputs file =
   prepare-static-layout entry inputs
     | Left err = Left err
-    | Right geometry =
-        read-static-linux-image file
-          | Left err = Left (StaticEnvelopeFailure err)
-          | Right text = static-check-linked-text entry geometry text
+    | Right geometry = check-static-image entry geometry file
+
+| Linking already has the immutable layout derived from the original inputs.
+| Still decode the emitted file and verify every patch against that layout.
+check-static-image : String → StaticLayout → ByteVector → Either StaticLinkError ()
+check-static-image entry geometry file =
+  read-static-linux-image file
+    | Left err = Left (StaticEnvelopeFailure err)
+    | Right text = static-check-linked-text entry geometry text
 
 link-static-executable : String → List StaticInput → Either StaticLinkError StaticExecutable
 link-static-executable entry inputs =
@@ -442,6 +447,6 @@ link-static-executable entry inputs =
               write-static-linux-image text
                 | Left err = Left (StaticEnvelopeFailure err)
                 | Right file =
-                    verify-static-executable entry inputs file
+                    check-static-image entry geometry file
                       | Left err = Left err
                       | Right _ = Right (LinkedStaticImage entry geometry file)

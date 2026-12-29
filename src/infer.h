@@ -127,6 +127,9 @@ typedef struct TypeScheme {
   InferClassPredicate *class_predicates;
   size_t class_predicate_count;
   bool owns_type;
+  /* TYPE is the result of a Lisp procedure without parameters; its name
+   * denotes the procedure. */
+  bool nullary_procedure;
 } TypeScheme;
 
 bool scheme_add_class_predicate(TypeScheme *scheme, const char *name,

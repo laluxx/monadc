@@ -80,7 +80,12 @@ typedef struct TypeClassRegistry {
   TCInstance *instances;
   int instance_count;
   int instance_cap;
+  char **shadowed_methods; /* names that a program has defined itself */
+  int shadowed_count;
 } TypeClassRegistry;
+
+/* From now on NAME is not a method, because the program defines it. */
+void tc_shadow_method(TypeClassRegistry *reg, const char *name);
 
 /// Lifecycle
 

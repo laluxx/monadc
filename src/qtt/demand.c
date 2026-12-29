@@ -567,26 +567,98 @@ bool qtt_demand_occurrences_checked(const QttDemandCertificate *certificate,
   return true;
 }
 
-static QttQuantity runtime_grade(const QttCoreNode *subtree, QttCoreVar var) {
+/* A let or an immediately applied lambda grades its body once for the subject
+ * and once for every binder it introduces.  Without sharing, a chain of N
+ * nested bindings therefore visits the innermost body 2^N times.  Each
+ * (node, variable) pair has exactly one grade, so remember the pairs at the
+ * branching nodes for the duration of one query. */
+typedef struct {
+  const QttCoreNode *node;
+  QttCoreVar var;
+  QttQuantity grade;
+} GradeMemoEntry;
+
+typedef struct {
+  GradeMemoEntry *entries;
+  size_t capacity; /* zero or a power of two */
+  size_t count;
+} GradeMemo;
+
+static size_t grade_memo_slot(const GradeMemo *memo, const QttCoreNode *node,
+                              QttCoreVar var) {
+  uint64_t hash = (uint64_t)(uintptr_t)node >> 4;
+  hash = (hash ^ var.binder_id) * UINT64_C(0x9e3779b97f4a7c15);
+  hash = (hash ^ (hash >> 32) ^ var.module_id) * UINT64_C(0x9e3779b97f4a7c15);
+  size_t slot = (size_t)(hash >> 32) & (memo->capacity - 1);
+  while (memo->entries[slot].node &&
+         (memo->entries[slot].node != node ||
+          !qtt_core_var_equal(memo->entries[slot].var, var)))
+    slot = (slot + 1) & (memo->capacity - 1);
+  return slot;
+}
+
+/* Allocation failure only loses sharing; it never changes a grade. */
+static void grade_memo_store(GradeMemo *memo, const QttCoreNode *node,
+                             QttCoreVar var, QttQuantity grade) {
+  if (memo->count >= memo->capacity / 2) {
+    GradeMemo grown = {.capacity = memo->capacity ? memo->capacity * 2 : 64};
+    grown.entries = calloc(grown.capacity, sizeof(*grown.entries));
+    if (!grown.entries)
+      return;
+    for (size_t i = 0; i < memo->capacity; i++)
+      if (memo->entries[i].node)
+        grown.entries[grade_memo_slot(&grown, memo->entries[i].node,
+                                      memo->entries[i].var)] = memo->entries[i];
+    grown.count = memo->count;
+    free(memo->entries);
+    *memo = grown;
+  }
+  memo->entries[grade_memo_slot(memo, node, var)] =
+      (GradeMemoEntry){node, var, grade};
+  memo->count++;
+}
+
+static QttQuantity runtime_grade_uncached(GradeMemo *memo,
+                                          const QttCoreNode *subtree,
+                                          QttCoreVar var);
+
+static QttQuantity runtime_grade(GradeMemo *memo, const QttCoreNode *subtree,
+                                 QttCoreVar var) {
+  if (subtree->kind != QTT_CORE_LET && subtree->kind != QTT_CORE_APPLY)
+    return runtime_grade_uncached(memo, subtree, var);
+  if (memo->capacity) {
+    const GradeMemoEntry *known =
+        &memo->entries[grade_memo_slot(memo, subtree, var)];
+    if (known->node)
+      return known->grade;
+  }
+  QttQuantity grade = runtime_grade_uncached(memo, subtree, var);
+  grade_memo_store(memo, subtree, var, grade);
+  return grade;
+}
+
+static QttQuantity runtime_grade_uncached(GradeMemo *memo,
+                                          const QttCoreNode *subtree,
+                                          QttCoreVar var) {
   switch (subtree->kind) {
   case QTT_CORE_VAR:
   case QTT_CORE_PLACE:
     return qtt_quantity_finite(qtt_core_var_equal(subtree->var, var) ? 1 : 0);
   case QTT_CORE_LET:
-    return qtt_rule_let(runtime_grade(subtree->let.value, var),
-                        runtime_grade(subtree->let.body, var),
-                        runtime_grade(subtree->let.body, subtree->let.binding),
+    return qtt_rule_let(runtime_grade(memo, subtree->let.value, var),
+                        runtime_grade(memo, subtree->let.body, var),
+                        runtime_grade(memo, subtree->let.body, subtree->let.binding),
                         qtt_core_var_equal(subtree->let.binding, var));
   case QTT_CORE_IF:
     return qtt_rule_sequence(
-        runtime_grade(subtree->conditional.condition, var),
-        qtt_rule_choice(runtime_grade(subtree->conditional.then_branch, var),
-                        runtime_grade(subtree->conditional.else_branch, var)));
+        runtime_grade(memo, subtree->conditional.condition, var),
+        qtt_rule_choice(runtime_grade(memo, subtree->conditional.then_branch, var),
+                        runtime_grade(memo, subtree->conditional.else_branch, var)));
   case QTT_CORE_SEQUENCE: {
     QttQuantity result = qtt_quantity_finite(0);
     for (size_t i = 0; i < subtree->sequence.count; i++)
       result = qtt_rule_sequence(
-          result, runtime_grade(subtree->sequence.items[i], var));
+          result, runtime_grade(memo, subtree->sequence.items[i], var));
     return result;
   }
   case QTT_CORE_APPLY: {
@@ -594,14 +666,14 @@ static QttQuantity runtime_grade(const QttCoreNode *subtree, QttCoreVar var) {
     size_t argument_count = subtree->apply.argument_count;
     if (!callee || callee->kind != QTT_CORE_LAMBDA ||
         argument_count != callee->lambda.param_count) {
-      QttQuantity result = runtime_grade(callee, var);
+      QttQuantity result = runtime_grade(memo, callee, var);
       for (size_t i = 0; i < argument_count; i++)
         result = qtt_rule_sequence(
-            result, runtime_grade(subtree->apply.arguments[i], var));
+            result, runtime_grade(memo, subtree->apply.arguments[i], var));
       return result;
     }
 
-    QttQuantity result = runtime_grade(callee, var);
+    QttQuantity result = runtime_grade(memo, callee, var);
     bool subject_is_parameter = false;
     for (size_t i = 0; i < argument_count; i++) {
       QttCoreVar parameter = callee->lambda.params[i];
@@ -610,11 +682,11 @@ static QttQuantity runtime_grade(const QttCoreNode *subtree, QttCoreVar var) {
     }
     if (!subject_is_parameter)
       result =
-          qtt_rule_sequence(result, runtime_grade(callee->lambda.body, var));
+          qtt_rule_sequence(result, runtime_grade(memo, callee->lambda.body, var));
     for (size_t i = 0; i < argument_count; i++) {
       QttQuantity domain =
-          runtime_grade(callee->lambda.body, callee->lambda.params[i]);
-      QttQuantity argument = runtime_grade(subtree->apply.arguments[i], var);
+          runtime_grade(memo, callee->lambda.body, callee->lambda.params[i]);
+      QttQuantity argument = runtime_grade(memo, subtree->apply.arguments[i], var);
       result =
           qtt_rule_sequence(result, qtt_quantity_multiply(domain, argument));
     }
@@ -625,17 +697,17 @@ static QttQuantity runtime_grade(const QttCoreNode *subtree, QttCoreVar var) {
     for (size_t i = 0; i < subtree->lambda.param_count; i++)
       if (qtt_core_var_equal(subtree->lambda.params[i], var))
         subject_is_parameter = true;
-    return qtt_rule_capture(runtime_grade(subtree->lambda.body, var),
+    return qtt_rule_capture(runtime_grade(memo, subtree->lambda.body, var),
                             subject_is_parameter);
   }
   case QTT_CORE_WRITE: {
-    QttQuantity value = runtime_grade(subtree->write.value, var);
+    QttQuantity value = runtime_grade(memo, subtree->write.value, var);
     if (qtt_core_var_equal(subtree->write.place.root, var))
       value = qtt_rule_sequence(value, qtt_quantity_finite(1));
     return value;
   }
   case QTT_CORE_BORROW: {
-    QttQuantity body = runtime_grade(subtree->borrow.body, var);
+    QttQuantity body = runtime_grade(memo, subtree->borrow.body, var);
     if (qtt_core_var_equal(subtree->borrow.place.root, var))
       body = qtt_rule_sequence(body, qtt_quantity_finite(1));
     return body;
@@ -651,7 +723,10 @@ QttQuantity qtt_demand_runtime(const QttDemandCertificate *certificate,
       qtt_demand_validate(certificate, certificate->root) != QTT_DEMAND_VALID ||
       !contains_node(certificate->root, subtree))
     return qtt_quantity_omega();
-  return runtime_grade(subtree, var);
+  GradeMemo memo = {0};
+  QttQuantity grade = runtime_grade(&memo, subtree, var);
+  free(memo.entries);
+  return grade;
 }
 
 static size_t append_text(char *buffer, size_t capacity, size_t used,

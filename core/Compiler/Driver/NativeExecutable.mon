@@ -1,0 +1,302 @@
+;;; NativeExecutable.mon --- closed-world source-to-Linux executable
+;;; Cycle 66: typed executable publication shares one checked machine route.
+;;; Historical proof-artifact object entry points remain explicit baselines.
+;;; Linking never introduces an unchecked source-level call contract.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.ScalarFP
+import Compiler.Target.X64.SSE2
+import Compiler.Pass.TypedCFG.Object
+import Compiler.Pass.TypedCFG.EffectBridge
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Support.Bytes
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+import Compiler.Driver.RuntimeHIR
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Driver.NativeExecutable where
+
+data NamedEffectFunction :: Set
+  EffectFunction : String → EffectCFG → NamedEffectFunction
+
+native-function-name : NamedEffectFunction → String
+native-function-name (EffectFunction name _) = name
+
+native-function-graph : NamedEffectFunction → EffectCFG
+native-function-graph (EffectFunction _ graph) = graph
+
+data NativeExecutableError :: Set
+  NativeDuplicateFunction : String → NativeExecutableError
+  NativeMissingFunction : String → NativeExecutableError
+  NativeMissingProvider : String → String → NativeExecutableError
+  NativeWrongArity : String → String → Nat → Nat → NativeExecutableError
+  NativeSignatureMismatch : String → String → NativeExecutableError
+  NativeEntryType : String → NativeExecutableError
+  NativeEffectFailure : String → EffectCompileError → NativeExecutableError
+  NativeRuntimeFailure : String → RuntimeObjectError → NativeExecutableError
+  NativeBridgeFailure : String → EffectBridgeError → NativeExecutableError
+  NativeTypedFailure : String → TypedObjectError → NativeExecutableError
+  NativeLinkFailure : StaticLinkError → NativeExecutableError
+
+native-function-names : List NamedEffectFunction → List String
+native-function-names [] = []
+native-function-names (unit ∷ rest) = native-function-name unit ∷ native-function-names rest
+
+native-find-function : String → List NamedEffectFunction → Maybe NamedEffectFunction
+native-find-function _ [] = Nothing
+native-find-function name (unit ∷ rest)
+  | primStringEquality name (native-function-name unit) -> Just unit
+  | otherwise -> native-find-function name rest
+
+native-function-arity : NamedEffectFunction → Nat
+native-function-arity unit = length (effect-parameters (native-function-graph unit))
+
+check-native-instructions : String → List NamedEffectFunction → List EffectInstruction →
+                            Either NativeExecutableError ()
+check-native-instructions _ _ [] = Right ()
+check-native-instructions owner units (Compute _ _ _ ∷ rest) =
+  check-native-instructions owner units rest
+check-native-instructions owner units (Invoke _ name args ∷ rest) =
+  native-find-function name units
+    | Nothing = Left (NativeMissingProvider owner name)
+    | Just provider
+      | not (nat-equal? (length args) (native-function-arity provider)) ->
+          Left (NativeWrongArity owner name (native-function-arity provider) (length args))
+      | otherwise -> check-native-instructions owner units rest
+
+check-native-blocks : String → List NamedEffectFunction → List EffectBlock →
+                      Either NativeExecutableError ()
+check-native-blocks _ _ [] = Right ()
+check-native-blocks owner units (block ∷ rest) =
+  check-native-instructions owner units (effect-instructions block)
+    | Left err = Left err
+    | Right _ = check-native-blocks owner units rest
+
+check-native-functions : List NamedEffectFunction → List NamedEffectFunction →
+                         Either NativeExecutableError ()
+check-native-functions _ [] = Right ()
+check-native-functions all (unit ∷ rest) =
+  check-native-blocks (native-function-name unit) all (effect-blocks (native-function-graph unit))
+    | Left err = Left err
+    | Right _ = check-native-functions all rest
+
+check-native-module : String → List NamedEffectFunction → Either NativeExecutableError ()
+check-native-module entry units =
+  first-duplicate-string (native-function-names units)
+    | Just duplicate = Left (NativeDuplicateFunction duplicate)
+    | Nothing =
+        native-find-function entry units
+          | Nothing = Left (NativeMissingFunction entry)
+          | Just unit
+            | not (nat-equal? (native-function-arity unit) 0) ->
+                Left (NativeWrongArity entry entry 0 (native-function-arity unit))
+            | otherwise -> check-native-functions units units
+
+native-static-object : EffectCFG → VerifiedEffectObject → StaticInput
+native-static-object graph object =
+  StaticObject (length (effect-parameters graph)) (effect-imports graph)
+    (effect-object-elf (accepted-effect-object object))
+
+| Legacy proof-bearing object construction, retained for baseline callers.
+compile-native-units : Nat → List NamedEffectFunction →
+                       Either NativeExecutableError (List StaticInput)
+compile-native-units _ [] = Right []
+compile-native-units fuel (EffectFunction owner graph ∷ rest) =
+  compile-effect-object fuel owner graph
+    | Left err = Left (NativeEffectFailure owner err)
+    | Right object =
+        compile-native-units fuel rest
+          | Left err = Left err
+          | Right objects = Right (native-static-object graph object ∷ objects)
+
+prepare-native-objects-baseline : Nat → String → List NamedEffectFunction →
+                         Either NativeExecutableError (List StaticInput)
+prepare-native-objects-baseline fuel entry units =
+  check-native-module entry units
+    | Left err = Left err
+    | Right _ = compile-native-units fuel units
+
+native-word-signatures : List NamedEffectFunction → List ScalarSignature
+native-word-signatures [] = []
+native-word-signatures (EffectFunction owner graph ∷ rest) =
+  ScalarContract owner (bridge-words (effect-parameters graph)) ScalarI64 ∷ native-word-signatures rest
+
+native-bridge-error : String → EffectBridgeError → NativeExecutableError
+native-bridge-error owner (BridgeEffectRejected err) = NativeEffectFailure owner (EffectSSARejected err)
+native-bridge-error owner (BridgeLivenessRejected err) = NativeEffectFailure owner (EffectLivenessRejected err)
+native-bridge-error owner err = NativeBridgeFailure owner err
+
+compile-native-units-typed : Nat → List ScalarSignature → List NamedEffectFunction →
+                             Either NativeExecutableError (List StaticInput)
+compile-native-units-typed _ _ [] = Right []
+compile-native-units-typed fuel signatures (EffectFunction owner graph ∷ rest) =
+  bridge-effect-function fuel owner graph
+    | Left err = Left (native-bridge-error owner err)
+    | Right source =
+        typed-compile-object LegacySSE2 signatures source
+          | Left err = Left (NativeTypedFailure owner err)
+          | Right object =
+              compile-native-units-typed fuel signatures rest
+                | Left err = Left err
+                | Right objects = Right (object ∷ objects)
+
+prepare-native-objects : Nat → String → List NamedEffectFunction →
+                         Either NativeExecutableError (List StaticInput)
+prepare-native-objects fuel entry units =
+  check-native-module entry units
+    | Left err = Left err
+    | Right _ = compile-native-units-typed fuel (native-word-signatures units) units
+
+publish-native-objects : String → List StaticInput → Either NativeExecutableError StaticExecutable
+publish-native-objects entry objects =
+  link-static-executable entry objects
+    | Left err = Left (NativeLinkFailure err)
+    | Right image = Right image
+
+verify-native-objects : String → List StaticInput → ByteVector → Either NativeExecutableError ()
+verify-native-objects entry objects file =
+  verify-static-executable entry objects file
+    | Left err = Left (NativeLinkFailure err)
+    | Right _ = Right ()
+
+compile-effect-executable : Nat → String → List NamedEffectFunction →
+                            Either NativeExecutableError StaticExecutable
+compile-effect-executable fuel entry units =
+  prepare-native-objects fuel entry units
+    | Left err = Left err
+    | Right objects = publish-native-objects entry objects
+
+verify-effect-executable : Nat → String → List NamedEffectFunction → ByteVector →
+                           Either NativeExecutableError ()
+verify-effect-executable fuel entry units file =
+  prepare-native-objects fuel entry units
+    | Left err = Left err
+    | Right objects = verify-native-objects entry objects file
+
+;;; II. Typed contracts are compared BEFORE erasure, even for unused
+;;; declarations. Untyped effect SSA cannot distinguish signed/pointer types.
+
+native-runtime-names : List RuntimeFunction → List String
+native-runtime-names [] = []
+native-runtime-names (unit ∷ rest) = runtime-owner unit ∷ native-runtime-names rest
+
+native-find-runtime : String → List RuntimeFunction → Maybe RuntimeFunction
+native-find-runtime _ [] = Nothing
+native-find-runtime wanted (unit ∷ rest)
+  | primStringEquality wanted (runtime-owner unit) -> Just unit
+  | otherwise -> native-find-runtime wanted rest
+
+native-parameter-types : List RuntimeParameter → List RuntimeType
+native-parameter-types [] = []
+native-parameter-types (param ∷ rest) =
+  parameter-representation param ∷ native-parameter-types rest
+
+native-entry-word? : RuntimeType → Bool
+native-entry-word? Signed64 = True
+native-entry-word? Unsigned64 = True
+native-entry-word? _ = False
+
+check-native-foreigns : String → List RuntimeFunction → List RuntimeForeign →
+                       Either NativeExecutableError ()
+check-native-foreigns _ _ [] = Right ()
+check-native-foreigns owner units (foreign ∷ rest) =
+  native-find-runtime (foreign-name foreign) units
+    | Nothing = Left (NativeMissingProvider owner (foreign-name foreign))
+    | Just provider
+      | not (same-runtime-types? (foreign-arguments foreign)
+                  (native-parameter-types (runtime-parameters provider)) and
+             runtime-type=? (foreign-result foreign) (runtime-result provider)) ->
+          Left (NativeSignatureMismatch owner (foreign-name foreign))
+      | otherwise -> check-native-foreigns owner units rest
+
+check-native-runtime-units : List RuntimeFunction → List RuntimeFunction →
+                             Either NativeExecutableError ()
+check-native-runtime-units _ [] = Right ()
+check-native-runtime-units all (unit ∷ rest) =
+  check-native-foreigns (runtime-owner unit) all (runtime-foreigns unit)
+    | Left err = Left err
+    | Right _ = check-native-runtime-units all rest
+
+check-native-runtime-module : String → List RuntimeFunction → Either NativeExecutableError ()
+check-native-runtime-module entry units =
+  first-duplicate-string (native-runtime-names units)
+    | Just duplicate = Left (NativeDuplicateFunction duplicate)
+    | Nothing =
+        native-find-runtime entry units
+          | Nothing = Left (NativeMissingFunction entry)
+          | Just unit
+            | not (nat-equal? (length (runtime-parameters unit)) 0) ->
+                Left (NativeWrongArity entry entry 0 (length (runtime-parameters unit)))
+            | not (native-entry-word? (runtime-result unit)) -> Left (NativeEntryType entry)
+            | otherwise -> check-native-runtime-units units units
+
+compile-native-runtime-units : Nat → List RuntimeFunction →
+                               Either NativeExecutableError (List StaticInput)
+compile-native-runtime-units _ [] = Right []
+compile-native-runtime-units fuel (unit ∷ rest) =
+  compile-runtime-object fuel unit
+    | Left err = Left (NativeRuntimeFailure (runtime-owner unit) err)
+    | Right result =
+        compile-native-runtime-units fuel rest
+          | Left err = Left err
+          | Right objects = Right
+              (native-static-object (runtime-object-graph result)
+                (runtime-object-native result) ∷ objects)
+
+prepare-native-runtime-baseline : Nat → String → List RuntimeFunction →
+                         Either NativeExecutableError (List StaticInput)
+prepare-native-runtime-baseline fuel entry units =
+  check-native-runtime-module entry units
+    | Left err = Left err
+    | Right _ = compile-native-runtime-units fuel units
+
+| Preserve the independently replayed typed source contract before erasing.
+| The proof-bearing RuntimeObject API above remains available as a baseline.
+native-erased-units : Nat → List RuntimeFunction → Either NativeExecutableError (List NamedEffectFunction)
+native-erased-units _ [] = Right []
+native-erased-units fuel (source ∷ rest) =
+  propose-runtime-lowering source
+    | Left err = Left (NativeRuntimeFailure (runtime-owner source) (RuntimeConstructionFailure err))
+    | Right proposal =
+        verify-runtime-lowering fuel source proposal
+          | Left err = Left (NativeRuntimeFailure (runtime-owner source) (RuntimeIndependentAuditFailure err))
+          | Right _ =
+              native-erased-units fuel rest
+                | Left err = Left err
+                | Right units = Right (EffectFunction (runtime-owner source) proposal ∷ units)
+
+prepare-native-runtime : Nat → String → List RuntimeFunction →
+                         Either NativeExecutableError (List StaticInput)
+prepare-native-runtime fuel entry units =
+  check-native-runtime-module entry units
+    | Left err = Left err
+    | Right _ =
+        native-erased-units fuel units
+          | Left err = Left err
+          | Right erased = prepare-native-objects fuel entry erased
+
+compile-runtime-executable : Nat → String → List RuntimeFunction →
+                             Either NativeExecutableError StaticExecutable
+compile-runtime-executable fuel entry units =
+  prepare-native-runtime fuel entry units
+    | Left err = Left err
+    | Right objects = publish-native-objects entry objects
+
+verify-runtime-executable : Nat → String → List RuntimeFunction → ByteVector →
+                            Either NativeExecutableError ()
+verify-runtime-executable fuel entry units file =
+  prepare-native-runtime fuel entry units
+    | Left err = Left err
+    | Right objects = verify-native-objects entry objects file

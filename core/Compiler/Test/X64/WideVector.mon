@@ -1,0 +1,433 @@
+;;; WideVector.mon --- Cycle 48 native laws (not evaluated by Python).
+;;; Exact VEX bytes, CPU/OS state gating, wide home ownership, ABI
+;;; refusal, publication fusion, source check and ELF replay are distinct.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.TypedCFG
+import Compiler.IR.Operation
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Driver.TypedCFG
+import Compiler.Driver.ScalarFP
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.WideVector where
+
+wide48-state : VectorState
+wide48-state = VectorObservation 7 469762048 32 6
+
+wide48-avx-state : VectorState
+wide48-avx-state = VectorObservation 7 469762048 0 6
+
+wide48-mode=? : VectorMode → VectorMode → Bool
+wide48-mode=? SplitSSE2 SplitSSE2 = True
+wide48-mode=? NativeAVX NativeAVX = True
+wide48-mode=? NativeAVX2 NativeAVX2 = True
+wide48-mode=? _ _ = False
+
+wide48-full-state-law : Bool
+wide48-full-state-law = wide48-mode=? (vector-select-mode wide48-state) NativeAVX2
+
+wide48-avx-only-law : Bool
+wide48-avx-only-law = wide48-mode=? (vector-select-mode wide48-avx-state) NativeAVX
+
+wide48-no-avx-law : Bool
+wide48-no-avx-law = wide48-mode=? (vector-select-mode (VectorObservation 7 201326592 32 6)) SplitSSE2
+
+wide48-no-xsave-law : Bool
+wide48-no-xsave-law = wide48-mode=? (vector-select-mode (VectorObservation 7 402653184 32 6)) SplitSSE2
+
+wide48-no-osxsave-law : Bool
+wide48-no-osxsave-law = wide48-mode=? (vector-select-mode (VectorObservation 7 335544320 32 6)) SplitSSE2
+
+wide48-xmm-only-law : Bool
+wide48-xmm-only-law = wide48-mode=? (vector-select-mode (VectorObservation 7 469762048 32 2)) SplitSSE2
+
+wide48-ymm-only-law : Bool
+wide48-ymm-only-law = wide48-mode=? (vector-select-mode (VectorObservation 7 469762048 32 4)) SplitSSE2
+
+wide48-no-leaf1-law : Bool
+wide48-no-leaf1-law = not (vector-xgetbv-legal? (VectorObservation 0 469762048 32 6))
+
+wide48-no-leaf7-law : Bool
+wide48-no-leaf7-law = wide48-mode=? (vector-select-mode (VectorObservation 6 469762048 32 6)) NativeAVX
+
+wide48-target-fallback-law : Bool
+wide48-target-fallback-law =
+  wide48-mode=? (fp-vector-mode (ObservedVectorTarget (VectorObservation 7 469762048 32 0))) SplitSSE2
+
+wide48-bytes? : Either FieldError ByteVector → ByteVector → Bool
+wide48-bytes? (Left _) _ = False
+wide48-bytes? (Right code) expected = byte-vector=? code expected
+
+wide48-encoding-rejected? : Either FieldError ByteVector → Bool
+wide48-encoding-rejected? (Left _) = True
+wide48-encoding-rejected? (Right _) = False
+
+wide48-left : EffectiveAddress
+wide48-left = BaseAddress RBP (negsuc 31)
+
+wide48-right : EffectiveAddress
+wide48-right = BaseAddress RBP (negsuc 63)
+
+wide48-dest : EffectiveAddress
+wide48-dest = BaseAddress RBP (negsuc 95)
+
+wide48-bad-ext-law : Bool
+wide48-bad-ext-law = wide48-encoding-rejected? (vex-bytes Vex0F Vex66 Vex256 VexW0 VexReserved 2 0 0)
+
+wide48-bad-immediate-law : Bool
+wide48-bad-immediate-law =
+  wide48-encoding-rejected? (vex-group-imm 115 6 XMM0 XMM15 256) and
+  wide48-encoding-rejected? (vex-extract128 XMM10 XMM0 2)
+
+wide48-rsp-index-law : Bool
+wide48-rsp-index-law = wide48-encoding-rejected?
+  (vex-load256 XMM15 (BaseIndexAddress RBP RSP ScaleFour (pos 0)))
+
+wide48-displacement-overflow-law : Bool
+wide48-displacement-overflow-law = wide48-encoding-rejected?
+  (vex-load256 XMM0 (BaseAddress RBP (pos 2147483648)))
+
+wide48-half-overflow-law : Bool
+wide48-half-overflow-law = wide48-encoding-rejected? (encode-wide SplitSSE2 (WideLoad (BaseAddress RBP (negsuc 15))))
+
+wide48-wide-address-law : Bool
+wide48-wide-address-law =
+  wide-address? wide48-left and not (wide-address? (BaseAddress RSP (pos 0)))
+
+wide48-split-half-law : Bool
+wide48-split-half-law =
+  wide-half-address WideHigh wide48-left
+    | Just (BaseAddress RBP (negsuc magnitude)) = nat-equal? magnitude 15
+    | _ = False
+
+wide48-type : ScalarType
+wide48-type = ScalarVector256 I64x4
+
+wide48-floats : ScalarType
+wide48-floats = ScalarVector256 F64x4
+
+wide48-representation-law : Bool
+wide48-representation-law =
+  scalar-type=? wide48-type wide48-type and not (scalar-type=? wide48-type wide48-floats) and
+  nat-equal? (scalar-type-bytes wide48-type) 32 and scalar-wide? wide48-type and scalar-vector? wide48-type
+
+wide48-home-stride-law : Bool
+wide48-home-stride-law =
+  let plan = scalar-home-plan [ScalarI64] [wide48-type,ScalarVector128 I64x2] in
+  nat-equal? (scalar-home-stride plan) 32 and nat-equal? (scalar-home-frame-bytes plan) 96
+
+wide48-mapped-home-law : Bool
+wide48-mapped-home-law =
+  nat-equal? (scalar-home-frame-bytes (ScalarMappedHomes 2 32 15 1 4)) 480
+
+wide48-abi-return-location-law : Bool
+wide48-abi-return-location-law =
+  scalar-return-location wide48-type
+    | ScalarYMM XMM0 = True
+    | _ = False
+
+wide48-abi-classify-location-law : Bool
+wide48-abi-classify-location-law =
+  scalar-argument-locations (scalar-classify [wide48-type])
+    | [ScalarYMM XMM0] = True
+    | _ = False
+
+wide48-context : ScalarContext
+wide48-context = ScalarTypes [wide48-type,wide48-type,wide48-floats,ScalarI64,ScalarVector128 I64x2] []
+
+wide48-infer? : ScalarExpression → ScalarType → Bool
+wide48-infer? expression expected =
+  scalar-infer [] wide48-context expression
+    | Left _ = False
+    | Right actual = scalar-type=? expected actual
+
+wide48-reject-expr? : ScalarExpression → Bool
+wide48-reject-expr? expression =
+  scalar-infer [] wide48-context expression
+    | Left _ = True
+    | Right _ = False
+
+wide48-add-type-law : Bool
+wide48-add-type-law = wide48-infer? (WideBinary I64x4 PackedAdd (FPParameter 0) (FPParameter 1)) wide48-type
+
+wide48-int-compare-type-law : Bool
+wide48-int-compare-type-law = wide48-infer? (WideIntCompare PackedUnsignedGreater (FPParameter 0) (FPParameter 1)) wide48-type
+
+wide48-fp-compare-type-law : Bool
+wide48-fp-compare-type-law = wide48-infer? (WideFloatCompare FPUnordered (FPParameter 2) (FPParameter 2)) wide48-floats
+
+wide48-fp-root-type-law : Bool
+wide48-fp-root-type-law = wide48-infer? (WideRoot F64x4 (FPParameter 2)) wide48-floats
+
+wide48-reduce-type-law : Bool
+wide48-reduce-type-law =
+  wide48-infer? (WideReduceAdd F64x4 (FPParameter 2)) ScalarF64 and
+  wide48-infer? (WideReduceAdd I64x4 (FPParameter 0)) ScalarI64
+
+wide48-extract-type-law : Bool
+wide48-extract-type-law = wide48-infer? (WideExtract64 I64x4 (FPParameter 0) 3) ScalarI64
+
+wide48-extract-reject-law : Bool
+wide48-extract-reject-law = wide48-reject-expr? (WideExtract64 I64x4 (FPParameter 0) 4)
+
+wide48-insert-type-law : Bool
+wide48-insert-type-law = wide48-infer? (WideInsert64 I64x4 (FPParameter 0) (FPParameter 3) 2) wide48-type
+
+wide48-join-type-law : Bool
+wide48-join-type-law = wide48-infer? (WideJoin I64x4 (FPParameter 4) (FPParameter 4)) wide48-type
+
+wide48-split-type-law : Bool
+wide48-split-type-law = wide48-infer? (WideSplit I64x4 WideHigh (FPParameter 0)) (ScalarVector128 I64x2)
+
+wide48-permute-type-law : Bool
+wide48-permute-type-law = wide48-infer? (WidePermute64 I64x4 (FPParameter 0) 27) wide48-type
+
+wide48-permute-reject-law : Bool
+wide48-permute-reject-law = wide48-reject-expr? (WidePermute64 I64x4 (FPParameter 0) 256)
+
+wide48-int-divide-reject-law : Bool
+wide48-int-divide-reject-law = wide48-reject-expr? (WideBinary I64x4 PackedDiv (FPParameter 0) (FPParameter 1))
+
+wide48-invalid-mixed-type-law : Bool
+wide48-invalid-mixed-type-law = wide48-reject-expr? (WideBinary I64x4 PackedAdd (FPParameter 0) (FPParameter 2))
+
+wide48-literal-width-law : Bool
+wide48-literal-width-law =
+  wide48-infer? (ScalarBits wide48-type 115792089237316195423570985008687907853269984665640564039457584007913129639935) wide48-type and
+  wide48-reject-expr? (ScalarBits wide48-type 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+
+wide48-wide-function-reject-law : Bool
+wide48-wide-function-reject-law =
+  scalar-check-module LegacySSE2Packed [ScalarDefinition "bad" [wide48-type] [] wide48-type (FPParameter 0)]
+    | Left WideABIUnavailable = True
+    | _ = False
+
+wide48-ownership-law : Bool
+wide48-ownership-law =
+  scalar-machine-owned? (ScalarBounds [wide48-type,wide48-type,wide48-type] 32 []) ScalarIdle
+    (ScalarWideAssign (WideArithmetic I64x4 PackedAdd wide48-left wide48-right) wide48-dest)
+
+wide48-scalar-alias-reject-law : Bool
+wide48-scalar-alias-reject-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarI64,wide48-type] 32 []) ScalarIdle
+    (ScalarWide (WideLoad wide48-left)))
+
+wide48-half-alias-reject-law : Bool
+wide48-half-alias-reject-law =
+  not (scalar-address-owned? (ScalarBounds [wide48-type] 32 []) ScalarIdle False 16 wide48-left)
+
+wide48-invalid-publication-law : Bool
+wide48-invalid-publication-law =
+  wide48-encoding-rejected? (encode-wide-assignment NativeAVX2 (WideStore wide48-left) wide48-dest)
+
+wide48-avx2-publish-law : Bool
+wide48-avx2-publish-law =
+  wide-publishable? NativeAVX2 (WideArithmetic I64x4 PackedAdd wide48-left wide48-right) wide48-dest and
+  not (wide-publishable? NativeAVX (WideArithmetic I64x4 PackedAdd wide48-left wide48-right) wide48-dest)
+
+wide48-bounded-permute-law : Bool
+wide48-bounded-permute-law = wide-instruction-admitted? (WideQwordPermute wide48-left 255) and
+  not (wide-instruction-admitted? (WideQwordPermute wide48-left 256))
+
+wide48-source : TypedCFGFunction
+wide48-source = CFGDefinition "main" [] [wide48-type]
+  [CFGBlock []
+    [CFGValue (ScalarBits wide48-type 11),CFGValue (ScalarBits wide48-type 31),
+     CFGValue (WideBinary I64x4 PackedAdd (FPLocal 0) (FPLocal 1)),CFGWriteCell 0 (FPLocal 2)]
+    (CFGJump (CFGEdge 1 [FPLocal 2])),
+   CFGBlock [wide48-type] [CFGReadCell 0,CFGValue (WideReduceAdd I64x4 (FPLocal 0))]
+    (CFGReturn (FPLocal 1))]
+  ScalarI64
+
+wide48-image? : FPFeature → Bool
+wide48-image? feature =
+  compile-cfg-executable feature "main" [wide48-source]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable feature "main" [wide48-source] (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+wide48-split-image-law : Bool
+wide48-split-image-law = wide48-image? LegacySSE2Packed
+
+wide48-avx-image-law : Bool
+wide48-avx-image-law = wide48-image? (ObservedVectorTarget wide48-avx-state)
+
+wide48-avx2-image-law : Bool
+wide48-avx2-image-law = wide48-image? (ObservedVectorTarget wide48-state)
+
+wide48-feature-off-law : Bool
+wide48-feature-off-law =
+  cfg-check-module LegacySSE2 [wide48-source]
+    | Left _ = True
+    | Right _ = False
+
+wide48-frame-law : Bool
+wide48-frame-law =
+  cfg-check-module LegacySSE2Packed [wide48-source]
+    | Right [checked] =
+        let frame = cfg-build-frame-prefix checked in
+        nat-equal? (scalar-home-stride (cfg-frame-physical frame)) 32 and
+        nat-equal? (cfg-frame-bytes frame) 256
+    | _ = False
+
+wide48-vex-c5-low-law : Bool
+wide48-vex-c5-low-law = wide48-bytes?
+  (vex-register-form Vex0F Vex66 Vex256 VexW0 92 XMM0 (VexRegister XMM1) XMM2)
+  [197,245,92,194]
+
+wide48-vex-c5-high-r-law : Bool
+wide48-vex-c5-high-r-law = wide48-bytes?
+  (vex-register-form Vex0F Vex66 Vex256 VexW0 92 XMM9 (VexRegister XMM15) XMM2)
+  [197,5,92,202]
+
+wide48-vex-c4-high-b-law : Bool
+wide48-vex-c4-high-b-law = wide48-bytes?
+  (vex-register-form Vex0F Vex66 Vex256 VexW0 92 XMM0 (VexRegister XMM1) XMM15)
+  [196,193,117,92,199]
+
+wide48-vex-c4-map38-law : Bool
+wide48-vex-c4-map38-law = wide48-bytes?
+  (vex-register-form Vex0F38 Vex66 Vex256 VexW0 55 XMM14 (VexRegister XMM12) XMM15)
+  [196,66,29,55,247]
+
+wide48-vex-c4-w1-law : Bool
+wide48-vex-c4-w1-law = wide48-bytes?
+  (vex-immediate 27 (vex-register-form Vex0F3A Vex66 Vex256 VexW1 0 XMM0 VexReserved XMM0))
+  [196,227,253,0,192,27]
+
+wide48-vex-memory-rbp-law : Bool
+wide48-vex-memory-rbp-law = wide48-bytes?
+  (vex-load256 XMM0 wide48-left)
+  [197,254,111,69,224]
+
+wide48-vex-memory-r13-law : Bool
+wide48-vex-memory-r13-law = wide48-bytes?
+  (vex-load256 XMM15 (BaseAddress R13 (pos 0)))
+  [196,65,126,111,125,0]
+
+wide48-vex-memory-rsp-law : Bool
+wide48-vex-memory-rsp-law = wide48-bytes?
+  (vex-load256 XMM8 (BaseAddress RSP (pos 128)))
+  [197,126,111,132,36,128,0,0,0]
+
+wide48-vex-memory-sib-law : Bool
+wide48-vex-memory-sib-law = wide48-bytes?
+  (vex-load256 XMM10 (BaseIndexAddress R13 R12 ScaleFour (negsuc 128)))
+  [196,1,126,111,148,165,127,255,255,255]
+
+wide48-vex-memory-rip-law : Bool
+wide48-vex-memory-rip-law = wide48-bytes?
+  (vex-load256 XMM15 (InstructionPointerAddress (pos 127)))
+  [197,126,111,61,127,0,0,0]
+
+wide48-vex-extract-high-law : Bool
+wide48-vex-extract-high-law = wide48-bytes?
+  (vex-extract128 XMM10 XMM0 1)
+  [196,195,125,25,194,1]
+
+wide48-vex-extract-reversed-fields-law : Bool
+wide48-vex-extract-reversed-fields-law = wide48-bytes?
+  (vex-extract128 XMM0 XMM15 0)
+  [196,99,125,25,248,0]
+
+wide48-vex-insert-high-law : Bool
+wide48-vex-insert-high-law = wide48-bytes?
+  (vex-insert128 XMM0 XMM0 XMM10 1)
+  [196,195,125,24,194,1]
+
+wide48-vex-shift-dest-vvvv-law : Bool
+wide48-vex-shift-dest-vvvv-law = wide48-bytes?
+  (vex-group-imm 115 6 XMM14 XMM12 63)
+  [196,193,13,115,244,63]
+
+wide48-vex-shift-255-law : Bool
+wide48-vex-shift-255-law = wide48-bytes?
+  (vex-group-imm 115 2 XMM0 XMM15 255)
+  [196,193,125,115,215,255]
+
+wide48-split-load-law : Bool
+wide48-split-load-law = wide48-bytes?
+  (encode-wide SplitSSE2 (WideLoad wide48-left))
+  [243,15,111,69,224,243,68,15,111,85,240]
+
+wide48-split-store-law : Bool
+wide48-split-store-law = wide48-bytes?
+  (encode-wide SplitSSE2 (WideStore wide48-left))
+  [243,15,127,69,224,243,68,15,127,85,240]
+
+wide48-native-load-law : Bool
+wide48-native-load-law = wide48-bytes?
+  (encode-wide NativeAVX (WideLoad wide48-left))
+  [197,254,111,69,224,196,195,125,25,194,1,197,248,119]
+
+wide48-native-store-law : Bool
+wide48-native-store-law = wide48-bytes?
+  (encode-wide NativeAVX (WideStore wide48-left))
+  [196,195,125,24,194,1,197,254,127,69,224,197,248,119]
+
+wide48-fused-copy-law : Bool
+wide48-fused-copy-law = wide48-bytes?
+  (encode-wide-assignment NativeAVX2 (WideLoad wide48-left) wide48-dest)
+  [197,254,111,69,224,197,254,127,69,160,197,248,119]
+
+wide48-fused-add-law : Bool
+wide48-fused-add-law = wide48-bytes?
+  (encode-wide-assignment NativeAVX2 (WideArithmetic I64x4 PackedAdd wide48-left wide48-right) wide48-dest)
+  [197,254,111,69,224,197,126,111,125,192,196,193,125,212,199,197,254,127,69,160,197,248,119]
+
+wide48-avx2-arithmetic-shift-law : Bool
+wide48-avx2-arithmetic-shift-law = wide48-bytes?
+  (encode-wide NativeAVX2 (WideImmediateShift PackedArithmeticRight wide48-left 63))
+  [197,254,111,69,224,196,65,5,239,255,196,98,5,55,248,197,253,115,208,63,196,193,5,115,247,1,196,193,125,235,199,196,195,125,25,194,1,197,248,119]
+
+wide48-avx2-permute-law : Bool
+wide48-avx2-permute-law = wide48-bytes?
+  (encode-wide NativeAVX2 (WideQwordPermute wide48-left 27))
+  [197,254,111,69,224,196,227,253,0,192,27,196,195,125,25,194,1,197,248,119]
+
+wide48-split-permute-law : Bool
+wide48-split-permute-law = wide48-bytes?
+  (encode-wide SplitSSE2 (WideQwordPermute wide48-left 27))
+  [243,15,111,117,224,243,15,111,125,240,243,15,111,199,102,15,115,216,8,243,68,15,111,192,243,15,111,199,102,68,15,108,192,243,15,111,198,102,15,115,216,8,243,68,15,111,200,243,15,111,198,102,68,15,108,200,243,65,15,111,192,243,69,15,111,209]
+
+wide48-avx-no-int-add-law : Bool
+wide48-avx-no-int-add-law = wide48-bytes?
+  (encode-wide NativeAVX (WideArithmetic I64x4 PackedAdd wide48-left wide48-right))
+  [243,15,111,69,224,243,68,15,111,125,192,102,65,15,212,199,243,68,15,111,192,243,15,111,69,240,243,68,15,111,125,208,102,65,15,212,199,243,68,15,111,208,243,65,15,111,192]
+
+wide48-short-stride-rejected-law : Bool
+wide48-short-stride-rejected-law =
+  not (scalar-frame-home? [wide48-type] 8 32 8)
+
+wide48-invalid-native-fallback-law : Bool
+wide48-invalid-native-fallback-law =
+  wide48-encoding-rejected? (encode-wide-native-for (WidePublishHome wide48-dest) NativeAVX
+    (WideArithmetic I64x4 PackedAdd wide48-left wide48-right)) and
+  wide48-encoding-rejected? (encode-wide-native-for WidePublishPair SplitSSE2 (WideLoad wide48-left))

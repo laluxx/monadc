@@ -1,0 +1,497 @@
+;;; Cycle 55 native canaries. These are native obligations, not claims
+;;; that the portable Python/GNU/CPU reference executes Monad.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.IR.Operation
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Driver.Globals
+
+module Compiler.Test.X64.Globals where
+
+global55-constant : GlobalDefinition
+global55-constant = GlobalObject "constant55" ScalarI64 False (GlobalBits 17)
+
+global55-counter : GlobalDefinition
+global55-counter = GlobalObject "counter55" ScalarI64 True (GlobalBits 21)
+
+global55-alias : GlobalDefinition
+global55-alias = GlobalObject "alias55" ScalarPtr False (GlobalDataPointer "counter55" 0)
+
+global55-self : GlobalDefinition
+global55-self = GlobalObject "self55" ScalarPtr True (GlobalDataPointer "self55" 0)
+
+global55-callback : GlobalDefinition
+global55-callback = GlobalObject "callback55" ScalarPtr True (GlobalFunctionPointer "callee55")
+
+global55-callee : ScalarFunction
+global55-callee = ScalarDefinition "callee55" [ScalarI64]
+  [ScalarGlobalLoad "constant55" ScalarI64, ScalarWordBinary Add (FPParameter 0) (FPLocal 0)]
+  ScalarI64 (FPLocal 1)
+
+global55-entry : ScalarFunction
+global55-entry = ScalarDefinition "main" []
+  [ScalarGlobalLoad "counter55" ScalarI64,
+   ScalarBits ScalarI64 19,
+   ScalarWordBinary Add (FPLocal 0) (FPLocal 1),
+   ScalarGlobalStore "counter55" ScalarI64 (FPLocal 2),
+   ScalarGlobalLoad "alias55" ScalarPtr,
+   ScalarPointerLoad ScalarI64 (FPLocal 4),
+   ScalarGlobalLoad "callback55" ScalarPtr,
+   ScalarIndirectCall "callee55" (FPLocal 6) [FPLocal 5]]
+  ScalarI64 (FPLocal 7)
+
+global55-definitions : List GlobalDefinition
+global55-definitions = [global55-constant,global55-counter,global55-alias,global55-self,global55-callback]
+
+global55-functions : List ScalarFunction
+global55-functions = [global55-entry,global55-callee]
+
+global55-signatures : List ScalarSignature
+global55-signatures = scalar-signatures global55-functions ++ global-signatures global55-definitions
+
+global55-context : ScalarContext
+global55-context = ScalarTypes [ScalarI64,ScalarPtr,ScalarI64] []
+
+global55-role-law : Bool
+global55-role-law =
+  scalar-find-signature "counter55" global55-signatures
+    | Nothing =
+        scalar-find-data "callee55" global55-signatures
+          | Nothing = True
+          | Just _ = False
+    | Just _ = False
+
+global55-address-law : Bool
+global55-address-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalAddress "counter55")
+    | Right ScalarPtr = True
+    | _ = False
+
+global55-load-law : Bool
+global55-load-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalLoad "counter55" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+global55-store-law : Bool
+global55-store-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalStore "counter55" ScalarI64 (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+global55-readonly-law : Bool
+global55-readonly-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalStore "constant55" ScalarI64 (FPParameter 0))
+    | Left (ScalarReadOnlyGlobal _) = True
+    | _ = False
+
+global55-width-law : Bool
+global55-width-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalLoad "counter55" ScalarF32)
+    | Left (ScalarGlobalRepresentation _ ScalarI64 ScalarF32) = True
+    | _ = False
+
+global55-store-type-law : Bool
+global55-store-type-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalStore "counter55" ScalarI64 (FPParameter 1))
+    | Left (ScalarOperandType ScalarI64 ScalarPtr) = True
+    | _ = False
+
+global55-call-object-law : Bool
+global55-call-object-law =
+  scalar-infer global55-signatures global55-context (ScalarCall "counter55" [])
+    | Left (ScalarMissingSignature _) = True
+    | _ = False
+
+global55-function-as-data-law : Bool
+global55-function-as-data-law =
+  scalar-infer global55-signatures global55-context (ScalarGlobalAddress "callee55")
+    | Left (ScalarMissingData _) = True
+    | _ = False
+
+global55-data-as-function-law : Bool
+global55-data-as-function-law =
+  scalar-infer global55-signatures global55-context (ScalarFunctionAddress "counter55")
+    | Left (ScalarMissingSignature _) = True
+    | _ = False
+
+global55-initializers-law : Bool
+global55-initializers-law =
+  global-check-initializers global55-signatures global55-definitions
+    | Right _ = True
+    | Left _ = False
+
+global55-pointer-literal-law : Bool
+global55-pointer-literal-law =
+  global-check-initializer global55-signatures (GlobalObject "ptr55" ScalarPtr True (GlobalBits 1))
+    | Left (GlobalNonNullBits _) = True
+    | _ = False
+
+global55-f32-overflow-law : Bool
+global55-f32-overflow-law =
+  global-check-initializer global55-signatures (GlobalObject "f55" ScalarF32 True (GlobalBits 4294967296))
+    | Left (GlobalInitializerOverflow _) = True
+    | _ = False
+
+global55-wrong-initializer-role-law : Bool
+global55-wrong-initializer-role-law =
+  global-check-initializer global55-signatures (GlobalObject "bad55" ScalarPtr False (GlobalFunctionPointer "counter55"))
+    | Left (GlobalMissingFunction _ _) = True
+    | _ = False
+
+global55-data-offset-law : Bool
+global55-data-offset-law =
+  global-check-initializer global55-signatures (GlobalObject "bad55" ScalarPtr True (GlobalDataPointer "constant55" 8))
+    | Left (GlobalOffsetOutOfRange _ 8) = True
+    | _ = False
+
+global55-untyped-pointer-init-law : Bool
+global55-untyped-pointer-init-law =
+  global-check-initializer global55-signatures (GlobalObject "bad55" ScalarI64 True (GlobalDataPointer "constant55" 0))
+    | Left (GlobalPointerTypeRequired _) = True
+    | _ = False
+
+global55-alignment-law : Bool
+global55-alignment-law =
+  nat-equal? (global-alignment (GlobalObject "f" ScalarF32 False (GlobalBits 0))) 4 and
+  nat-equal? (global-alignment global55-counter) 8 and
+  nat-equal? (global-alignment (GlobalObject "v" (ScalarVector256 I64x4) True (GlobalBits 0))) 32
+
+global55-load-bytes-law : Bool
+global55-load-bytes-law =
+  scalar-encode-machine (ScalarDataRead "counter55" ScalarI64)
+    | Right bytes = byte-vector=? bytes [72,141,5,0,0,0,0,72,139,0]
+    | Left _ = False
+
+global55-store-bytes-law : Bool
+global55-store-bytes-law =
+  scalar-encode-machine (ScalarDataWrite "counter55" ScalarI64 (BaseAddress RBP (negsuc 7)))
+    | Right bytes = byte-vector=? bytes [72,141,5,0,0,0,0,72,139,85,248,72,137,16]
+    | Left _ = False
+
+global55-reference-law : Bool
+global55-reference-law =
+  scalar-machine-reference 9 (ScalarDataRead "counter55" ScalarI64)
+    | [ReferenceAt 12 name PCRelative32 (negsuc 3)] = primStringEquality name "counter55"
+    | _ = False
+
+global55-effect-law : Bool
+global55-effect-law =
+  external-effects=? [ExternalGlobalReadEffect "counter55" ScalarI64,ExternalGlobalWriteEffect "counter55" ScalarI64
+      (BaseAddress RBP (negsuc 7))]
+    (external-machine-effects [ScalarDataRead "counter55" ScalarI64,ScalarDataWrite "counter55" ScalarI64 (BaseAddress RBP (negsuc 7))])
+
+global55-effect-substitution-law : Bool
+global55-effect-substitution-law =
+  not (external-effects=? [ExternalGlobalReadEffect "counter55" ScalarI64] [ExternalGlobalReadEffect "constant55" ScalarI64]) and
+  not (external-effects=? [ExternalGlobalAddressEffect "counter55"] [ExternalCodeAddressEffect "counter55"]) and
+  not (external-effects=? [ExternalGlobalReadEffect "counter55" ScalarI64] [ExternalGlobalReadEffect "counter55" ScalarPtr]) and
+  not (external-effects=? [ExternalGlobalWriteEffect "counter55" ScalarI64 (BaseAddress RBP (negsuc 7))]
+    [ExternalGlobalWriteEffect "counter55" ScalarI64 (BaseAddress RBP (negsuc 23))])
+
+global55-data-ref : ExternalRelocation
+global55-data-ref = ReferenceAt 0 "counter55" Absolute64 (pos 0)
+
+global55-object-law : Bool
+global55-object-law =
+  write-data-object "alias55" False 8 (zero-bytes 8) [global55-data-ref]
+    | Left _ = False
+    | Right object =
+        readback-data-object object
+          | Left _ = False
+          | Right checked = byte-vector=? (data-object-file checked) (data-object-file object)
+
+global55-data-symbol-law : Bool
+global55-data-symbol-law =
+  write-data-object "alias55" False 8 (zero-bytes 8) [global55-data-ref]
+    | Left _ = False
+    | Right object =
+        elf-section-header-offset (data-object-file object)
+          | Nothing = False
+          | Just shoff =
+              read-range (nat-add shoff 216) 8 (data-object-file object)
+                | Left _ = False
+                | Right offset =
+                    field-is (nat-add (read-unsigned offset) 52) 1 17 (data-object-file object)
+
+global55-readonly-section-law : Bool
+global55-readonly-section-law =
+  write-data-object "readonly55" False 4 [1,2,3,4] []
+    | Left _ = False
+    | Right object =
+        elf-section-header-offset (data-object-file object)
+          | Nothing = False
+          | Just shoff = field-is (nat-add shoff 72) 8 2 (data-object-file object)
+
+global55-writable-section-law : Bool
+global55-writable-section-law =
+  write-data-object "writable55" True 4 [1,2,3,4] []
+    | Left _ = False
+    | Right object =
+        elf-section-header-offset (data-object-file object)
+          | Nothing = False
+          | Just shoff = field-is (nat-add shoff 72) 8 3 (data-object-file object)
+
+global55-invalid-kind-law : Bool
+global55-invalid-kind-law =
+  write-data-object "alias55" False 8 (zero-bytes 8) [ReferenceAt 0 "counter55" PCRelative32 (negsuc 3)]
+    | Left _ = True
+    | Right _ = False
+
+global55-dirty-hole-law : Bool
+global55-dirty-hole-law =
+  write-data-object "alias55" True 8 [1,0,0,0,0,0,0,0] [global55-data-ref]
+    | Left _ = True
+    | Right _ = False
+
+global55-unaligned-hole-law : Bool
+global55-unaligned-hole-law =
+  write-data-object "alias55" True 8 (zero-bytes 16) [ReferenceAt 1 "counter55" Absolute64 (pos 0)]
+    | Left _ = True
+    | Right _ = False
+
+global55-duplicate-hole-law : Bool
+global55-duplicate-hole-law =
+  write-data-object "alias55" True 8 (zero-bytes 8) [global55-data-ref,global55-data-ref]
+    | Left _ = True
+    | Right _ = False
+
+global55-data-object-tampering-law : Bool
+global55-data-object-tampering-law =
+  write-data-object "alias55" True 8 (zero-bytes 8) [global55-data-ref]
+    | Left _ = False
+    | Right (DataRelocatable name writable alignment bytes refs file) =
+        patch-range 64 [9] file
+          | Left _ = False
+          | Right changed =
+              readback-data-object (DataRelocatable name writable alignment bytes refs changed)
+                | Left _ = True
+                | Right _ = False
+    | Right _ = False
+
+global55-segment-law : Bool
+global55-segment-law =
+  global-segment-plan 4097 8193 8
+    | Left _ = False
+    | Right plan =
+        nat-equal? (global-ro-offset plan) 12288 and
+        nat-equal? (global-rw-offset plan) 24576 and
+        nat-equal? (global-file-size plan) 24584
+
+global55-header-roundtrip-law : Bool
+global55-header-roundtrip-law =
+  write-global-linux-image [195] [1] [2,3]
+    | Left _ = False
+    | Right file =
+        read-global-linux-image 1 1 2 file
+          | Right (GlobalPayload [195] [1] [2,3]) = True
+          | _ = False
+
+global55-permission-law : Bool
+global55-permission-law =
+  write-global-linux-image [195] [1] [2]
+    | Left _ = False
+    | Right file =
+        field-is 68 4 5 file and field-is 124 4 4 file and field-is 180 4 6 file and field-is 236 4 6 file
+
+global55-wx-rejection-law : Bool
+global55-wx-rejection-law =
+  write-global-linux-image [195] [1] [2]
+    | Left _ = False
+    | Right file =
+        patch-range 180 [7] file
+          | Left _ = False
+          | Right malicious =
+              read-global-linux-image 1 1 1 malicious
+                | Left GlobalImagePermissions = True
+                | _ = False
+
+global55-padding-rejection-law : Bool
+global55-padding-rejection-law =
+  write-global-linux-image [195] [1] [2]
+    | Left _ = False
+    | Right file =
+        patch-range 5000 [1] file
+          | Left _ = False
+          | Right malicious =
+              read-global-linux-image 1 1 1 malicious
+                | Left GlobalImagePadding = True
+                | _ = False
+
+global55-absolute-target-law : Bool
+global55-absolute-target-law =
+  global-absolute-addend "counter" 7 (GlobalObjectAt 65536 8)
+    | Right 65543 = True
+    | _ = False
+
+global55-absolute-bounds-law : Bool
+global55-absolute-bounds-law =
+  global-absolute-addend "counter" 8 (GlobalObjectAt 65536 8)
+    | Left _ = True
+    | Right _ = False
+
+global55-function-addend-law : Bool
+global55-function-addend-law =
+  global-absolute-addend "callee" 1 (GlobalFunctionAt 4198400)
+    | Left _ = True
+    | Right _ = False
+
+global55-scalar-link-law : Bool
+global55-scalar-link-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] global55-definitions global55-functions
+    | Left _ = False
+    | Right image =
+        verify-global-scalar-executable LegacySSE2 "main" [] global55-definitions global55-functions
+          (global-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+global55-cfg-link-law : Bool
+global55-cfg-link-law =
+  compile-global-cfg-executable LegacySSE2 "main" [] global55-definitions
+    [cfg-from-scalar global55-entry,cfg-from-scalar global55-callee]
+    | Left _ = False
+    | Right _ = True
+
+global55-shadow-law : Bool
+global55-shadow-law =
+  compile-global-scalar-objects LegacySSE2 [] [GlobalObject "main" ScalarI64 False (GlobalBits 0)] global55-functions
+    | Left _ = True
+    | Right _ = False
+
+global55-unresolved-data-law : Bool
+global55-unresolved-data-law =
+  compile-global-scalar-executable LegacySSE2 "main" [ScalarDataContract "external55" ScalarI64 True]
+    [GlobalObject "alias55" ScalarPtr True (GlobalDataPointer "external55" 0)]
+    [ScalarDefinition "main" [] [ScalarBits ScalarI64 0] ScalarI64 (FPLocal 0)]
+    | Left (GlobalCompileLinkFailure _) = True
+    | _ = False
+
+global55-direct-call-role-law : Bool
+global55-direct-call-role-law =
+  write-elf64-call-object "main" [232,0,0,0,0,195] ["obj55"]
+    [ReferenceAt 1 "obj55" PLTRelative32 (negsuc 3)]
+    | Left _ = False
+    | Right code =
+        write-data-object "obj55" True 8 (zero-bytes 8) []
+          | Left _ = False
+          | Right object =
+              link-global-executable "main" [StaticObject 0 ["obj55"] code] [object]
+                | Left (GlobalCallToObject _ _) = True
+                | _ = False
+
+global55-raw-unresolved-law : Bool
+global55-raw-unresolved-law =
+  write-elf64-call-object "main" [195] [] []
+    | Left _ = False
+    | Right code =
+        write-data-object "alias55" True 8 (zero-bytes 8) [ReferenceAt 0 "absent55" Absolute64 (pos 0)]
+          | Left _ = False
+          | Right object =
+              link-global-executable "main" [StaticObject 0 [] code] [object]
+                | Left (GlobalUnresolvedSymbol _ _) = True
+                | _ = False
+
+global55-location-permissions-law : Bool
+global55-location-permissions-law =
+  compile-global-scalar-objects LegacySSE2 [] global55-definitions global55-functions
+    | Left _ = False
+    | Right (GlobalObjects codes objects) =
+        prepare-global-layout "main" codes objects
+          | Left _ = False
+          | Right layout =
+              let plan = global-layout-segments layout in
+              global-find-symbol "constant55" layout
+                | Just (GlobalObjectAt ro 8) =
+                    global-find-symbol "counter55" layout
+                      | Just (GlobalObjectAt rw 8) =
+                          nat-leq? (nat-add static-image-base (global-ro-offset plan)) ro and
+                          nat-less? ro (nat-add static-image-base (global-ro-end plan)) and
+                          nat-leq? (nat-add static-image-base (global-rw-offset plan)) rw and
+                          nat-less? rw (nat-add static-image-base (global-file-size plan))
+                      | _ = False
+                | _ = False
+
+global55-self-absolute-law : Bool
+global55-self-absolute-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] global55-definitions global55-functions
+    | Left _ = False
+    | Right image =
+        global-find-symbol "self55" (global-executable-layout image)
+          | Just (GlobalObjectAt address 8) =
+              field-is (nat-sub address static-image-base) 8 address (global-executable-bytes image)
+          | _ = False
+
+global55-code-pointer-absolute-law : Bool
+global55-code-pointer-absolute-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] global55-definitions global55-functions
+    | Left _ = False
+    | Right image =
+        global-find-symbol "callback55" (global-executable-layout image)
+          | Just (GlobalObjectAt slot 8) =
+              global-find-symbol "callee55" (global-executable-layout image)
+                | Just (GlobalFunctionAt address) =
+                    field-is (nat-sub slot static-image-base) 8 address (global-executable-bytes image)
+                | _ = False
+          | _ = False
+
+global55-linked-data-tampering-law : Bool
+global55-linked-data-tampering-law =
+  compile-global-scalar-objects LegacySSE2 [] global55-definitions global55-functions
+    | Left _ = False
+    | Right (GlobalObjects codes objects) =
+        link-global-executable "main" codes objects
+          | Left _ = False
+          | Right image =
+              global-find-symbol "alias55" (global-executable-layout image)
+                | Just (GlobalObjectAt address 8) =
+                    patch-range (nat-sub address static-image-base) (zero-bytes 8) (global-executable-bytes image)
+                      | Left _ = False
+                      | Right changed =
+                          verify-global-executable "main" codes objects changed
+                            | Left (GlobalWrongDataTarget _ _) = True
+                            | _ = False
+                | _ = False
+
+global55-linked-literal-tampering-law : Bool
+global55-linked-literal-tampering-law =
+  compile-global-scalar-objects LegacySSE2 [] global55-definitions global55-functions
+    | Left _ = False
+    | Right (GlobalObjects codes objects) =
+        link-global-executable "main" codes objects
+          | Left _ = False
+          | Right image =
+              global-find-symbol "constant55" (global-executable-layout image)
+                | Just (GlobalObjectAt address 8) =
+                    patch-range (nat-sub address static-image-base) [99] (global-executable-bytes image)
+                      | Left _ = False
+                      | Right changed =
+                          verify-global-executable "main" codes objects changed
+                            | Left GlobalOutsideDataPatchesChanged = True
+                            | _ = False
+                | _ = False

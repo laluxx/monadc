@@ -1,0 +1,182 @@
+;;; GlobalImage.mon --- sectionless fixed-address Linux ELF with W^X.
+;;; RX includes headers and text. R and RW use separate page-aligned
+;;; segments, with no executable data and no writable text. The RW lane
+;;; may end in zero-fill memory beyond EOF. All section
+;;; offsets, virtual addresses, file/memory sizes and padding are checked.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.DataObject
+
+module Compiler.Format.ELF64.GlobalImage where
+
+data GlobalSegmentPlan :: Set
+  GlobalSegmentsAt : Nat → Nat → Nat → Nat → Nat → Nat → GlobalSegmentPlan
+
+global-text-size : GlobalSegmentPlan → Nat
+global-text-size (GlobalSegmentsAt text _ _ _ _ _) = text
+
+global-ro-offset : GlobalSegmentPlan → Nat
+global-ro-offset (GlobalSegmentsAt _ at _ _ _ _) = at
+
+global-ro-size : GlobalSegmentPlan → Nat
+global-ro-size (GlobalSegmentsAt _ _ size _ _ _) = size
+
+global-rw-offset : GlobalSegmentPlan → Nat
+global-rw-offset (GlobalSegmentsAt _ _ _ at _ _) = at
+
+global-rw-size : GlobalSegmentPlan → Nat
+global-rw-size (GlobalSegmentsAt _ _ _ _ size _) = size
+
+| Distinguish file-backed bytes from the logical writable mapping.
+global-rw-memory-size : GlobalSegmentPlan → Nat
+global-rw-memory-size (GlobalSegmentsAt _ _ _ _ _ size) = size
+
+global-file-size : GlobalSegmentPlan → Nat
+global-file-size plan = nat-add (global-rw-offset plan) (global-rw-size plan)
+
+global-text-end : GlobalSegmentPlan → Nat
+global-text-end plan = nat-add static-page-size (global-text-size plan)
+
+global-ro-end : GlobalSegmentPlan → Nat
+global-ro-end plan = nat-add (global-ro-offset plan) (global-ro-size plan)
+
+data GlobalImageError :: Set
+  GlobalImageBounds : GlobalImageError
+  GlobalImageByteFailure : ByteError → GlobalImageError
+  GlobalImageHeader : GlobalImageError
+  GlobalImagePermissions : GlobalImageError
+  GlobalImagePadding : GlobalImageError
+
+data GlobalPayloads :: Set
+  GlobalPayload : ByteVector → ByteVector → ByteVector → GlobalPayloads
+
+global-segment-plan : Nat → Nat → Nat → Either GlobalImageError GlobalSegmentPlan
+global-segment-plan text ro rw = global-segment-memory-plan text ro rw rw
+
+global-segment-memory-plan : Nat → Nat → Nat → Nat → Either GlobalImageError GlobalSegmentPlan
+global-segment-memory-plan text ro rw memory
+  | not (static-text-length-valid? text) -> Left GlobalImageBounds
+  | not (nat-less? 0 ro and nat-leq? ro data-max-size) -> Left GlobalImageBounds
+  | not (nat-less? 0 memory and nat-leq? rw memory and nat-leq? memory data-max-size) -> Left GlobalImageBounds
+  | otherwise ->
+      align-offset (nat-add static-page-size text) static-page-size
+        | Left err = Left (GlobalImageByteFailure err)
+        | Right roAt =
+            align-offset (nat-add roAt ro) static-page-size
+              | Left err = Left (GlobalImageByteFailure err)
+              | Right rwAt = Right (GlobalSegmentsAt text roAt ro rwAt rw memory)
+
+global-program-header-count : Nat
+global-program-header-count = 4
+
+global-header-size : Nat
+global-header-size = 288
+
+global-linux-header : ByteVector
+global-linux-header =
+  elf-ident ++ constant-u16 2 ++ constant-u16 62 ++ constant-u32 1 ++
+    constant-u64 static-code-address ++ constant-u64 64 ++ constant-u64 0 ++
+    constant-u32 0 ++ constant-u16 64 ++ constant-u16 56 ++
+    constant-u16 global-program-header-count ++ constant-u16 0 ++ constant-u16 0 ++ constant-u16 0
+
+| Only the RW segment may have p_memsz > p_filesz. The OS supplies
+| zeros for the remainder; no file payload is synthesized for that tail.
+global-load-header : Nat → Nat → Nat → Nat → ByteVector
+global-load-header flags offset size memory =
+  let address = nat-add static-image-base offset in
+  constant-u32 1 ++ constant-u32 flags ++ constant-u64 offset ++
+    constant-u64 address ++ constant-u64 address ++
+    constant-u64 size ++ constant-u64 memory ++ constant-u64 static-page-size
+
+global-headers : GlobalSegmentPlan → ByteVector
+global-headers plan =
+  global-linux-header ++
+    global-load-header 5 0 (global-text-end plan) (global-text-end plan) ++
+    global-load-header 4 (global-ro-offset plan) (global-ro-size plan) (global-ro-size plan) ++
+    global-load-header 6 (global-rw-offset plan) (global-rw-size plan) (global-rw-memory-size plan) ++
+    static-stack-header
+
+write-global-linux-image : ByteVector → ByteVector → ByteVector → Either GlobalImageError ByteVector
+write-global-linux-image text ro rw = write-global-memory-image text ro rw (length rw)
+
+write-global-memory-image : ByteVector → ByteVector → ByteVector → Nat → Either GlobalImageError ByteVector
+write-global-memory-image text ro rw memory
+  | not (valid-octets? text and valid-octets? ro and valid-octets? rw) -> Left GlobalImageBounds
+  | otherwise ->
+      global-segment-memory-plan (length text) (length ro) (length rw) memory
+        | Left err = Left err
+        | Right plan =
+            let headers = global-headers plan in
+            if nat-equal? (length headers) global-header-size
+            then Right (headers ++ zero-bytes (nat-sub static-page-size global-header-size) ++ text ++
+              zero-bytes (nat-sub (global-ro-offset plan) (global-text-end plan)) ++ ro ++
+              zero-bytes (nat-sub (global-rw-offset plan) (global-ro-end plan)) ++ rw)
+            else Left GlobalImageHeader
+
+;;; Independent loader-visible field readback. A file with an overlapping
+;;; PT_LOAD, wrong permissions, altered section count, executable stack,
+;;; forged addresses, truncated payloads or hidden padding fails.
+
+global-file-header? : ByteVector → Bool
+global-file-header? file =
+  byte-vector=? (take-octets 16 file) elf-ident and
+  field-is 16 2 2 file and field-is 18 2 62 file and field-is 20 4 1 file and
+  field-is 24 8 static-code-address file and field-is 32 8 64 file and
+  field-is 40 8 0 file and field-is 48 4 0 file and field-is 52 2 64 file and
+  field-is 54 2 56 file and field-is 56 2 global-program-header-count file and
+  field-is 58 2 0 file and field-is 60 2 0 file and field-is 62 2 0 file
+
+global-load-fields? : Nat → Nat → Nat → Nat → Nat → ByteVector → Bool
+global-load-fields? at flags offset size memory file =
+  field-is at 4 1 file and field-is (nat-add at 4) 4 flags file and
+  field-is (nat-add at 8) 8 offset file and
+  field-is (nat-add at 16) 8 (nat-add static-image-base offset) file and
+  field-is (nat-add at 24) 8 (nat-add static-image-base offset) file and
+  field-is (nat-add at 32) 8 size file and field-is (nat-add at 40) 8 memory file and
+  field-is (nat-add at 48) 8 static-page-size file
+
+global-stack-fields? : ByteVector → Bool
+global-stack-fields? file =
+  field-is 232 4 static-gnu-stack-type file and field-is 236 4 6 file and
+  field-is 240 8 0 file and field-is 248 8 0 file and field-is 256 8 0 file and
+  field-is 264 8 0 file and field-is 272 8 0 file and field-is 280 8 16 file
+
+global-loads-valid? : GlobalSegmentPlan → ByteVector → Bool
+global-loads-valid? plan file =
+  global-load-fields? 64 5 0 (global-text-end plan) (global-text-end plan) file and
+  global-load-fields? 120 4 (global-ro-offset plan) (global-ro-size plan) (global-ro-size plan) file and
+  global-load-fields? 176 6 (global-rw-offset plan) (global-rw-size plan) (global-rw-memory-size plan) file and
+  global-stack-fields? file
+
+global-padding-valid? : GlobalSegmentPlan → ByteVector → Bool
+global-padding-valid? plan file =
+  slice-zero? global-header-size (nat-sub static-page-size global-header-size) file and
+  slice-zero? (global-text-end plan) (nat-sub (global-ro-offset plan) (global-text-end plan)) file and
+  slice-zero? (global-ro-end plan) (nat-sub (global-rw-offset plan) (global-ro-end plan)) file
+
+| Recompute the segment plan from original expected lengths, not from
+| potentially untrusted candidate header fields.
+read-global-linux-image : Nat → Nat → Nat → ByteVector → Either GlobalImageError GlobalPayloads
+read-global-linux-image text ro rw file = read-global-memory-image text ro rw rw file
+
+read-global-memory-image : Nat → Nat → Nat → Nat → ByteVector → Either GlobalImageError GlobalPayloads
+read-global-memory-image text ro rw memory file =
+  global-segment-memory-plan text ro rw memory
+    | Left err = Left err
+    | Right plan
+      | not (nat-equal? (length file) (global-file-size plan) and valid-octets? file) -> Left GlobalImageBounds
+      | not (global-file-header? file) -> Left GlobalImageHeader
+      | not (global-loads-valid? plan file) -> Left GlobalImagePermissions
+      | not (global-padding-valid? plan file) -> Left GlobalImagePadding
+      | otherwise ->
+          Right (GlobalPayload (take-octets text (drop-octets static-page-size file))
+            (take-octets ro (drop-octets (global-ro-offset plan) file))
+            (take-octets rw (drop-octets (global-rw-offset plan) file)))

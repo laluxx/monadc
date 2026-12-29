@@ -477,12 +477,15 @@ section-name-indices-correct? file =
                       | Just str =
                           read-section 5 file
                             | Nothing = False
-                            | Just shstr =
-                                nat-equal? (section-name-offset text) 1 and
-                                (nat-equal? (section-name-offset rela) 7) and
-                                (nat-equal? (section-name-offset sym) 18) and
-                                (nat-equal? (section-name-offset str) 26) and
-                                (nat-equal? (section-name-offset shstr) 34)
+                            | Just shstr = section-name-offsets? text rela sym str shstr
+
+section-name-offsets? : SectionRead → SectionRead → SectionRead → SectionRead → SectionRead → Bool
+section-name-offsets? text rela sym str shstr =
+  nat-equal? (section-name-offset text) 1 and
+  (nat-equal? (section-name-offset rela) 7) and
+  (nat-equal? (section-name-offset sym) 18) and
+  (nat-equal? (section-name-offset str) 26) and
+  (nat-equal? (section-name-offset shstr) 34)
 
 
 ;;; VII-c. All fixed ELF header fields and the null section are canonical
@@ -616,7 +619,7 @@ check-readback-sections object imports file text rela symbols strings sectionStr
   | not (section-is-bounded? strings file) -> Left (SectionDataOutsideFile 4)
   | not (section-is-bounded? sectionStrings file) -> Left (SectionDataOutsideFile 5)
   | not (section-names-correct? sectionStrings file) -> Left (IncorrectSectionType 5)
-  | not (section-name-indices-correct? file) -> Left (IncorrectSectionType 5)
+  | not (section-name-offsets? text rela symbols strings sectionStrings) -> Left (IncorrectSectionType 5)
   | not (section-ends-before? text rela) -> Left (IncorrectSectionOrdering 1)
   | not (section-ends-before? rela symbols) -> Left (IncorrectSectionOrdering 2)
   | not (section-ends-before? symbols strings) -> Left (IncorrectSectionOrdering 3)

@@ -1,0 +1,549 @@
+;;; GlobalLink.mon --- mixed code/data static image linker.
+;;; Code objects remain the previous six-section canonical protocol.
+;;; Data objects independently encode STT_OBJECT providers. PC32 may
+;;; reference either role; PLT32 may reference functions only. Absolute64
+;;; data holes are resolved to virtual addresses, not text-relative offsets.
+;;; A bounded nonnegative data offset must remain within its provider.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GOT
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.TLSImage
+
+module Compiler.Format.ELF64.GlobalLink where
+
+data GlobalLinkError :: Set
+  GlobalCodeFailure : StaticLinkError → GlobalLinkError
+  GlobalGOTFailure : GOTError → GlobalLinkError
+  GlobalDataFailure : DataObjectError → GlobalLinkError
+  GlobalEnvelopeFailure : GlobalImageError → GlobalLinkError
+  GlobalLinkByteFailure : ByteError → GlobalLinkError
+  GlobalDuplicateSymbol : String → GlobalLinkError
+  GlobalTooManyProviders : Nat → GlobalLinkError
+  GlobalUnsupportedTLS : String → GlobalLinkError
+  GlobalEmptyDataInventory : GlobalLinkError
+  GlobalUnresolvedSymbol : String → String → GlobalLinkError
+  GlobalCallToObject : String → String → GlobalLinkError
+  GlobalBadAbsoluteTarget : String → Nat → GlobalLinkError
+  GlobalDataTooLarge : Nat → GlobalLinkError
+  GlobalWrongCodeTarget : String → Nat → GlobalLinkError
+  GlobalWrongDataTarget : String → Nat → GlobalLinkError
+  GlobalOutsideDataPatchesChanged : GlobalLinkError
+  GlobalInvalidLane : GlobalLinkError
+
+data DataPlacement :: Set
+  GlobalDataAt : DataELF → Nat → DataPlacement
+
+data DataLane :: Set
+  GlobalLane : List DataPlacement → ByteVector → Nat → DataLane
+
+data GlobalLinkLayout :: Set
+  GlobalPlaced : StaticLayout → DataLane → DataLane → GlobalSegmentPlan → GlobalLinkLayout
+  GlobalTLSPlaced : StaticLayout → DataLane → DataLane → TLSImagePlan → GlobalLinkLayout
+
+data GlobalExecutable :: Set
+  LinkedGlobalImage : String → GlobalLinkLayout → ByteVector → GlobalExecutable
+
+global-executable-bytes : GlobalExecutable → ByteVector
+global-executable-bytes (LinkedGlobalImage _ _ bytes) = bytes
+
+global-executable-layout : GlobalExecutable → GlobalLinkLayout
+global-executable-layout (LinkedGlobalImage _ layout _) = layout
+
+global-code-layout : GlobalLinkLayout → StaticLayout
+global-code-layout (GlobalPlaced code _ _ _) = code
+global-code-layout (GlobalTLSPlaced code _ _ _) = code
+
+global-ro-lane : GlobalLinkLayout → DataLane
+global-ro-lane (GlobalPlaced _ ro _ _) = ro
+global-ro-lane (GlobalTLSPlaced _ ro _ _) = ro
+
+global-rw-lane : GlobalLinkLayout → DataLane
+global-rw-lane (GlobalPlaced _ _ rw _) = rw
+global-rw-lane (GlobalTLSPlaced _ _ rw _) = rw
+
+global-layout-segments : GlobalLinkLayout → GlobalSegmentPlan
+global-layout-segments (GlobalPlaced _ _ _ plan) = plan
+global-layout-segments (GlobalTLSPlaced _ _ _ image) = tls-image-segments image
+
+global-tls-image-plan : GlobalLinkLayout → Maybe TLSImagePlan
+global-tls-image-plan (GlobalPlaced _ _ _ _) = Nothing
+global-tls-image-plan (GlobalTLSPlaced _ _ _ image) = Just image
+
+global-lane-units : DataLane → List DataPlacement
+global-lane-units (GlobalLane units _ _) = units
+
+global-lane-original : DataLane → ByteVector
+global-lane-original (GlobalLane _ bytes _) = bytes
+
+global-lane-memory-size : DataLane → Nat
+global-lane-memory-size (GlobalLane _ _ size) = size
+
+global-data-names : List DataELF → List String
+global-data-names [] = []
+global-data-names (object ∷ rest) = data-object-name object ∷ global-data-names rest
+
+global-check-objects : List DataELF → Either GlobalLinkError ()
+global-check-objects [] = Right ()
+global-check-objects (object ∷ rest) =
+  readback-data-object object
+    | Left err = Left (GlobalDataFailure err)
+    | Right _ = global-check-objects rest
+
+global-check-code-roles : String → List StaticInput → List ExternalRelocation → Either GlobalLinkError ()
+global-check-code-roles _ _ [] = Right ()
+global-check-code-roles owner codes (ReferenceAt _ target PLTRelative32 _ ∷ rest) =
+  static-find-input target codes
+    | Nothing = Left (GlobalCallToObject owner target)
+    | Just _ = global-check-code-roles owner codes rest
+global-check-code-roles _ _ (ReferenceAt _ target TLSLocalOffset32 _ ∷ _) = Left (GlobalUnsupportedTLS target)
+global-check-code-roles _ _ (ReferenceAt _ target TLSInitialExec32 _ ∷ _) = Left (GlobalUnsupportedTLS target)
+global-check-code-roles _ _ (ReferenceAt _ target TLSGeneralDynamic32 _ ∷ _) = Left (GlobalUnsupportedTLS target)
+global-check-code-roles owner codes (_ ∷ rest) = global-check-code-roles owner codes rest
+
+global-check-all-code-roles : List StaticInput → List StaticInput → Either GlobalLinkError ()
+global-check-all-code-roles _ [] = Right ()
+global-check-all-code-roles codes (input ∷ rest) =
+  global-check-code-roles (static-input-name input) codes (static-input-references input)
+    | Left err = Left err
+    | Right _ = global-check-all-code-roles codes rest
+
+global-select-data : Bool → List DataELF → List DataELF
+global-select-data _ [] = []
+global-select-data True (object ∷ rest)
+  | data-object-writable? object -> object ∷ global-select-data True rest
+  | otherwise -> global-select-data True rest
+global-select-data False (object ∷ rest)
+  | data-object-writable? object -> global-select-data False rest
+  | otherwise -> object ∷ global-select-data False rest
+
+| Each lane begins at a page boundary. Individual placements satisfy the
+| declared power-of-two alignment and keep zero-filled inter-object gaps.
+global-place-data : List DataELF → ByteVector → Either GlobalLinkError DataLane
+global-place-data [] bytes = Right (GlobalLane [] bytes (length bytes))
+global-place-data (object ∷ rest) bytes
+  | data-object-zero? object -> Left GlobalInvalidLane
+  | otherwise ->
+      align-offset (length bytes) (data-object-alignment object)
+        | Left err = Left (GlobalLinkByteFailure err)
+        | Right at =
+            let end = nat-add at (data-object-size object) in
+            if nat-less? data-max-size end
+            then Left (GlobalDataTooLarge end)
+            else global-place-data-at object rest bytes at
+
+global-place-data-at : DataELF → List DataELF → ByteVector → Nat → Either GlobalLinkError DataLane
+global-place-data-at object rest bytes at =
+  global-place-data rest
+    (bytes ++ zero-bytes (nat-sub at (length bytes)) ++ data-object-content object)
+    | Left err = Left err
+    | Right (GlobalLane units content memory) = Right (GlobalLane (GlobalDataAt object at ∷ units) content memory)
+
+global-bool=? : Bool → Bool → Bool
+global-bool=? True True = True
+global-bool=? False False = True
+global-bool=? _ _ = False
+
+global-select-zero : Bool → List DataELF → List DataELF
+global-select-zero _ [] = []
+global-select-zero zero (object ∷ rest)
+  | global-bool=? zero (data-object-zero? object) -> object ∷ global-select-zero zero rest
+  | otherwise -> global-select-zero zero rest
+
+| Place zero-only storage after all initialized data. Alignment gaps in
+| this suffix are logical memory holes, never appended to the file.
+global-place-zero : List DataELF → Nat → Either GlobalLinkError (List DataPlacement)
+global-place-zero [] _ = Right []
+global-place-zero (object ∷ rest) cursor
+  | not (data-object-zero? object and data-object-writable? object) -> Left GlobalInvalidLane
+  | otherwise ->
+      align-offset cursor (data-object-alignment object)
+        | Left err = Left (GlobalLinkByteFailure err)
+        | Right at =
+            let end = nat-add at (data-object-size object) in
+            if nat-less? data-max-size end
+            then Left (GlobalDataTooLarge end)
+            else global-place-zero rest end
+              | Left err = Left err
+              | Right units = Right (GlobalDataAt object at ∷ units)
+
+global-placement-end : Nat → List DataPlacement → Nat
+global-placement-end cursor [] = cursor
+global-placement-end _ (GlobalDataAt object at ∷ rest) =
+  global-placement-end (nat-add at (data-object-size object)) rest
+
+global-append-zero : DataLane → List DataELF → Either GlobalLinkError DataLane
+global-append-zero (GlobalLane units bytes size) zeros =
+  global-place-zero zeros size
+    | Left err = Left err
+    | Right placed = Right (GlobalLane (units ++ placed) bytes (global-placement-end size placed))
+
+global-inert-lane : DataLane → DataLane
+global-inert-lane (GlobalLane [] [] Z) = GlobalLane [] [0] 1
+global-inert-lane lane = lane
+
+;;; Independent placement audit derives addresses and alignment gaps
+;;; from the original sequence. Initialized objects precede every BSS
+;;; object; only file-backed gaps must appear as actual zero bytes.
+global-lane-replay? : Bool → List DataPlacement → ByteVector → Nat → Nat → Nat → Bool → Bool
+global-lane-replay? _ [] bytes fileEnd cursor memory _ =
+  nat-equal? fileEnd (length bytes) and nat-equal? cursor memory
+global-lane-replay? writable (GlobalDataAt object at ∷ rest) bytes fileEnd cursor memory zeroSeen =
+  align-offset cursor (data-object-alignment object)
+    | Left _ = False
+    | Right expected ->
+        let end = nat-add at (data-object-size object) in
+        nat-equal? at expected and global-bool=? writable (data-object-writable? object) and
+          nat-less? 0 (data-object-size object) and nat-leq? end memory and
+          global-lane-replay-object? writable object at end rest bytes fileEnd cursor memory zeroSeen
+
+global-lane-replay-object? : Bool → DataELF → Nat → Nat → List DataPlacement → ByteVector → Nat → Nat → Nat → Bool → Bool
+global-lane-replay-object? writable object at end rest bytes fileEnd cursor memory zeroSeen
+  | data-object-zero? object ->
+      writable and nat-equal? (length (data-object-content object)) 0 and
+        nat-leq? (length bytes) at and
+        global-lane-replay? writable rest bytes fileEnd end memory True
+  | zeroSeen -> False
+  | otherwise ->
+      nat-equal? fileEnd cursor and nat-leq? end (length bytes) and
+        slice-zero? cursor (nat-sub at cursor) bytes and
+        byte-vector=? (take-octets (data-object-size object) (drop-octets at bytes)) (data-object-content object) and
+        global-lane-replay? writable rest bytes end end memory False
+
+global-lane-audit? : Bool → DataLane → Bool
+global-lane-audit? _ (GlobalLane [] [0] 1) = True
+global-lane-audit? writable (GlobalLane units bytes memory) =
+  nat-less? 0 memory and nat-leq? memory data-max-size and
+    global-lane-replay? writable units bytes 0 0 memory False
+
+global-finish-lanes : StaticLayout → DataLane → DataLane → Either GlobalLinkError GlobalLinkLayout
+global-finish-lanes code ro rw
+  | not (global-lane-audit? False ro and global-lane-audit? True rw) -> Left GlobalInvalidLane
+  | otherwise ->
+      global-segment-memory-plan (length (static-layout-original code))
+        (length (global-lane-original ro)) (length (global-lane-original rw)) (global-lane-memory-size rw)
+        | Left err = Left (GlobalEnvelopeFailure err)
+        | Right plan = Right (GlobalPlaced code ro rw plan)
+
+global-place-lanes : StaticLayout → List DataELF → Either GlobalLinkError GlobalLinkLayout
+global-place-lanes code objects =
+  global-place-data (global-select-data False objects) []
+    | Left err = Left err
+    | Right ro =
+        let writable = global-select-data True objects in
+        global-place-data (global-select-zero False writable) []
+          | Left err = Left err
+          | Right initialized =
+              global-append-zero initialized (global-select-zero True writable)
+                | Left err = Left err
+                | Right rw = global-finish-lanes code (global-inert-lane ro) (global-inert-lane rw)
+
+global-check-data-references : String → List String → List ExternalRelocation → Either GlobalLinkError ()
+global-check-data-references _ _ [] = Right ()
+global-check-data-references owner names (ReferenceAt _ target _ _ ∷ rest) =
+  if string-member? target names
+  then global-check-data-references owner names rest
+  else Left (GlobalUnresolvedSymbol owner target)
+
+global-check-data-targets : List String → List DataELF → Either GlobalLinkError ()
+global-check-data-targets _ [] = Right ()
+global-check-data-targets names (object ∷ rest) =
+  global-check-data-references (data-object-name object) names (data-object-references object)
+    | Left err = Left err
+    | Right _ = global-check-data-targets names rest
+
+global-place-with-got : List StaticInput → List DataELF → List String →
+                        Either GlobalLinkError GlobalLinkLayout
+global-place-with-got codes objects names =
+  global-check-data-targets names objects
+    | Left err = Left err
+    | Right _ =
+        got-build codes names got-no-offset
+          | Left err = Left (GlobalGOTFailure err)
+          | Right slots =
+              static-place-many codes static-startup
+                | Left err = Left (GlobalCodeFailure err)
+                | Right code = global-place-lanes code (objects ++ slots)
+
+global-prepare-checked : String → List StaticInput → List DataELF → List String →
+                         Either GlobalLinkError GlobalLinkLayout
+global-prepare-checked entry codes objects names =
+  check-static-entry entry codes
+    | Left err = Left (GlobalCodeFailure err)
+    | Right _ =
+        check-static-objects names codes
+          | Left err = Left (GlobalCodeFailure err)
+          | Right _ =
+              global-check-all-code-roles codes codes
+                | Left err = Left err
+                | Right _ =
+                    global-check-objects objects
+                      | Left err = Left err
+                      | Right _ = global-place-with-got codes objects names
+
+global-has-tls-data? : List DataELF → Bool
+global-has-tls-data? [] = False
+global-has-tls-data? (object ∷ rest) = data-object-tls? object or global-has-tls-data? rest
+
+prepare-global-layout : String → List StaticInput → List DataELF → Either GlobalLinkError GlobalLinkLayout
+prepare-global-layout entry codes objects
+  | static-has-tls? codes or global-has-tls-data? objects -> Left (GlobalUnsupportedTLS entry)
+  | nat-equal? (length objects) 0 and not (static-has-got? codes) -> Left GlobalEmptyDataInventory
+  | nat-less? static-max-objects (nat-add (length codes) (length objects)) ->
+      Left (GlobalTooManyProviders (nat-add (length codes) (length objects)))
+  | otherwise ->
+      let names = static-input-names codes ++ global-data-names objects in
+      first-duplicate-string names
+        | Just duplicate = Left (GlobalDuplicateSymbol duplicate)
+        | Nothing = global-prepare-checked entry codes objects names
+
+;;; Symbol resolution keeps virtual addresses distinct from local file and
+;;; text coordinates. Absolute relocation checks are independent of PC32.
+
+data GlobalSymbolLocation :: Set
+  GlobalFunctionAt : Nat → GlobalSymbolLocation
+  GlobalObjectAt : Nat → Nat → GlobalSymbolLocation
+
+global-symbol-address : GlobalSymbolLocation → Nat
+global-symbol-address (GlobalFunctionAt address) = address
+global-symbol-address (GlobalObjectAt address _) = address
+
+global-find-lane : String → Nat → List DataPlacement → Maybe GlobalSymbolLocation
+global-find-lane _ _ [] = Nothing
+global-find-lane name base (GlobalDataAt object at ∷ rest)
+  | name-equal? name (data-object-name object) ->
+      Just (GlobalObjectAt (nat-add base at) (data-object-size object))
+  | otherwise -> global-find-lane name base rest
+
+global-find-symbol : String → GlobalLinkLayout → Maybe GlobalSymbolLocation
+global-find-symbol name layout =
+  let code = global-code-layout layout in
+  let ro = global-ro-lane layout in
+  let rw = global-rw-lane layout in
+  let plan = global-layout-segments layout in
+  static-find-offset name (static-layout-units code)
+    | Just offset = Just (GlobalFunctionAt (nat-add static-code-address offset))
+    | Nothing =
+        global-find-lane name (nat-add static-image-base (global-ro-offset plan)) (global-lane-units ro)
+          | Just found = Just found
+          | Nothing =
+              global-find-lane name (nat-add static-image-base (global-rw-offset plan)) (global-lane-units rw)
+
+global-absolute-addend : String → Nat → GlobalSymbolLocation → Either GlobalLinkError Nat
+global-absolute-addend name addend (GlobalFunctionAt address)
+  | nat-equal? addend 0 -> Right address
+  | otherwise -> Left (GlobalBadAbsoluteTarget name addend)
+global-absolute-addend name addend (GlobalObjectAt address size)
+  | nat-less? addend size -> Right (nat-add address addend)
+  | otherwise -> Left (GlobalBadAbsoluteTarget name addend)
+
+global-absolute-value : GlobalLinkLayout → String → ExternalRelocation → Either GlobalLinkError Nat
+global-absolute-value layout owner (ReferenceAt at target Absolute64 (pos addend)) =
+  global-find-symbol target layout
+    | Nothing = Left (GlobalUnresolvedSymbol owner target)
+    | Just found = global-absolute-addend target addend found
+global-absolute-value _ owner ref = Left (GlobalBadAbsoluteTarget owner (relocation-site ref))
+
+global-got-target : GlobalLinkLayout → String → GOTRequest → Either GlobalLinkError Nat
+global-got-target layout owner request =
+  global-find-symbol (got-name request) layout
+    | Just (GlobalObjectAt address 8) = Right (nat-sub address static-code-address)
+    | _ = Left (GlobalUnresolvedSymbol owner (got-name request))
+
+global-code-target : GlobalLinkLayout → String → String → RelocationKind → Either GlobalLinkError Nat
+global-code-target _ _ name TLSLocalOffset32 = Left (GlobalUnsupportedTLS name)
+global-code-target _ _ name TLSGeneralDynamic32 = Left (GlobalUnsupportedTLS name)
+global-code-target layout owner name GOTRelative32 = global-got-target layout owner (GOTAddressCell name)
+global-code-target layout owner name TLSInitialExec32 = global-got-target layout owner (GOTThreadCell name)
+global-code-target layout owner name kind =
+  global-find-symbol name layout
+    | Nothing = Left (GlobalUnresolvedSymbol owner name)
+    | Just (GlobalObjectAt address _)
+      | nat-equal? (relocation-code kind) 2 -> Right (nat-sub address static-code-address)
+      | otherwise -> Left (GlobalCallToObject owner name)
+    | Just (GlobalFunctionAt address) = Right (nat-sub address static-code-address)
+
+global-patch-code-sites : GlobalLinkLayout → StaticPlacement → List ExternalRelocation →
+                          ByteVector → Either GlobalLinkError ByteVector
+global-patch-code-sites _ _ [] bytes = Right bytes
+global-patch-code-sites _ _ (ReferenceAt _ name TLSLocalOffset32 _ ∷ _) _ = Left (GlobalUnsupportedTLS name)
+global-patch-code-sites layout unit (ReferenceAt at name kind _ ∷ rest) bytes =
+  global-code-target layout (static-placement-name unit) name kind
+    | Left err = Left err
+    | Right destination =
+        static-patch-call name (nat-add (static-placement-offset unit) at) destination bytes
+          | Left err = Left (GlobalCodeFailure err)
+          | Right patched = global-patch-code-sites layout unit rest patched
+
+global-patch-code : GlobalLinkLayout → List StaticPlacement → ByteVector → Either GlobalLinkError ByteVector
+global-patch-code _ [] bytes = Right bytes
+global-patch-code layout (unit ∷ rest) bytes =
+  global-patch-code-sites layout unit (static-input-references (static-placement-input unit)) bytes
+    | Left err = Left err
+    | Right patched = global-patch-code layout rest patched
+
+global-link-code : String → GlobalLinkLayout → Either GlobalLinkError ByteVector
+global-link-code entry layout =
+  let code = global-code-layout layout in
+  global-patch-code layout (static-layout-units code) (static-layout-original code)
+    | Left err = Left err
+    | Right patched =
+        static-find-offset entry (static-layout-units code)
+          | Nothing = Left (GlobalUnresolvedSymbol entry entry)
+          | Just at =
+              static-patch-call entry 1 at patched
+                | Left err = Left (GlobalCodeFailure err)
+                | Right linked = Right linked
+
+global-patch-data-sites : GlobalLinkLayout → String → Nat → List ExternalRelocation →
+                          ByteVector → Either GlobalLinkError ByteVector
+global-patch-data-sites _ _ _ [] bytes = Right bytes
+global-patch-data-sites layout owner base (ref ∷ rest) bytes =
+  global-absolute-value layout owner ref
+    | Left err = Left err
+    | Right address =
+        u64 address
+          | Left err = Left (GlobalLinkByteFailure err)
+          | Right field =
+              patch-range (nat-add base (relocation-site ref)) field bytes
+                | Left err = Left (GlobalLinkByteFailure err)
+                | Right patched = global-patch-data-sites layout owner base rest patched
+
+global-patch-data : GlobalLinkLayout → List DataPlacement → ByteVector → Either GlobalLinkError ByteVector
+global-patch-data _ [] bytes = Right bytes
+global-patch-data layout (GlobalDataAt object at ∷ rest) bytes =
+  global-patch-data-sites layout (data-object-name object) at (data-object-references object) bytes
+    | Left err = Left err
+    | Right patched = global-patch-data layout rest patched
+
+global-link-lane : GlobalLinkLayout → DataLane → Either GlobalLinkError ByteVector
+global-link-lane layout (GlobalLane units original _) = global-patch-data layout units original
+
+;;; Readback computes virtual and relative destinations independently of
+;;; encoding. Every masked byte outside an authorized field must match
+;;; the canonical original text/data lanes, including alignment padding.
+
+global-check-code-sites : GlobalLinkLayout → StaticPlacement → List ExternalRelocation →
+                          ByteVector → Either GlobalLinkError ()
+global-check-code-sites _ _ [] _ = Right ()
+global-check-code-sites _ _ (ReferenceAt _ name TLSLocalOffset32 _ ∷ _) _ = Left (GlobalUnsupportedTLS name)
+global-check-code-sites layout unit (ReferenceAt at name kind _ ∷ rest) bytes =
+  global-code-target layout (static-placement-name unit) name kind
+    | Left err = Left err
+    | Right target
+      | static-read-symbol? (nat-add (static-placement-offset unit) at) target kind bytes ->
+          global-check-code-sites layout unit rest bytes
+      | otherwise -> Left (GlobalWrongCodeTarget (static-placement-name unit) at)
+
+global-check-code-units : GlobalLinkLayout → List StaticPlacement → ByteVector → Either GlobalLinkError ()
+global-check-code-units _ [] _ = Right ()
+global-check-code-units layout (unit ∷ rest) bytes =
+  global-check-code-sites layout unit (static-input-references (static-placement-input unit)) bytes
+    | Left err = Left err
+    | Right _ = global-check-code-units layout rest bytes
+
+global-check-code : String → GlobalLinkLayout → ByteVector → Either GlobalLinkError ()
+global-check-code entry layout text =
+  let code = global-code-layout layout in
+  let units = static-layout-units code in
+  static-find-offset entry units
+    | Nothing = Left (GlobalUnresolvedSymbol entry entry)
+    | Just target
+      | not (static-read-call? 1 target text) -> Left (GlobalWrongCodeTarget entry 1)
+      | otherwise ->
+          global-check-code-units layout units text
+            | Left err = Left err
+            | Right _
+              | static-unchanged-outside-calls? code text -> Right ()
+              | otherwise -> Left (GlobalCodeFailure StaticOutsidePatchesChanged)
+
+global-check-mask-data-sites : GlobalLinkLayout → String → Nat → List ExternalRelocation →
+                               ByteVector → Either GlobalLinkError ByteVector
+global-check-mask-data-sites _ _ _ [] bytes = Right bytes
+global-check-mask-data-sites layout owner base (ref ∷ rest) bytes =
+  global-absolute-value layout owner ref
+    | Left err = Left err
+    | Right target =
+        let at = nat-add base (relocation-site ref) in
+        if field-is at 8 target bytes
+        then global-mask-data-site layout owner base rest at bytes
+        else Left (GlobalWrongDataTarget owner at)
+
+global-mask-data-site : GlobalLinkLayout → String → Nat → List ExternalRelocation → Nat →
+                         ByteVector → Either GlobalLinkError ByteVector
+global-mask-data-site layout owner base rest at bytes =
+  patch-range at (zero-bytes 8) bytes
+    | Left err = Left (GlobalLinkByteFailure err)
+    | Right masked = global-check-mask-data-sites layout owner base rest masked
+
+global-check-mask-data : GlobalLinkLayout → List DataPlacement → ByteVector → Either GlobalLinkError ByteVector
+global-check-mask-data _ [] bytes = Right bytes
+global-check-mask-data layout (GlobalDataAt object at ∷ rest) bytes =
+  global-check-mask-data-sites layout (data-object-name object) at (data-object-references object) bytes
+    | Left err = Left err
+    | Right masked = global-check-mask-data layout rest masked
+
+global-check-lane : GlobalLinkLayout → DataLane → ByteVector → Either GlobalLinkError ()
+global-check-lane layout (GlobalLane units original _) bytes =
+  global-check-mask-data layout units bytes
+    | Left err = Left err
+    | Right masked
+      | byte-vector=? masked original -> Right ()
+      | otherwise -> Left GlobalOutsideDataPatchesChanged
+
+global-check-payloads : String → GlobalLinkLayout → GlobalPayloads → Either GlobalLinkError ()
+global-check-payloads entry layout (GlobalPayload text ro rw) =
+  global-check-code entry layout text
+    | Left err = Left err
+    | Right _ =
+        global-check-lane layout (global-ro-lane layout) ro
+          | Left err = Left err
+          | Right _ = global-check-lane layout (global-rw-lane layout) rw
+
+verify-global-executable : String → List StaticInput → List DataELF → ByteVector → Either GlobalLinkError ()
+verify-global-executable entry codes objects file =
+  prepare-global-layout entry codes objects
+    | Left err = Left err
+    | Right layout =
+        let plan = global-layout-segments layout in
+        read-global-memory-image (global-text-size plan) (global-ro-size plan) (global-rw-size plan) (global-rw-memory-size plan) file
+          | Left err = Left (GlobalEnvelopeFailure err)
+          | Right payloads = global-check-payloads entry layout payloads
+
+global-write-linked : String → List StaticInput → List DataELF → GlobalLinkLayout →
+                      ByteVector → ByteVector → ByteVector → Either GlobalLinkError GlobalExecutable
+global-write-linked entry codes objects layout text ro rw =
+  write-global-memory-image text ro rw (global-rw-memory-size (global-layout-segments layout))
+    | Left err = Left (GlobalEnvelopeFailure err)
+    | Right file =
+        verify-global-executable entry codes objects file
+          | Left err = Left err
+          | Right _ = Right (LinkedGlobalImage entry layout file)
+
+link-global-executable : String → List StaticInput → List DataELF → Either GlobalLinkError GlobalExecutable
+link-global-executable entry codes objects =
+  prepare-global-layout entry codes objects
+    | Left err = Left err
+    | Right layout =
+        global-link-code entry layout
+          | Left err = Left err
+          | Right text =
+              global-link-lane layout (global-ro-lane layout)
+                | Left err = Left err
+                | Right ro =
+                    global-link-lane layout (global-rw-lane layout)
+                      | Left err = Left err
+                      | Right rw = global-write-linked entry codes objects layout text ro rw

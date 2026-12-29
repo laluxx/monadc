@@ -1,0 +1,260 @@
+;;; Cycle 58 native type and encoding obligations. The separately executed
+;;; C/CPU oracle does not discharge these laws.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.IR.Aggregates
+import Compiler.IR.Vector128
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.AggregateABI
+import Compiler.Target.X64.AggregateBridge
+import Compiler.Target.X64.VariadicABI
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Format.ELF64.Write
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Driver.Aggregates
+
+module Compiler.Test.X64.AggregateVariadicABI where
+
+av58-i : AggregateValue
+av58-i = AggregateScalar ScalarI64
+
+av58-f : AggregateValue
+av58-f = AggregateScalar ScalarF64
+
+av58-f32 : AggregateValue
+av58-f32 = AggregateScalar ScalarF32
+
+av58-id : AggregateValue
+av58-id = AggregateRecord [ScalarI64,ScalarF64]
+
+av58-di : AggregateValue
+av58-di = AggregateRecord [ScalarF64,ScalarI64]
+
+av58-f3 : AggregateValue
+av58-f3 = AggregateRecord [ScalarF32,ScalarF32,ScalarF32]
+
+av58-big : AggregateValue
+av58-big = AggregateRecord [ScalarI64,ScalarF64,ScalarPtr]
+
+av58-foreign : AggregateSignature
+av58-foreign = AggregateVariadicPrototype "foreign58" [AggregateScalar ScalarPtr] av58-i
+
+av58-promotion-law : Bool
+av58-promotion-law =
+  aggregate-values=? (aggregate-promote-tail [av58-f32,av58-id,av58-f3,av58-i])
+    [av58-f,av58-id,av58-f3,av58-i]
+
+av58-count-law : Bool
+av58-count-law =
+  let shape = aggregate-promoted-shape av58-foreign [av58-id,av58-f3,av58-f32,av58-big] in
+  let plan = aggregate-plan shape in
+  aggregate-plan-audit? shape plan and nat-equal? (aggregate-used-sse (aggregate-locations plan)) 4 and
+    nat-equal? (aggregate-used-gp (aggregate-locations plan)) 2 and nat-equal? (aggregate-stack-slots plan) 3
+
+av58-named-layout-law : Bool
+av58-named-layout-law =
+  let signature = AggregateVariadicPrototype "sret58" [av58-id,av58-big,av58-f3] av58-big in
+  aggregate-cursor-layout signature (aggregate-plan signature)
+    | VariadicOffsets 16 96 3 = True
+    | _ = False
+
+av58-register-cursor-law : Bool
+av58-register-cursor-law =
+  aggregate-cursor-transition av58-id (AggregateCursorOffsets 40 160 24)
+    | Just (AggregateCursorStep [CursorSavePiece 40 8,CursorSavePiece 160 8] (AggregateCursorOffsets 48 176 24)) = True
+    | _ = False
+
+av58-gp-rollback-law : Bool
+av58-gp-rollback-law =
+  aggregate-cursor-transition av58-id (AggregateCursorOffsets 48 160 24)
+    | Just (AggregateCursorStep [CursorOverflowPiece 24 8,CursorOverflowPiece 32 8]
+        (AggregateCursorOffsets 48 160 40)) = True
+    | _ = False
+
+av58-fp-rollback-law : Bool
+av58-fp-rollback-law =
+  aggregate-cursor-transition av58-di (AggregateCursorOffsets 40 176 24)
+    | Just (AggregateCursorStep [CursorOverflowPiece 24 8,CursorOverflowPiece 32 8]
+        (AggregateCursorOffsets 40 176 40)) = True
+    | _ = False
+
+av58-short-chunk-law : Bool
+av58-short-chunk-law =
+  aggregate-cursor-transition av58-f3 (AggregateCursorOffsets 48 144 0)
+    | Just (AggregateCursorStep [CursorSavePiece 144 8,CursorSavePiece 160 4]
+        (AggregateCursorOffsets 48 176 0)) = True
+    | _ = False
+
+av58-memory-law : Bool
+av58-memory-law =
+  aggregate-cursor-transition av58-big (AggregateCursorOffsets 0 48 8)
+    | Just (AggregateCursorStep [CursorOverflowPiece 8 8,CursorOverflowPiece 16 8,CursorOverflowPiece 24 8]
+        (AggregateCursorOffsets 0 48 32)) = True
+    | _ = False
+
+av58-invalid-cursor-law : Bool
+av58-invalid-cursor-law =
+  aggregate-cursor-transition av58-id (AggregateCursorOffsets 1 48 0)
+    | Nothing = True
+    | _ = False
+
+av58-invalid-shape-law : Bool
+av58-invalid-shape-law =
+  bridge-encode-cursor-read av58-f
+    | Left _ = True
+    | _ = False
+
+av58-cursor-relocation-law : Bool
+av58-cursor-relocation-law =
+  bridge-encode-cursor-read av58-id
+    | Right (BridgeBytes _ Nothing) = True
+    | _ = False
+
+av58-fixed-role-law : Bool
+av58-fixed-role-law =
+  aggregate-admit [] [] [av58-foreign] [AggregateImport "wrong58" "foreign58"]
+    | Left (AggregateInvalidPrototype _) = True
+    | _ = False
+
+av58-var-role-law : Bool
+av58-var-role-law =
+  aggregate-admit [] [] [AggregatePrototype "fixed58" [] av58-i]
+    [AggregateVariadicImport "wrong58" "fixed58" [av58-id]]
+    | Left (AggregateInvalidPrototype _) = True
+    | _ = False
+
+av58-normal-contract-law : Bool
+av58-normal-contract-law =
+  aggregate-admit [] [] [av58-foreign]
+    [AggregateVariadicIndirectImport "adapter58" "foreign58" [av58-f32,av58-id]]
+    | Right [ScalarContract "adapter58" [ScalarPtr,ScalarPtr,ScalarF32,ScalarPtr] ScalarI64] = True
+    | _ = False
+
+av58-reject-plan-law : Bool
+av58-reject-plan-law =
+  bridge-encode-varimport-plan False av58-foreign [av58-id] (AggregateArguments [AggregateOnStack 0,AggregateOnStack 1] 3)
+    | Left _ = True
+    | _ = False
+
+av58-relocation-law : Bool
+av58-relocation-law =
+  bridge-encode-varimport False av58-foreign [av58-id,av58-f32]
+    | Right (BridgeBytes bytes (Just offset)) =
+        symbol-relocation-invariants? bytes [ReferenceAt offset "foreign58" PLTRelative32 (negsuc 3)]
+    | _ = False
+
+av58-indirect-law : Bool
+av58-indirect-law =
+  bridge-encode-varimport True av58-foreign [av58-id,av58-f32]
+    | Right (BridgeBytes _ Nothing) = True
+    | _ = False
+
+av58-dest : EffectiveAddress
+av58-dest = BaseAddress RBP (negsuc 7)
+
+av58-src : EffectiveAddress
+av58-src = BaseAddress RBP (negsuc 15)
+
+av58-copy-effect-law : Bool
+av58-copy-effect-law =
+  external-effects=? [ExternalVACopyEffect av58-dest av58-src] [ExternalVACopyEffect av58-dest av58-src] and
+    not (external-effects=? [ExternalVACopyEffect av58-dest av58-src] [ExternalVACopyEffect av58-src av58-dest])
+
+av58-copy-code-law : Bool
+av58-copy-code-law =
+  encode-variadic-copy av58-dest av58-src
+    | Right bytes = byte-vector=? bytes
+        [72,139,69,248,76,139,85,240,73,139,10,73,139,82,8,77,139,90,16,72,137,8,72,137,80,8,76,137,88,16]
+    | _ = False
+
+av58-copy-function : ScalarFunction
+av58-copy-function = ScalarDefinition "copy58" [ScalarPtr,ScalarPtr]
+  [ScalarVACopy (FPParameter 0) (FPParameter 1)] ScalarPtr (FPLocal 0)
+
+av58-audit? : List ScalarMachine → Bool
+av58-audit? machine =
+  audit-scalar-machine [] av58-copy-function machine
+    | Right _ = True
+    | Left _ = False
+
+av58-swap-copy : List ScalarMachine → List ScalarMachine
+av58-swap-copy [] = []
+av58-swap-copy (ScalarVACopyHomes destination source ∷ rest) = ScalarVACopyHomes source destination ∷ rest
+av58-swap-copy (head ∷ rest) = head ∷ av58-swap-copy rest
+
+av58-copy-audit-law : Bool
+av58-copy-audit-law =
+  scalar-check-function [] av58-copy-function
+    | Left _ = False
+    | Right checked =
+        scalar-lower-function [] checked
+          | Left _ = False
+          | Right machine = av58-audit? machine and not (av58-audit? (av58-swap-copy machine))
+
+av58-body : ScalarFunction
+av58-body = ScalarDefinition "body58" [ScalarPtr,ScalarPtr]
+  [ScalarCall "read58" [FPParameter 1,FPParameter 0],ScalarPointerLoad ScalarI64 (FPLocal 0)] ScalarI64 (FPLocal 1)
+
+av58-main : ScalarFunction
+av58-main = ScalarDefinition "main" []
+  [ScalarGlobalAddress "scratch58",ScalarGlobalAddress "input58",ScalarCall "adapt58" [FPLocal 0,FPLocal 1]]
+  ScalarI64 (FPLocal 2)
+
+av58-globals : List GlobalDefinition
+av58-globals = [GlobalObject "scratch58" (ScalarVector128 I64x2) True (GlobalBits 0),
+  GlobalObject "input58" (ScalarVector128 I64x2) False (GlobalBits 73)]
+
+av58-prototypes : List AggregateSignature
+av58-prototypes = [av58-foreign,AggregatePrototype "shape58" [] av58-id]
+
+av58-bridges : List AggregateBridge
+av58-bridges = [AggregateExport "foreign58" "body58",AggregateVariadicImport "adapt58" "foreign58" [av58-id],
+  AggregateCursorRead "read58" "shape58"]
+
+av58-scalar-image-law : Bool
+av58-scalar-image-law =
+  compile-aggregate-global-scalar-executable LegacySSE2 "main" [] av58-globals [av58-body,av58-main]
+    av58-prototypes av58-bridges
+    | Right _ = True
+    | _ = False
+
+av58-cfg-image-law : Bool
+av58-cfg-image-law =
+  compile-aggregate-global-cfg-executable LegacySSE2 "main" [] av58-globals
+    [cfg-from-scalar av58-body,cfg-from-scalar av58-main] av58-prototypes av58-bridges
+    | Right _ = True
+    | _ = False
+
+av58-copy-cfg : TypedCFGFunction
+av58-copy-cfg = CFGDefinition "copy58" [ScalarPtr,ScalarPtr] []
+  [CFGBlock [] [] (CFGJump (CFGEdge 1 [FPParameter 0,FPParameter 1])),
+   CFGBlock [ScalarPtr,ScalarPtr] [CFGValue (ScalarVACopy (FPParameter 2) (FPParameter 3))]
+     (CFGReturn (FPLocal 0))] ScalarPtr
+
+av58-copy-cfg-law : Bool
+av58-copy-cfg-law =
+  compile-aggregate-cfg-objects LegacySSE2 [] [av58-copy-cfg] [] []
+    | Right _ = True
+    | _ = False
+
+| 254 maximum-sized named MEMORY records may consume 2032 eightbytes,
+| even though scalar-only signatures have at most 256 source arguments.
+av58-named-stack-bound-law : Bool
+av58-named-stack-bound-law =
+  variadic-layout-valid? (VariadicOffsets 48 176 2032) and
+    not (variadic-layout-valid? (VariadicOffsets 48 176 2033))

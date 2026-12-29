@@ -1,0 +1,191 @@
+;;; Cycle 70 -- represented exact arithmetic, feature selection and admission.
+;;; Native law obligations; the independent reference campaign does not
+;;; discharge these.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ConstantDiv
+import Compiler.IR.QwordVector
+import Compiler.IR.ScalarFP
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.QwordVector
+import Compiler.Target.X64.VEX
+import Compiler.IR.ScalarFPTypes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.QwordVector where
+
+qword70-pack-law : Bool
+qword70-pack-law =
+  qword-pack Qword256 [1,2,3,4]
+    | Nothing = False
+    | Just bits =
+        qword-unpack Qword256 bits
+          | Just [1,2,3,4] = True
+          | _ = False
+
+qword70-invalid-pack-law : Bool
+qword70-invalid-pack-law =
+  qword-pack Qword128 [1,magic-modulus]
+    | Nothing = True
+    | _ = False
+
+qword70-signed-model-law : Bool
+qword70-signed-model-law =
+  qword-lane-model (QwordDivide ConstantSignedRem) (nat-sub magic-modulus 13) 4
+    | Just result = nat-equal? result magic-max
+    | _ = False
+
+qword70-vector-order-law : Bool
+qword70-vector-order-law =
+  qword-vector-model Qword128 (QwordDivide ConstantUnsignedQuot)
+    (qword-append 100 400) (qword-append 7 11)
+    | Just packed = nat-equal? packed (qword-append 14 36)
+    | _ = False
+
+qword70-later-lane-zero-law : Bool
+qword70-later-lane-zero-law =
+  qword-vector-model Qword128 (QwordDivide ConstantUnsignedRem)
+    (qword-append 100 400) 7
+    | Nothing = True
+    | _ = False
+
+qword70-overflow-law : Bool
+qword70-overflow-law =
+  qword-vector-model Qword128 (QwordDivide ConstantSignedQuot)
+    (qword-append 31 magic-sign) (qword-append 3 magic-max)
+    | Nothing = True
+    | _ = False
+
+qword70-shift-saturation-law : Bool
+qword70-shift-saturation-law =
+  nat-equal? (qword-shift-lane PackedLeft 7 64) 0 and
+  nat-equal? (qword-shift-lane PackedLogicalRight magic-max magic-max) 0 and
+  nat-equal? (qword-shift-lane PackedArithmeticRight magic-sign 64) magic-max and
+  nat-equal? (qword-shift-lane PackedArithmeticRight 7 magic-max) 0
+
+qword70-shift-count-law : Bool
+qword70-shift-count-law =
+  nat-equal? (qword-shift-lane PackedLeft 1 63) magic-sign and
+  nat-equal? (qword-shift-lane PackedArithmeticRight magic-sign 1) 13835058055282163712
+
+qword70-home : EffectiveAddress
+qword70-home = BaseAddress RBP (negsuc 31)
+
+qword70-right : EffectiveAddress
+qword70-right = BaseAddress RBP (negsuc 63)
+
+qword70-home-law : Bool
+qword70-home-law =
+  qword-home? Qword256 qword70-home and
+  not (qword-home? Qword256 (BaseAddress RBP (negsuc 15))) and
+  not (qword-home? Qword128 (BaseAddress RSP (negsuc 15))) and
+  not (qword-home? Qword128 (BaseAddress RBP (negsuc 23)))
+
+qword70-lane-address-law : Bool
+qword70-lane-address-law =
+  qword-lane-address Qword256 qword70-home 3
+    | Just (BaseAddress RBP (negsuc 7)) = True
+    | _ = False
+
+qword70-out-of-lane-law : Bool
+qword70-out-of-lane-law =
+  qword-lane-address Qword256 qword70-home 4
+    | Nothing = True
+    | _ = False
+
+qword70-feature-law : Bool
+qword70-feature-law =
+  qword-native-alu Qword256 Vex0F38 VexW1 71 XMM0 XMM0 XMM15
+    | Right code = byte-vector=? code [196,194,253,71,199]
+    | _ = False
+
+qword70-narrow-feature-law : Bool
+qword70-narrow-feature-law =
+  qword-native-alu Qword128 Vex0F38 VexW1 69 XMM0 XMM0 XMM15
+    | Right code = byte-vector=? code [196,194,249,69,199]
+    | _ = False
+
+qword70-legacy-shift-law : Bool
+qword70-legacy-shift-law =
+  byte-vector=? (qword-legacy-saturating-shift PackedLeft)
+    [49,210,72,211,224,72,131,249,64,72,15,67,194]
+
+qword70-uniform-law : Bool
+qword70-uniform-law =
+  qword-uniform-power Qword256 ConstantSignedQuot (qword-repeat 4 (nat-sub magic-modulus 8))
+    | Just 3 = True
+    | _ = False
+
+qword70-no-uniform-law : Bool
+qword70-no-uniform-law =
+  qword-uniform-power Qword128 ConstantSignedQuot (qword-repeat 2 magic-max)
+    | Nothing =
+        qword-uniform-power Qword128 ConstantUnsignedQuot (qword-append 8 16)
+          | Nothing = True
+          | _ = False
+    | _ = False
+
+qword70-specialize-law : Bool
+qword70-specialize-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 7,
+    WideSplat64 I64x4 (FPLocal 0),ScalarCopy (FPLocal 1),
+    QwordBinary Qword256 (QwordDivide ConstantUnsignedQuot) (FPParameter 0) (FPLocal 2)]
+    | [_,_,_,QwordDivideConstant Qword256 ConstantUnsignedQuot (FPParameter 0) payload] =
+        nat-equal? payload (qword-repeat 4 7)
+    | _ = False
+
+qword70-check-width-law : Bool
+qword70-check-width-law =
+  scalar-infer [] (ScalarTypes [ScalarVector128 I64x2,ScalarVector256 I64x4] [])
+    (QwordBinary Qword128 (QwordVariableShift PackedLeft) (FPParameter 0) (FPParameter 1))
+    | Left _ = True
+    | Right _ = False
+
+qword70-audit-law : Bool
+qword70-audit-law =
+  scalar-machine-owned? (ScalarBounds [ScalarVector256 I64x4,ScalarVector256 I64x4] 32 []) ScalarIdle
+    (ScalarQwordBinary Qword256 (QwordDivide ConstantSignedRem) qword70-home qword70-right) and
+  not (scalar-machine-owned? (ScalarBounds [ScalarVector256 F64x4,ScalarVector256 I64x4] 32 []) ScalarIdle
+    (ScalarQwordBinary Qword256 (QwordDivide ConstantSignedRem) qword70-home qword70-right))
+
+qword70-mixed-read-law : Bool
+qword70-mixed-read-law =
+  mixed-effect (ScalarQwordBinary Qword256 (QwordVariableShift PackedArithmeticRight) qword70-home qword70-right)
+    | Just (MixedEffects [MixedRead 32 _,MixedRead 32 _] [XMM0,XMM10,XMM14,XMM15] False) = True
+    | _ = False
+
+qword70-source : ScalarFunction
+qword70-source = ScalarDefinition "main" []
+  [ScalarBits (ScalarVector256 I64x4) (qword-append 100 (qword-append 21 (qword-append 99 1000))),
+   ScalarBits ScalarI64 7,WideSplat64 I64x4 (FPLocal 1),
+   QwordBinary Qword256 (QwordDivide ConstantUnsignedQuot) (FPLocal 0) (FPLocal 2),
+   WideExtract64 I64x4 (FPLocal 3) 2] ScalarI64 (FPLocal 4)
+
+qword70-cfg-image-law : Bool
+qword70-cfg-image-law =
+  compile-cfg-executable LegacySSE2Packed "main" [cfg-from-scalar qword70-source]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable LegacySSE2Packed "main" [cfg-from-scalar qword70-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False

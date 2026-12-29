@@ -1,0 +1,317 @@
+;;; Aggregates.mon --- checked bridge admission and integration with both
+;;; typed source drivers. The raw aggregate signature namespace never
+;;; enters the scalar checker. Only normalized pointer/scalar adapters
+;;; can be called from scalar IR; foreign exports can be called by C.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.IR.Aggregates
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.AggregateBridge
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Driver.Symbols
+import Compiler.Driver.Globals
+
+module Compiler.Driver.Aggregates where
+
+data AggregateCompileError :: Set
+  AggregateInvalidPrototype : String → AggregateCompileError
+  AggregateUnknownPrototype : String → AggregateCompileError
+  AggregateDuplicateSymbol : String → AggregateCompileError
+  AggregateWrongBody : String → AggregateCompileError
+  AggregateTooManySymbols : AggregateCompileError
+  AggregateFieldFailure : String → FieldError → AggregateCompileError
+  AggregateRelocationFailure : String → AggregateCompileError
+  AggregateWriteFailure : String → ELFError → AggregateCompileError
+  AggregateReadFailure : String → AggregateCompileError
+  AggregateScalarFailure : SymbolCompileError → AggregateCompileError
+  AggregateGlobalFailure : GlobalCompileError → AggregateCompileError
+  AggregateEntryFailure : ScalarCompileError → AggregateCompileError
+  AggregateLinkFailure : StaticLinkError → AggregateCompileError
+
+aggregate-prototype-names : List AggregateSignature → List String
+aggregate-prototype-names [] = []
+aggregate-prototype-names (signature ∷ rest) = aggregate-name signature ∷ aggregate-prototype-names rest
+
+aggregate-bridge-names : List AggregateBridge → List String
+aggregate-bridge-names [] = []
+aggregate-bridge-names (bridge ∷ rest) = aggregate-bridge-name bridge ∷ aggregate-bridge-names rest
+
+aggregate-import-names : List AggregateBridge → List String
+aggregate-import-names [] = []
+aggregate-import-names (AggregateExport _ _ ∷ rest) = aggregate-import-names rest
+aggregate-import-names (bridge ∷ rest) = aggregate-bridge-name bridge ∷ aggregate-import-names rest
+
+aggregate-check-prototypes : List AggregateSignature → Either AggregateCompileError ()
+aggregate-check-prototypes [] = Right ()
+aggregate-check-prototypes (signature ∷ rest)
+  | not (aggregate-signature-valid? signature) -> Left (AggregateInvalidPrototype (aggregate-name signature))
+  | otherwise ->
+      encode-linker-name (aggregate-name signature)
+        | Left _ = Left (AggregateInvalidPrototype (aggregate-name signature))
+        | Right _ = aggregate-check-prototypes rest
+
+aggregate-body-contract? : AggregateSignature → String → List ScalarSignature → Bool
+aggregate-body-contract? signature name definitions =
+  scalar-find-signature name definitions
+    | Just (ScalarContract _ params result) =
+        scalar-type-list=? params (aggregate-export-params signature) and
+        scalar-type=? result (aggregate-storage-type (aggregate-result signature))
+    | _ = False
+
+aggregate-check-bridge : List ScalarSignature → AggregateSignature → AggregateBridge →
+                          Either AggregateCompileError (List ScalarSignature)
+aggregate-check-bridge definitions signature (AggregateExport name body)
+  | aggregate-body-contract? signature body definitions -> Right []
+  | otherwise -> Left (AggregateWrongBody body)
+aggregate-check-bridge _ signature (AggregateImport name _)
+  | aggregate-variadic? signature -> Left (AggregateInvalidPrototype (aggregate-name signature))
+  | otherwise -> Right [aggregate-normal-contract name False signature]
+aggregate-check-bridge _ signature (AggregateIndirectImport name _)
+  | aggregate-variadic? signature -> Left (AggregateInvalidPrototype (aggregate-name signature))
+  | otherwise -> Right [aggregate-normal-contract name True signature]
+aggregate-check-bridge _ signature (AggregateVariadicImport name _ tail)
+  | aggregate-varcall-valid? signature tail -> Right [aggregate-normal-contract name False (aggregate-call-shape signature tail)]
+  | otherwise -> Left (AggregateInvalidPrototype (aggregate-name signature))
+aggregate-check-bridge _ signature (AggregateVariadicIndirectImport name _ tail)
+  | aggregate-varcall-valid? signature tail -> Right [aggregate-normal-contract name True (aggregate-call-shape signature tail)]
+  | otherwise -> Left (AggregateInvalidPrototype (aggregate-name signature))
+aggregate-check-bridge _ signature (AggregateCursorRead name _)
+  | aggregate-record? (aggregate-result signature) -> Right [ScalarContract name [ScalarPtr,ScalarPtr] ScalarPtr]
+  | otherwise -> Left (AggregateInvalidPrototype (aggregate-name signature))
+aggregate-check-bridge _ _ (AggregateAddress name _) = Right [ScalarContract name [] ScalarPtr]
+
+aggregate-normal-declarations : List ScalarSignature → List AggregateSignature → List AggregateBridge →
+                                Either AggregateCompileError (List ScalarSignature)
+aggregate-normal-declarations _ _ [] = Right []
+aggregate-normal-declarations definitions prototypes (bridge ∷ rest) =
+  aggregate-find (aggregate-bridge-prototype bridge) prototypes
+    | Nothing = Left (AggregateUnknownPrototype (aggregate-bridge-prototype bridge))
+    | Just signature =
+        encode-linker-name (aggregate-bridge-name bridge)
+          | Left _ = Left (AggregateInvalidPrototype (aggregate-bridge-name bridge))
+          | Right _ =
+              aggregate-check-bridge definitions signature bridge
+                | Left err = Left err
+                | Right declared =
+                    aggregate-normal-declarations definitions prototypes rest
+                      | Left err = Left err
+                      | Right others = Right (declared ++ others)
+
+aggregate-admit : List ScalarSignature → List ScalarSignature → List AggregateSignature → List AggregateBridge →
+                   Either AggregateCompileError (List ScalarSignature)
+aggregate-admit definitions declarations prototypes bridges =
+  let names = symbol-contract-names (definitions ++ declarations) ++
+      aggregate-prototype-names prototypes ++ aggregate-import-names bridges in
+  if nat-less? scalar-max-functions (length names)
+  then Left AggregateTooManySymbols
+  else aggregate-check-distinct definitions prototypes bridges names
+
+aggregate-check-distinct : List ScalarSignature → List AggregateSignature → List AggregateBridge → List String →
+                            Either AggregateCompileError (List ScalarSignature)
+aggregate-check-distinct definitions prototypes bridges names =
+  first-duplicate-string names
+    | Just name = Left (AggregateDuplicateSymbol name)
+    | Nothing =
+        first-duplicate-string (aggregate-bridge-names bridges)
+          | Just name = Left (AggregateDuplicateSymbol name)
+          | Nothing =
+              aggregate-check-prototypes prototypes
+                | Left err = Left err
+                | Right _ = aggregate-normal-declarations definitions prototypes bridges
+
+aggregate-bridge-imports : AggregateBridge → List String
+aggregate-bridge-imports (AggregateImport _ target) = [target]
+aggregate-bridge-imports (AggregateIndirectImport _ _) = []
+aggregate-bridge-imports (AggregateExport _ body) = [body]
+aggregate-bridge-imports (AggregateAddress _ target) = [target]
+aggregate-bridge-imports (AggregateVariadicImport _ target _) = [target]
+aggregate-bridge-imports (AggregateVariadicIndirectImport _ _ _) = []
+aggregate-bridge-imports (AggregateCursorRead _ _) = []
+
+aggregate-bridge-arity : AggregateSignature → AggregateBridge → Nat
+aggregate-bridge-arity signature (AggregateExport _ _) = length (aggregate-params signature)
+aggregate-bridge-arity signature (AggregateImport _ _) = length (aggregate-normal-params signature)
+aggregate-bridge-arity signature (AggregateIndirectImport _ _) = S (length (aggregate-normal-params signature))
+aggregate-bridge-arity _ (AggregateAddress _ _) = 0
+aggregate-bridge-arity signature (AggregateVariadicImport _ _ tail) = length (aggregate-normal-params (aggregate-call-shape signature tail))
+aggregate-bridge-arity signature (AggregateVariadicIndirectImport _ _ tail) = S (length (aggregate-normal-params (aggregate-call-shape signature tail)))
+aggregate-bridge-arity _ (AggregateCursorRead _ _) = 2
+
+aggregate-bridge-code : AggregateSignature → AggregateBridge → Either FieldError BridgeEmission
+aggregate-bridge-code signature (AggregateImport _ _) = bridge-encode-import False signature
+aggregate-bridge-code signature (AggregateIndirectImport _ _) = bridge-encode-import True signature
+aggregate-bridge-code signature (AggregateExport _ _) = bridge-encode-export signature
+aggregate-bridge-code _ (AggregateAddress _ _) = bridge-encode-address
+aggregate-bridge-code signature (AggregateVariadicImport _ _ tail) = bridge-encode-varimport False signature tail
+aggregate-bridge-code signature (AggregateVariadicIndirectImport _ _ tail) = bridge-encode-varimport True signature tail
+aggregate-bridge-code signature (AggregateCursorRead _ _) = bridge-encode-cursor-read (aggregate-result signature)
+
+aggregate-bridge-refs : AggregateBridge → BridgeEmission → List ExternalRelocation
+aggregate-bridge-refs (AggregateImport _ target) (BridgeBytes _ (Just offset)) =
+  [ReferenceAt offset target PLTRelative32 (negsuc 3)]
+aggregate-bridge-refs (AggregateVariadicImport _ target _) (BridgeBytes _ (Just offset)) =
+  [ReferenceAt offset target PLTRelative32 (negsuc 3)]
+aggregate-bridge-refs (AggregateExport _ body) (BridgeBytes _ (Just offset)) =
+  [ReferenceAt offset body PLTRelative32 (negsuc 3)]
+aggregate-bridge-refs (AggregateAddress _ target) (BridgeBytes _ (Just offset)) =
+  [ReferenceAt offset target PCRelative32 (negsuc 3)]
+aggregate-bridge-refs _ _ = []
+
+aggregate-write-bridge : AggregateSignature → AggregateBridge → BridgeEmission →
+                         Either AggregateCompileError StaticInput
+aggregate-write-bridge signature bridge emission =
+  let name = aggregate-bridge-name bridge in
+  let imports = aggregate-bridge-imports bridge in
+  let bytes = bridge-code emission in
+  let refs = aggregate-bridge-refs bridge emission in
+  if not (nat-equal? (length imports) (length refs) and symbol-relocation-invariants? bytes refs)
+  then Left (AggregateRelocationFailure name)
+  else aggregate-write-bridge-object name (aggregate-bridge-arity signature bridge) imports bytes refs
+
+aggregate-write-bridge-object : String → Nat → List String → ByteVector → List ExternalRelocation →
+                                Either AggregateCompileError StaticInput
+aggregate-write-bridge-object name arity imports bytes refs =
+  write-elf64-call-object name bytes imports refs
+    | Left err = Left (AggregateWriteFailure name err)
+    | Right object =
+        readback-elf object imports
+          | Left _ = Left (AggregateReadFailure name)
+          | Right _ = Right (StaticObject arity imports object)
+
+aggregate-compile-bridge : List AggregateSignature → AggregateBridge → Either AggregateCompileError StaticInput
+aggregate-compile-bridge prototypes bridge =
+  aggregate-find (aggregate-bridge-prototype bridge) prototypes
+    | Nothing = Left (AggregateUnknownPrototype (aggregate-bridge-prototype bridge))
+    | Just signature =
+        aggregate-bridge-code signature bridge
+          | Left err = Left (AggregateFieldFailure (aggregate-bridge-name bridge) err)
+          | Right emission = aggregate-write-bridge signature bridge emission
+
+aggregate-compile-bridges : List AggregateSignature → List AggregateBridge → Either AggregateCompileError (List StaticInput)
+aggregate-compile-bridges _ [] = Right []
+aggregate-compile-bridges prototypes (bridge ∷ rest) =
+  aggregate-compile-bridge prototypes bridge
+    | Left err = Left err
+    | Right object =
+        aggregate-compile-bridges prototypes rest
+          | Left err = Left err
+          | Right objects = Right (object ∷ objects)
+
+aggregate-finish-objects : List AggregateSignature → List AggregateBridge →
+                           Either SymbolCompileError (List StaticInput) → Either AggregateCompileError (List StaticInput)
+aggregate-finish-objects _ _ (Left err) = Left (AggregateScalarFailure err)
+aggregate-finish-objects prototypes bridges (Right compiled) =
+  aggregate-compile-bridges prototypes bridges
+    | Left err = Left err
+    | Right adapters = Right (compiled ++ adapters)
+
+compile-aggregate-scalar-objects : FPFeature → List ScalarSignature → List ScalarFunction →
+                                   List AggregateSignature → List AggregateBridge → Either AggregateCompileError (List StaticInput)
+compile-aggregate-scalar-objects feature declarations functions prototypes bridges =
+  aggregate-admit (scalar-signatures functions) declarations prototypes bridges
+    | Left err = Left err
+    | Right normalized =
+        aggregate-finish-objects prototypes bridges
+          (compile-declared-scalar-objects feature (declarations ++ normalized) functions)
+
+compile-aggregate-cfg-objects : FPFeature → List ScalarSignature → List TypedCFGFunction →
+                                List AggregateSignature → List AggregateBridge → Either AggregateCompileError (List StaticInput)
+compile-aggregate-cfg-objects feature declarations functions prototypes bridges =
+  aggregate-admit (cfg-signatures functions) declarations prototypes bridges
+    | Left err = Left err
+    | Right normalized =
+        aggregate-finish-objects prototypes bridges
+          (compile-declared-cfg-objects feature (declarations ++ normalized) functions)
+
+aggregate-link : String → Either AggregateCompileError (List StaticInput) → Either AggregateCompileError StaticExecutable
+aggregate-link _ (Left err) = Left err
+aggregate-link entry (Right objects) =
+  link-static-executable entry objects
+    | Left err = Left (AggregateLinkFailure err)
+    | Right image = Right image
+
+compile-aggregate-scalar-executable : FPFeature → String → List ScalarSignature → List ScalarFunction →
+                                      List AggregateSignature → List AggregateBridge → Either AggregateCompileError StaticExecutable
+compile-aggregate-scalar-executable feature entry declarations functions prototypes bridges =
+  scalar-check-entry entry (scalar-signatures functions)
+    | Left err = Left (AggregateEntryFailure err)
+    | Right _ = aggregate-link entry (compile-aggregate-scalar-objects feature declarations functions prototypes bridges)
+
+compile-aggregate-cfg-executable : FPFeature → String → List ScalarSignature → List TypedCFGFunction →
+                                   List AggregateSignature → List AggregateBridge → Either AggregateCompileError StaticExecutable
+compile-aggregate-cfg-executable feature entry declarations functions prototypes bridges =
+  scalar-check-entry entry (cfg-signatures functions)
+    | Left err = Left (AggregateEntryFailure err)
+    | Right _ = aggregate-link entry (compile-aggregate-cfg-objects feature declarations functions prototypes bridges)
+
+;;; Combine with the Cycle 55 segmented global linker. Named storage
+;;; contracts participate in the namespace check, so a raw C function
+;;; cannot shadow an object or a normalized adapter.
+aggregate-finish-global : List AggregateSignature → List AggregateBridge →
+                          Either GlobalCompileError GlobalObjectBundle → Either AggregateCompileError GlobalObjectBundle
+aggregate-finish-global _ _ (Left err) = Left (AggregateGlobalFailure err)
+aggregate-finish-global prototypes bridges (Right (GlobalObjects codes objects)) =
+  aggregate-compile-bridges prototypes bridges
+    | Left err = Left err
+    | Right adapters = Right (GlobalObjects (codes ++ adapters) objects)
+
+compile-aggregate-global-scalar-objects : FPFeature → List ScalarSignature → List GlobalDefinition → List ScalarFunction →
+                                          List AggregateSignature → List AggregateBridge → Either AggregateCompileError GlobalObjectBundle
+compile-aggregate-global-scalar-objects feature declarations globals functions prototypes bridges =
+  aggregate-admit (scalar-signatures functions) (declarations ++ global-signatures globals) prototypes bridges
+    | Left err = Left err
+    | Right normalized =
+        aggregate-finish-global prototypes bridges
+          (compile-global-scalar-objects feature (declarations ++ normalized) globals functions)
+
+compile-aggregate-global-cfg-objects : FPFeature → List ScalarSignature → List GlobalDefinition → List TypedCFGFunction →
+                                       List AggregateSignature → List AggregateBridge → Either AggregateCompileError GlobalObjectBundle
+compile-aggregate-global-cfg-objects feature declarations globals functions prototypes bridges =
+  aggregate-admit (cfg-signatures functions) (declarations ++ global-signatures globals) prototypes bridges
+    | Left err = Left err
+    | Right normalized =
+        aggregate-finish-global prototypes bridges
+          (compile-global-cfg-objects feature (declarations ++ normalized) globals functions)
+
+aggregate-link-global : String → Either AggregateCompileError GlobalObjectBundle → Either AggregateCompileError GlobalExecutable
+aggregate-link-global _ (Left err) = Left err
+aggregate-link-global entry (Right bundle) =
+  global-link-bundle entry bundle
+    | Left err = Left (AggregateGlobalFailure err)
+    | Right image = Right image
+
+compile-aggregate-global-scalar-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                             List ScalarFunction → List AggregateSignature → List AggregateBridge →
+                                             Either AggregateCompileError GlobalExecutable
+compile-aggregate-global-scalar-executable feature entry declarations globals functions prototypes bridges =
+  scalar-check-entry entry (scalar-signatures functions)
+    | Left err = Left (AggregateEntryFailure err)
+    | Right _ = aggregate-link-global entry
+        (compile-aggregate-global-scalar-objects feature declarations globals functions prototypes bridges)
+
+compile-aggregate-global-cfg-executable : FPFeature → String → List ScalarSignature → List GlobalDefinition →
+                                          List TypedCFGFunction → List AggregateSignature → List AggregateBridge →
+                                          Either AggregateCompileError GlobalExecutable
+compile-aggregate-global-cfg-executable feature entry declarations globals functions prototypes bridges =
+  scalar-check-entry entry (cfg-signatures functions)
+    | Left err = Left (AggregateEntryFailure err)
+    | Right _ = aggregate-link-global entry
+        (compile-aggregate-global-cfg-objects feature declarations globals functions prototypes bridges)

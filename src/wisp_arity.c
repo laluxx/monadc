@@ -67,9 +67,8 @@ static bool arity_name_valid(const char *name) {
   return name && name[0] != '\0';
 }
 
-ArityEntry *arity_get_entry(ArityTable *table, const char *name) {
-  if (!table || !arity_name_valid(name))
-    return NULL;
+/* The table's own entry, including one that hides a base entry. */
+static ArityEntry *arity_local_entry(ArityTable *table, const char *name) {
   size_t index = arity_index(table, name);
   for (ArityEntry *entry = arity_buckets(table)[index]; entry;
        entry = entry->next)
@@ -78,25 +77,18 @@ ArityEntry *arity_get_entry(ArityTable *table, const char *name) {
   return NULL;
 }
 
-void arity_set(ArityTable *table, const char *name, int arity) {
-  if (!table || !arity_name_valid(name))
-    return;
-  ArityEntry *entry = arity_get_entry(table, name);
-  if (entry) {
-    entry->arity = arity;
-    return;
-  }
-
-  entry = calloc(1, sizeof(*entry));
+static ArityEntry *arity_insert_new(ArityTable *table, const char *name,
+                                    int arity) {
+  ArityEntry *entry = calloc(1, sizeof(*entry));
   if (!entry) {
     table->failed = true;
-    return;
+    return NULL;
   }
   entry->name = strdup(name);
   if (!entry->name) {
     free(entry);
     table->failed = true;
-    return;
+    return NULL;
   }
   entry->arity = arity;
   memset(entry->param_kinds, PARAM_VALUE, sizeof(entry->param_kinds));
@@ -109,6 +101,62 @@ void arity_set(ArityTable *table, const char *name, int arity) {
           arity_bucket_count(table) - arity_bucket_count(table) / 4 &&
       !arity_grow(table))
     table->failed = true;
+  return entry;
+}
+
+ArityEntry *arity_get_entry(ArityTable *table, const char *name) {
+  if (!table || !arity_name_valid(name))
+    return NULL;
+  ArityEntry *entry = arity_local_entry(table, name);
+  if (entry)
+    return entry->removed ? NULL : entry;
+  if (!table->base)
+    return NULL;
+  const ArityEntry *borrowed = arity_get_entry(table->base, name);
+  if (!borrowed)
+    return NULL;
+  /* Callers may modify what they get, so hand out a private copy. */
+  entry = arity_insert_new(table, name, borrowed->arity);
+  if (!entry)
+    return NULL;
+  if (table->base_keeps_flags) {
+    entry->nullary_function = borrowed->nullary_function;
+    entry->constructor = borrowed->constructor;
+    memcpy(entry->param_fn_arities, borrowed->param_fn_arities,
+           sizeof(entry->param_fn_arities));
+  }
+  for (int i = 0; i < borrowed->arity && i < WISP_MAX_PARAMS; i++)
+    entry->param_kinds[i] = borrowed->param_kinds[i];
+  return entry;
+}
+
+void arity_borrow(ArityTable *table, ArityTable *base, bool keep_flags) {
+  memset(table, 0, sizeof(*table));
+  table->base = base;
+  table->base_keeps_flags = keep_flags;
+}
+
+void arity_set(ArityTable *table, const char *name, int arity) {
+  if (!table || !arity_name_valid(name))
+    return;
+  ArityEntry *entry = arity_get_entry(table, name);
+  if (entry) {
+    entry->arity = arity;
+    return;
+  }
+  entry = arity_local_entry(table, name);
+  if (!entry) {
+    (void)arity_insert_new(table, name, arity);
+    return;
+  }
+  /* Redefining a removed name starts over; it does not resurrect the old
+   * parameter metadata. */
+  entry->removed = false;
+  entry->arity = arity;
+  entry->nullary_function = false;
+  entry->constructor = false;
+  memset(entry->param_kinds, PARAM_VALUE, sizeof(entry->param_kinds));
+  memset(entry->param_fn_arities, -1, sizeof(entry->param_fn_arities));
 }
 
 void arity_mark_nullary_function(ArityTable *table, const char *name) {
@@ -208,6 +256,12 @@ int arity_table_get(ArityTable *table, const char *name,
 void arity_remove(ArityTable *table, const char *name) {
   if (!table || !arity_name_valid(name))
     return;
+  if (table->base) {
+    ArityEntry *hidden = arity_get_entry(table, name);
+    if (hidden)
+      hidden->removed = true;
+    return;
+  }
   size_t index = arity_index(table, name);
   ArityEntry **link = &arity_buckets(table)[index];
   while (*link) {

@@ -14,6 +14,7 @@ import Builtin.List
 import Builtin.Nat
 import Builtin.String
 import Data.Nat
+import Compiler.Reader.Kind
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 

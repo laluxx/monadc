@@ -4889,6 +4889,8 @@ def command_bench(args: list[str], ctx: AppContext) -> int:
     """
     if args and args[0] == "embedding":
         return run_python_module("src.embed.bench.compare.compare", args[1:])
+    if args[:1] == ["backends"] and "--compare" in args:
+        return run_python_module("src.tooling.backend_compare", args[1:])
     no_build = "--no-build" in args
     perf_build = "--perf-build" in args
     forwarded = [arg for arg in args if arg not in {"--no-build", "--perf-build"}]
@@ -4906,6 +4908,8 @@ def command_bench(args: list[str], ctx: AppContext) -> int:
         "MONAD_BINARY": str(binary),
         "MONAD_BENCH_BUILD_MODE": mode if not no_build else "existing",
     }
+    if forwarded[:1] == ["backends"]:
+        return run_python_module("src.tooling.backend_compare", forwarded[1:], env=env)
     return run_python_module("src.tooling.benchmarks", forwarded, env=env)
 
 
@@ -10776,6 +10780,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Run Monad language benchmarks or validated runtime-only embedding comparisons.", command_bench,
         (
             ("filter ...", "Select benchmarks by path/tag, for example: compiler cold or workload reader."),
+            ("backends [--from-c] [--repeat N] [--json PATH]", "Compare owned x86-64, LLVM and C compile times, process latency and executable sizes."),
+            ("backends --compare BEFORE AFTER", "Compare two compatible JSON reports without compiling."),
             ("embedding [CASES]", "Compare Monad, Guile, and Emacs dynamic C boundaries plus the resolved typed native-call path; native-call uses a registered host C function, not a JIT-compiled Monad export."),
             ("embedding --iterations N --repeat N --warmup N", "Control embedding samples; the comparison checks checksums and writes its provenance JSON report."),
             ("--list", "List registered benchmarks without executing them."),

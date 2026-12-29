@@ -1,0 +1,317 @@
+;;; TLSImage.mon --- standalone Linux AMD64 ELF template and runtime geometry.
+;;; The initialized template occupies its own read-only PT_LOAD. PT_TLS
+;;; describes the file and logical template extents; Linux does not
+;;; instantiate that template for freestanding ET_EXEC, so startup copies
+;;; it into a separate zero-backed writable block immediately before TP.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalImage
+
+module Compiler.Format.ELF64.TLSImage where
+
+data TLSImageError :: Set
+  TLSImageOrdinaryFailure : GlobalImageError → TLSImageError
+  TLSImageByteFailure : ByteError → TLSImageError
+  TLSImageBounds : TLSImageError
+  TLSImageGeometry : TLSImageError
+  TLSImageHeader : TLSImageError
+  TLSImagePadding : TLSImageError
+  TLSImageTemplateMismatch : TLSImageError
+
+| Original ordinary plan, extended RW plan, template file offset, template
+| virtual address, TLS file/memory extent, alignment, runtime block VA, TP.
+| The 64-byte TCB is minimal and private to this freestanding ABI. Only
+| FS:0 (self) is specified; no libc DTV, guards or pthread fields exist.
+data TLSImagePlan :: Set
+  TLSImageAt : GlobalSegmentPlan → GlobalSegmentPlan → Nat → Nat → Nat → Nat → Nat → Nat → Nat → TLSImagePlan
+
+data TLSImagePayloads :: Set
+  TLSImagePayload : ByteVector → ByteVector → ByteVector → ByteVector → TLSImagePayloads
+
+tls-image-ordinary : TLSImagePlan → GlobalSegmentPlan
+tls-image-ordinary (TLSImageAt ordinary _ _ _ _ _ _ _ _) = ordinary
+
+tls-image-segments : TLSImagePlan → GlobalSegmentPlan
+tls-image-segments (TLSImageAt _ plan _ _ _ _ _ _ _) = plan
+
+tls-image-template-at : TLSImagePlan → Nat
+tls-image-template-at (TLSImageAt _ _ at _ _ _ _ _ _) = at
+
+tls-image-template-address : TLSImagePlan → Nat
+tls-image-template-address (TLSImageAt _ _ _ address _ _ _ _ _) = address
+
+tls-image-template-file : TLSImagePlan → Nat
+tls-image-template-file (TLSImageAt _ _ _ _ size _ _ _ _) = size
+
+tls-image-template-memory : TLSImagePlan → Nat
+tls-image-template-memory (TLSImageAt _ _ _ _ _ size _ _ _) = size
+
+tls-image-alignment : TLSImagePlan → Nat
+tls-image-alignment (TLSImageAt _ _ _ _ _ _ alignment _ _) = alignment
+
+tls-image-block-address : TLSImagePlan → Nat
+tls-image-block-address (TLSImageAt _ _ _ _ _ _ _ address _) = address
+
+tls-image-thread-pointer : TLSImagePlan → Nat
+tls-image-thread-pointer (TLSImageAt _ _ _ _ _ _ _ _ tp) = tp
+
+tls-image-tcb-size : Nat
+tls-image-tcb-size = 64
+
+tls-image-max-rw : Nat
+tls-image-max-rw = nat-add (nat-add data-max-size data-max-size) (nat-add static-page-size tls-image-tcb-size)
+
+tls-image-nonempty : Nat → Nat
+tls-image-nonempty Z = 1
+tls-image-nonempty n = n
+
+tls-image-max : Nat → Nat → Nat
+tls-image-max a b = if nat-less? a b then b else a
+
+tls-image-template-physical : TLSImagePlan → Nat
+tls-image-template-physical image = tls-image-nonempty (tls-image-template-file image)
+
+tls-image-file-size : TLSImagePlan → Nat
+tls-image-file-size image = nat-add (tls-image-template-at image) (tls-image-template-physical image)
+
+tls-image-block-size : TLSImagePlan → Nat
+tls-image-block-size image = nat-sub (tls-image-thread-pointer image) (tls-image-block-address image)
+
+tls-image-program-count : Nat
+tls-image-program-count = 6
+
+tls-image-header-size : Nat
+tls-image-header-size = 400
+
+tls-image-rw-base : GlobalSegmentPlan → Nat
+tls-image-rw-base plan = nat-add static-image-base (global-rw-offset plan)
+
+tls-image-rw-end : GlobalSegmentPlan → Nat
+tls-image-rw-end plan = nat-add (tls-image-rw-base plan) (global-rw-memory-size plan)
+
+tls-image-extend-rw : GlobalSegmentPlan → Nat → GlobalSegmentPlan
+tls-image-extend-rw (GlobalSegmentsAt text roAt roSize rwAt rwSize _) memory =
+  GlobalSegmentsAt text roAt roSize rwAt rwSize memory
+
+tls-image-plan-equal? : GlobalSegmentPlan → GlobalSegmentPlan → Bool
+tls-image-plan-equal? (GlobalSegmentsAt a b c d e f) (GlobalSegmentsAt g h i j k l) =
+  nat-equal? a g and nat-equal? b h and nat-equal? c i and nat-equal? d j and nat-equal? e k and nat-equal? f l
+
+tls-image-aligned? : Nat → Nat → Bool
+tls-image-aligned? value alignment =
+  align-offset value alignment
+    | Left _ = False
+    | Right expected = nat-equal? value expected
+
+tls-image-shape? : Nat → Nat → Nat → Nat → Bool
+tls-image-shape? file memory alignment block =
+  data-alignment? alignment and nat-less? 0 memory and nat-leq? file memory and
+  nat-leq? memory data-max-size and nat-leq? block data-max-size and
+  tls-image-rounded? memory alignment block
+
+tls-image-rounded? : Nat → Nat → Nat → Bool
+tls-image-rounded? memory alignment block =
+  align-offset memory alignment
+    | Right rounded = nat-equal? block rounded
+    | Left _ = False
+
+| Independent checks establish both domains: ordinary file extents and
+| virtual extent of the runtime copy. The TCB alignment can exceed p_align
+| without changing the TLS offset formula. No template bytes or runtime
+| BSS bytes are added to the ordinary RW file payload.
+tls-image-geometry? : TLSImagePlan → Bool
+tls-image-geometry? image =
+  let ordinary = tls-image-ordinary image in
+  global-segment-memory-plan (global-text-size ordinary) (global-ro-size ordinary)
+    (global-rw-size ordinary) (global-rw-memory-size ordinary)
+    | Left _ = False
+    | Right expected =
+        tls-image-plan-equal? ordinary expected and
+        tls-image-geometry-ranges? image
+
+tls-image-geometry-ranges? : TLSImagePlan → Bool
+tls-image-geometry-ranges? image =
+  let ordinary = tls-image-ordinary image in
+  let extended = tls-image-segments image in
+  let block = tls-image-block-address image in
+  let tp = tls-image-thread-pointer image in
+  let align = tls-image-alignment image in
+  let end = tls-image-rw-end ordinary in
+  let runtimeEnd = nat-add tp tls-image-tcb-size in
+  tls-image-shape? (tls-image-template-file image) (tls-image-template-memory image) align (tls-image-block-size image) and
+  nat-less? block tp and nat-leq? end block and nat-less? block (nat-add end (tls-image-max 16 align)) and
+  tls-image-aligned? block align and tls-image-aligned? tp (tls-image-max 16 align) and
+  nat-leq? (global-rw-memory-size extended) tls-image-max-rw and
+  tls-image-plan-equal? extended (tls-image-extend-rw ordinary (nat-sub runtimeEnd (tls-image-rw-base ordinary))) and
+  tls-image-template-placement? image
+
+tls-image-template-placement? : TLSImagePlan → Bool
+tls-image-template-placement? image =
+  let ordinary = tls-image-ordinary image in
+  align-offset (nat-add (global-rw-offset ordinary) (tls-image-nonempty (global-rw-size ordinary))) static-page-size
+    | Left _ = False
+    | Right at =
+        align-offset (tls-image-rw-end (tls-image-segments image)) static-page-size
+          | Left _ = False
+          | Right address =
+              nat-equal? at (tls-image-template-at image) and
+              nat-equal? address (tls-image-template-address image) and
+              nat-leq? (global-file-size ordinary) at and
+              nat-leq? (nat-add (tls-image-thread-pointer image) tls-image-tcb-size) address
+
+tls-image-plan : GlobalSegmentPlan → Nat → Nat → Nat → Nat → Either TLSImageError TLSImagePlan
+tls-image-plan ordinary file memory alignment block
+  | not (tls-image-shape? file memory alignment block) -> Left TLSImageBounds
+  | otherwise ->
+      align-offset (nat-add (tls-image-rw-end ordinary) block) (tls-image-max 16 alignment)
+        | Left err = Left (TLSImageByteFailure err)
+        | Right tp =
+            let total = nat-sub (nat-add tp tls-image-tcb-size) (tls-image-rw-base ordinary) in
+            if nat-leq? total tls-image-max-rw
+            then tls-image-finish-plan ordinary file memory alignment (nat-sub tp block) tp total
+            else Left TLSImageBounds
+
+tls-image-finish-plan : GlobalSegmentPlan → Nat → Nat → Nat → Nat → Nat → Nat → Either TLSImageError TLSImagePlan
+tls-image-finish-plan ordinary file memory alignment block tp total =
+  let extended = tls-image-extend-rw ordinary total in
+  align-offset (nat-add (global-rw-offset ordinary) (tls-image-nonempty (global-rw-size ordinary))) static-page-size
+    | Left err = Left (TLSImageByteFailure err)
+    | Right at =
+        align-offset (tls-image-rw-end extended) static-page-size
+          | Left err = Left (TLSImageByteFailure err)
+          | Right address =
+              let image = TLSImageAt ordinary extended at address file memory alignment block tp in
+              if tls-image-geometry? image then Right image else Left TLSImageGeometry
+
+;;; ELF header writer. Four ascending PT_LOADs and two auxiliary headers.
+;;; For zero-only TLS, the separate read-only template page maps a single
+;;; inert byte while PT_TLS.p_filesz remains 0. PT_TLS.p_memsz describes
+;;; the logical template, not an additional overlapping PT_LOAD.
+
+tls-linux-header : ByteVector
+tls-linux-header =
+  elf-ident ++ constant-u16 2 ++ constant-u16 62 ++ constant-u32 1 ++
+    constant-u64 static-code-address ++ constant-u64 64 ++ constant-u64 0 ++
+    constant-u32 0 ++ constant-u16 64 ++ constant-u16 56 ++
+    constant-u16 tls-image-program-count ++ constant-u16 0 ++ constant-u16 0 ++ constant-u16 0
+
+tls-template-header : Nat → Nat → Nat → Nat → Nat → Nat → ByteVector
+tls-template-header kind at address file memory alignment =
+  constant-u32 kind ++ constant-u32 4 ++ constant-u64 at ++
+    constant-u64 address ++ constant-u64 address ++
+    constant-u64 file ++ constant-u64 memory ++ constant-u64 alignment
+
+tls-image-headers : TLSImagePlan → ByteVector
+tls-image-headers image =
+  let plan = tls-image-segments image in
+  let at = tls-image-template-at image in
+  let address = tls-image-template-address image in
+  let physical = tls-image-template-physical image in
+  tls-linux-header ++
+    global-load-header 5 0 (global-text-end plan) (global-text-end plan) ++
+    global-load-header 4 (global-ro-offset plan) (global-ro-size plan) (global-ro-size plan) ++
+    global-load-header 6 (global-rw-offset plan) (global-rw-size plan) (global-rw-memory-size plan) ++
+    tls-template-header 1 at address physical physical static-page-size ++
+    static-stack-header ++
+    tls-template-header 7 at address (tls-image-template-file image) (tls-image-template-memory image) (tls-image-alignment image)
+
+tls-image-physical-payload : ByteVector → ByteVector
+tls-image-physical-payload [] = [0]
+tls-image-physical-payload bytes = bytes
+
+tls-image-payloads-valid? : TLSImagePlan → ByteVector → ByteVector → ByteVector → ByteVector → Bool
+tls-image-payloads-valid? image text ro rw template =
+  let plan = tls-image-segments image in
+  nat-equal? (length text) (global-text-size plan) and
+  nat-equal? (length ro) (global-ro-size plan) and
+  nat-equal? (length rw) (global-rw-size plan) and
+  nat-equal? (length template) (tls-image-template-file image) and
+  valid-octets? text and valid-octets? ro and valid-octets? rw and valid-octets? template
+
+write-tls-linux-image : TLSImagePlan → ByteVector → ByteVector → ByteVector → ByteVector → Either TLSImageError ByteVector
+write-tls-linux-image image text ro rw template
+  | not (tls-image-geometry? image and tls-image-payloads-valid? image text ro rw template) -> Left TLSImageBounds
+  | otherwise ->
+      let headers = tls-image-headers image in
+      let plan = tls-image-segments image in
+      if nat-equal? (length headers) tls-image-header-size
+      then Right (headers ++ zero-bytes (nat-sub static-page-size tls-image-header-size) ++ text ++
+        zero-bytes (nat-sub (global-ro-offset plan) (global-text-end plan)) ++ ro ++
+        zero-bytes (nat-sub (global-rw-offset plan) (global-ro-end plan)) ++ rw ++
+        zero-bytes (nat-sub (tls-image-template-at image) (global-file-size plan)) ++
+        tls-image-physical-payload template)
+      else Left TLSImageHeader
+
+;;; Independent checked readback: validate field coordinates rather than
+;;; comparing a re-encoded header. In particular both template file offset
+;;; and its VA are checked separately (their difference may exceed BASE).
+
+tls-image-file-header? : ByteVector → Bool
+tls-image-file-header? file =
+  byte-vector=? (take-octets 16 file) elf-ident and
+  field-is 16 2 2 file and field-is 18 2 62 file and field-is 20 4 1 file and
+  field-is 24 8 static-code-address file and field-is 32 8 64 file and
+  field-is 40 8 0 file and field-is 48 4 0 file and field-is 52 2 64 file and
+  field-is 54 2 56 file and field-is 56 2 tls-image-program-count file and
+  field-is 58 2 0 file and field-is 60 2 0 file and field-is 62 2 0 file
+
+tls-template-fields? : Nat → Nat → Nat → Nat → Nat → Nat → Nat → ByteVector → Bool
+tls-template-fields? header kind offset address fileSize memory alignment file =
+  field-is header 4 kind file and field-is (nat-add header 4) 4 4 file and
+    field-is (nat-add header 8) 8 offset file and
+    field-is (nat-add header 16) 8 address file and field-is (nat-add header 24) 8 address file and
+    field-is (nat-add header 32) 8 fileSize file and field-is (nat-add header 40) 8 memory file and
+    field-is (nat-add header 48) 8 alignment file
+
+tls-image-stack-fields? : ByteVector → Bool
+tls-image-stack-fields? file =
+  field-is 288 4 static-gnu-stack-type file and field-is 292 4 6 file and
+  field-is 296 8 0 file and field-is 304 8 0 file and field-is 312 8 0 file and
+  field-is 320 8 0 file and field-is 328 8 0 file and field-is 336 8 16 file
+
+tls-image-loads-valid? : TLSImagePlan → ByteVector → Bool
+tls-image-loads-valid? image file =
+  let plan = tls-image-segments image in
+  let at = tls-image-template-at image in
+  let address = tls-image-template-address image in
+  let physical = tls-image-template-physical image in
+  global-load-fields? 64 5 0 (global-text-end plan) (global-text-end plan) file and
+  global-load-fields? 120 4 (global-ro-offset plan) (global-ro-size plan) (global-ro-size plan) file and
+  global-load-fields? 176 6 (global-rw-offset plan) (global-rw-size plan) (global-rw-memory-size plan) file and
+  tls-template-fields? 232 1 at address physical physical static-page-size file and
+  tls-image-stack-fields? file and
+  tls-template-fields? 344 7 at address (tls-image-template-file image)
+    (tls-image-template-memory image) (tls-image-alignment image) file
+
+tls-image-padding-valid? : TLSImagePlan → ByteVector → Bool
+tls-image-padding-valid? image file =
+  let plan = tls-image-segments image in
+  slice-zero? tls-image-header-size (nat-sub static-page-size tls-image-header-size) file and
+  slice-zero? (global-text-end plan) (nat-sub (global-ro-offset plan) (global-text-end plan)) file and
+  slice-zero? (global-ro-end plan) (nat-sub (global-rw-offset plan) (global-ro-end plan)) file and
+  slice-zero? (global-file-size plan) (nat-sub (tls-image-template-at image) (global-file-size plan)) file
+
+read-tls-linux-image : TLSImagePlan → ByteVector → ByteVector → Either TLSImageError TLSImagePayloads
+read-tls-linux-image image template file
+  | not (tls-image-geometry? image and nat-equal? (length file) (tls-image-file-size image)
+         and nat-equal? (length template) (tls-image-template-file image) and valid-octets? file) -> Left TLSImageBounds
+  | not (tls-image-file-header? file and tls-image-loads-valid? image file) -> Left TLSImageHeader
+  | not (tls-image-padding-valid? image file) -> Left TLSImagePadding
+  | not (byte-vector=? (drop-octets (tls-image-template-at image) file) (tls-image-physical-payload template)) ->
+      Left TLSImageTemplateMismatch
+  | otherwise ->
+      let plan = tls-image-segments image in
+      Right (TLSImagePayload
+        (take-octets (global-text-size plan) (drop-octets static-page-size file))
+        (take-octets (global-ro-size plan) (drop-octets (global-ro-offset plan) file))
+        (take-octets (global-rw-size plan) (drop-octets (global-rw-offset plan) file))
+        template)

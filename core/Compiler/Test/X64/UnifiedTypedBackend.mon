@@ -1,0 +1,193 @@
+;;; Cycle 66 -- canonical typed publication and nominal phase bridges.
+;;; Native evaluation requires a Monad host; Python CPU tests are separate.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.TypedWord
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.EffectBridge
+import Compiler.Pass.TypedCFG.Object
+import Compiler.Driver.NativeExecutable
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.Write
+import Compiler.Test.X64.NativeExecutable
+
+module Compiler.Test.X64.UnifiedTypedBackend where
+
+| Nominal entry is not first. Value 77 is needed two handoffs later.
+bridge66-chain : EffectCFG
+bridge66-chain = EffectGraph 90 [14]
+  [EffectBasicBlock 18 [] [] (SSAReturn (Register 77)),
+   EffectBasicBlock 90 [] [Compute 77 Add [Parameter 14, Constant (negsuc 0)]] (SSAJump 12),
+   EffectBasicBlock 12 [] [] (SSAJump 18)]
+
+bridge66-chain-law : Bool
+bridge66-chain-law = bridge-effect-function 600 "chain" bridge66-chain
+  | Right (CFGDefinition _ [ScalarI64] []
+      [CFGBlock [] [CFGValue (ScalarBits ScalarI64 18446744073709551615),
+                    CFGValue (ScalarWordBinary Add (FPParameter 0) (FPLocal 0))]
+        (CFGJump (CFGEdge 2 [FPLocal 1])),
+       CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 1)),
+       CFGBlock [ScalarI64] [] (CFGJump (CFGEdge 1 [FPParameter 1]))] ScalarI64) = True
+  | _ = False
+
+bridge66-phi : EffectCFG
+bridge66-phi = EffectGraph 100 [70]
+  [EffectBasicBlock 8 [] [] (SSAJump 90),
+   EffectBasicBlock 100 [] [] (SSABranch (Parameter 70) 8 9),
+   EffectBasicBlock 9 [] [] (SSAJump 90),
+   EffectBasicBlock 90 [Merge 3 81 [(8, Constant 11),(9, Constant 22)]] []
+      (SSAReturn (Register 81))]
+
+bridge66-phi-law : Bool
+bridge66-phi-law = bridge-effect-function 600 "phi" bridge66-phi
+  | Right (CFGDefinition _ [ScalarI64] []
+      [CFGBlock [] [] (CFGBranch (FPParameter 0) (CFGEdge 1 []) (CFGEdge 2 [])),
+       CFGBlock [] [CFGValue (ScalarBits ScalarI64 11)] (CFGJump (CFGEdge 3 [FPLocal 0])),
+       CFGBlock [] [CFGValue (ScalarBits ScalarI64 22)] (CFGJump (CFGEdge 3 [FPLocal 0])),
+       CFGBlock [ScalarI64] [] (CFGReturn (FPParameter 1))] ScalarI64) = True
+  | _ = False
+
+bridge66-same-edge : EffectCFG
+bridge66-same-edge = EffectGraph 0 [8]
+  [EffectBasicBlock 0 [] [Compute 11 Copy [Parameter 8]] (SSABranch (Parameter 8) 1 1),
+   EffectBasicBlock 1 [Merge 0 22 [(0, Register 11)]] [] (SSAReturn (Register 22))]
+
+bridge66-same-target-law : Bool
+bridge66-same-target-law = bridge-effect-function 600 "same" bridge66-same-edge
+  | Right (CFGDefinition _ _ _
+      [CFGBlock [] _ (CFGBranch _ (CFGEdge 1 [FPLocal 0]) (CFGEdge 1 [FPLocal 0])),
+       CFGBlock [ScalarI64] _ _] _) = True
+  | _ = False
+
+bridge66-signed-law : Bool
+bridge66-signed-law = bridge-compute Less [FPParameter 0, FPParameter 1]
+  | Right (ScalarWordCompare WordSLT (FPParameter 0) (FPParameter 1)) = True
+  | _ = False
+
+bridge66-extended-law : Bool
+bridge66-extended-law = bridge-compute WordUnsignedRem [FPParameter 0, FPParameter 1]
+  | Right (ScalarWordBinary WordUnsignedRem (FPParameter 0) (FPParameter 1)) = True
+  | _ = False
+
+bridge66-ambiguous-law : Bool
+bridge66-ambiguous-law = bridge-compute Quot [FPParameter 0, FPParameter 1]
+  | Left (BridgeInvalidPrimitive Quot) = True
+  | _ = False
+
+bridge66-literal-bound-law : Bool
+bridge66-literal-bound-law =
+  nat-equal? (bridge-literal-bits (negsuc 9223372036854775807)) 9223372036854775808 and
+  nat-equal? (bridge-literal-bits (pos 9223372036854775807)) 9223372036854775807
+
+bridge66-use-before-def-law : Bool
+bridge66-use-before-def-law =
+  bridge-effect-function 600 "invalid" (EffectGraph 0 []
+    [EffectBasicBlock 0 [] [Compute 3 Copy [Register 3]] (SSAReturn (Register 3))])
+    | Left (BridgeEffectRejected _) = True
+    | _ = False
+
+bridge66-bad-literal-law : Bool
+bridge66-bad-literal-law =
+  bridge-effect-function 600 "invalid" (EffectGraph 0 []
+    [EffectBasicBlock 0 [] [] (SSAReturn (Constant (pos 9223372036854775808)))])
+    | Left (BridgeEffectRejected _) = True
+    | _ = False
+
+bridge66-reject-phi-law : Bool
+bridge66-reject-phi-law =
+  bridge-effect-function 600 "invalid" (EffectGraph 0 []
+    [EffectBasicBlock 0 [] [] (SSAJump 4),
+     EffectBasicBlock 4 [Merge 0 7 []] [] (SSAReturn (Register 7))])
+    | Left (BridgeEffectRejected _) = True
+    | _ = False
+
+bridge66-typed-check-law : Bool
+bridge66-typed-check-law = bridge-effect-function 600 "chain" bridge66-chain
+  | Left _ = False
+  | Right source =
+      typed-compile-object LegacySSE2 [cfg-signature source] source
+        | Left _ = False
+        | Right object = nat-equal? 1 (static-input-arity object)
+
+bridge66-scalar : ScalarFunction
+bridge66-scalar = ScalarDefinition "main" [] [ScalarBits ScalarI64 7,
+  ScalarBits ScalarI64 5,ScalarWordBinary Add (FPLocal 0) (FPLocal 1)] ScalarI64 (FPLocal 2)
+
+bridge66-scalar-publication-law : Bool
+bridge66-scalar-publication-law =
+  scalar-check-function (scalar-signatures [bridge66-scalar]) bridge66-scalar
+    | Left _ = False
+    | Right checked =
+        scalar-compile-checked-for LegacySSE2 (scalar-signatures [bridge66-scalar]) checked
+          | Left _ = False
+          | Right scalar =
+              typed-compile-object LegacySSE2 (scalar-signatures [bridge66-scalar]) (cfg-from-scalar bridge66-scalar)
+                | Left _ = False
+                | Right canonical = byte-vector=? (elf-file-bytes (static-input-elf scalar))
+                    (elf-file-bytes (static-input-elf canonical))
+
+bridge66-scalar-baseline-law : Bool
+bridge66-scalar-baseline-law =
+  scalar-check-function (scalar-signatures [bridge66-scalar]) bridge66-scalar
+    | Left _ = False
+    | Right checked =
+        scalar-compile-checked-baseline-for LegacySSE2 (scalar-signatures [bridge66-scalar]) checked
+          | Left _ = False
+          | Right _ = True
+
+bridge66-effect-executable-law : Bool
+bridge66-effect-executable-law = native44-accepts? [native44-main,native44-leaf]
+
+bridge66-effect-baseline-law : Bool
+bridge66-effect-baseline-law = prepare-native-objects-baseline 600 "main" [native44-main,native44-leaf]
+  | Left _ = False
+  | Right objects = nat-equal? 2 (length objects)
+
+bridge66-runtime-executable-law : Bool
+bridge66-runtime-executable-law = typed44-image-law
+
+bridge66-runtime-baseline-law : Bool
+bridge66-runtime-baseline-law = prepare-native-runtime-baseline 600 "main" [typed44-main,typed44-leaf]
+  | Left _ = False
+  | Right objects = nat-equal? 2 (length objects)
+
+bridge66-runtime-contract-law : Bool
+bridge66-runtime-contract-law =
+  prepare-native-runtime 600 "main"
+    [typed44-main, HFunction "typed_leaf" 0 [] [] Unsigned64 [HBlock 0 [] [] (HReturn (LiteralAtom 77))]]
+    | Left (NativeSignatureMismatch _ _) = True
+    | _ = False
+
+bridge66-call-order-law : Bool
+bridge66-call-order-law =
+  bridge-effect-function 600 "caller" (EffectGraph 13 []
+    [EffectBasicBlock 13 [] [Invoke 7 "first" [], Invoke 3 "second" [Register 7]]
+      (SSAReturn (Register 3))])
+    | Right (CFGDefinition _ _ _
+        [CFGBlock [] [CFGValue (ScalarCall first []),CFGValue (ScalarCall second [FPLocal 0])]
+          (CFGReturn (FPLocal 1))] ScalarI64) =
+          primStringEquality first "first" and primStringEquality second "second"
+    | _ = False
+
+bridge66-trap-law : Bool
+bridge66-trap-law =
+  bridge-effect-function 600 "fault" (EffectGraph 1 [] [EffectBasicBlock 1 [] [] (SSATrap 123)])
+    | Right (CFGDefinition _ [] [] [CFGBlock [] [] CFGTrap] ScalarI64) = True
+    | _ = False

@@ -34,6 +34,7 @@ typedef struct InferEnv {
   InferEnvResolver resolver;
   InferEnvFreeVarsResolver free_vars_resolver;
   void *resolver_context;
+  bool lisp_semantics; /* (f) always calls f, whatever is known of its type */
 } InferEnv;
 
 InferEnv *infer_env_create(void);

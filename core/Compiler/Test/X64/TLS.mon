@@ -1,0 +1,316 @@
+;;; Cycle 60 native laws. These must be evaluated by monadc; the Python,
+;;; GNU and pthread campaigns do not evaluate these Monad definitions.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.TLSLayout
+import Compiler.Driver.Globals
+
+module Compiler.Test.X64.TLS where
+
+tls60-init : GlobalDefinition
+tls60-init = GlobalTLSObject "init60" ScalarI64 (GlobalBits 17)
+
+tls60-zero : GlobalDefinition
+tls60-zero = GlobalTLSStorage "zero60" 1048577 4096 GlobalZeroFill
+
+tls60-definitions : List GlobalDefinition
+tls60-definitions = [tls60-zero,tls60-init]
+
+tls60-signatures : List ScalarSignature
+tls60-signatures = global-signatures tls60-definitions ++ [ScalarDataContract "ordinary60" ScalarI64 True]
+
+tls60-context : ScalarContext
+tls60-context = ScalarTypes [ScalarI64,ScalarPtr] []
+
+tls60-role-law : Bool
+tls60-role-law =
+  scalar-find-data "init60" tls60-signatures
+    | Nothing =
+        scalar-find-signature "init60" tls60-signatures
+          | Nothing =
+              scalar-find-tls "ordinary60" tls60-signatures
+                | Nothing = True
+                | _ = False
+          | _ = False
+    | _ = False
+
+tls60-address-law : Bool
+tls60-address-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSAddress "zero60")
+    | Right ScalarPtr = True
+    | _ = False
+
+tls60-load-law : Bool
+tls60-load-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSLoad "init60" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+tls60-store-law : Bool
+tls60-store-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSStore "init60" ScalarI64 (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+tls60-address-only-law : Bool
+tls60-address-only-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSLoad "zero60" ScalarPtr)
+    | Left (ScalarAddressOnlyGlobal _) = True
+    | _ = False
+
+tls60-global-reject-law : Bool
+tls60-global-reject-law =
+  scalar-infer tls60-signatures tls60-context (ScalarGlobalAddress "init60")
+    | Left (ScalarMissingData _) = True
+    | _ = False
+
+tls60-ordinary-reject-law : Bool
+tls60-ordinary-reject-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSAddress "ordinary60")
+    | Left (ScalarMissingTLS _) = True
+    | _ = False
+
+tls60-type-reject-law : Bool
+tls60-type-reject-law =
+  scalar-infer tls60-signatures tls60-context (ScalarTLSStore "init60" ScalarPtr (FPParameter 1))
+    | Left (ScalarGlobalRepresentation _ _ _) = True
+    | _ = False
+
+tls60-template-init-law : Bool
+tls60-template-init-law =
+  global-check-initializers tls60-signatures tls60-definitions
+    | Right _ = True
+    | _ = False
+
+tls60-initial-relocation-reject-law : Bool
+tls60-initial-relocation-reject-law =
+  global-check-initializer tls60-signatures (GlobalTLSObject "ptr60" ScalarPtr (GlobalDataPointer "ordinary60" 0))
+    | Left (GlobalBadStorageInitializer _) = True
+    | _ = False
+
+tls60-global-pointer-reject-law : Bool
+tls60-global-pointer-reject-law =
+  global-check-initializer tls60-signatures (GlobalObject "ptr60" ScalarPtr True (GlobalDataPointer "init60" 0))
+    | Left (GlobalMissingObject _ _) = True
+    | _ = False
+
+tls60-raw-field-reject-law : Bool
+tls60-raw-field-reject-law =
+  global-check-initializer tls60-signatures (GlobalTLSStorage "raw60" 8 8
+    (GlobalByteImage (zero-bytes 8) [GlobalDataField 0 "ordinary60" 0]))
+    | Left (GlobalBadStorageInitializer _) = True
+    | _ = False
+
+tls60-address-code-law : Bool
+tls60-address-code-law =
+  scalar-encode-machine (ScalarTLSDataAddress "init60")
+    | Right bytes = byte-vector=? bytes [100,72,139,4,37,0,0,0,0,72,141,128,0,0,0,0]
+    | _ = False
+
+tls60-reference-law : Bool
+tls60-reference-law =
+  scalar-machine-reference 64 (ScalarTLSDataAddress "init60")
+    | [ReferenceAt 76 "init60" TLSLocalOffset32 (pos 0)] = True
+    | _ = False
+
+tls60-prefix-law : Bool
+tls60-prefix-law =
+  symbol-relocation-invariants? (tls-address-bytes ++ [195])
+    [ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0)]
+
+tls60-addend-reject-law : Bool
+tls60-addend-reject-law =
+  not (symbol-reference-valid? tls-address-bytes (ReferenceAt 12 "init60" TLSLocalOffset32 (negsuc 3)))
+
+tls60-prefix-reject-law : Bool
+tls60-prefix-reject-law =
+  not (symbol-reference-valid? (101 ∷ drop-octets 1 tls-address-bytes)
+      (ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0)))
+
+tls60-span-reject-law : Bool
+tls60-span-reject-law =
+  not (symbol-span-clear? (ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0))
+      [ReferenceAt 5 "ordinary60" PCRelative32 (negsuc 3)])
+
+tls60-effect-reject-law : Bool
+tls60-effect-reject-law =
+  not (external-effects=? [ExternalTLSReadEffect "init60" ScalarI64]
+    [ExternalGlobalReadEffect "init60" ScalarI64])
+
+tls60-object : Either ELFError ELFObject
+tls60-object = write-elf64-call-object "read60" (tls-address-bytes ++ [195]) ["init60"]
+  [ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0)]
+
+tls60-readback-law : Bool
+tls60-readback-law =
+  tls60-object
+    | Left _ = False
+    | Right object =
+        readback-elf object ["init60"]
+          | Right _ = True
+          | _ = False
+
+tls60-mixed-role-law : Bool
+tls60-mixed-role-law =
+  write-elf64-call-object "read60" (tls-address-bytes ++ [72,141,5,0,0,0,0,195]) ["init60"]
+    [ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0),ReferenceAt 19 "init60" PCRelative32 (negsuc 3)]
+    | Left (MixedTLSRole _) = True
+    | _ = False
+
+tls60-self-role-law : Bool
+tls60-self-role-law =
+  write-elf64-call-object "read60" tls-address-bytes ["read60"]
+    [ReferenceAt 12 "read60" TLSLocalOffset32 (pos 0)]
+    | Left (MixedTLSRole _) = True
+    | _ = False
+
+tls60-data-header? : Nat → Nat → DataELF → Bool
+tls60-data-header? kind size object =
+  let file = data-object-file object in
+  elf-section-header-offset file
+    | Nothing = False
+    | Just at =
+        field-is (nat-add at 68) 4 kind file and
+        field-is (nat-add at 72) 8 1027 file and
+        field-is (nat-add at 96) 8 size file and
+        data-tls-symbol-valid? object at
+
+tls60-tdata-law : Bool
+tls60-tdata-law =
+  write-tls-data-object "init60" 8 8 [17,0,0,0,0,0,0,0]
+    | Left _ = False
+    | Right object = tls60-data-header? 1 8 object and data-object-tls? object and not (data-object-zero? object)
+
+tls60-tbss-law : Bool
+tls60-tbss-law =
+  write-tls-data-object "zero60" 4096 1048577 []
+    | Left _ = False
+    | Right object =
+        tls60-data-header? 8 1048577 object and data-object-zero? object and
+        nat-equal? (length (data-object-content object)) 0 and nat-less? (length (data-object-file object)) 8192
+
+tls60-tdata-size-reject-law : Bool
+tls60-tdata-size-reject-law =
+  write-tls-data-object "bad60" 8 8 [1,2]
+    | Left (DataInvalidShape _) = True
+    | _ = False
+
+tls60-provider-symbol-tamper-law : Bool
+tls60-provider-symbol-tamper-law =
+  write-tls-data-object "zero60" 4096 1048577 []
+    | Right (DataTLSRelocatable name alignment size content file) =
+        patch-range 4148 [17] file
+          | Left _ = False
+          | Right changed =
+              readback-data-object (DataTLSRelocatable name alignment size content changed)
+                | Left _ = True
+                | _ = False
+    | _ = False
+
+tls60-plan : Either TLSLayoutError TLSLayout
+tls60-plan =
+  write-tls-data-object "zero60" 4096 1048577 []
+    | Left err = Left (TLSProviderFailure err)
+    | Right zero =
+        write-tls-data-object "init60" 8 8 [17,0,0,0,0,0,0,0]
+          | Left err = Left (TLSProviderFailure err)
+          | Right initialized = tls-plan [zero,initialized]
+
+tls60-template-layout-law : Bool
+tls60-template-layout-law =
+  tls60-plan
+    | Left _ = False
+    | Right layout =
+        nat-equal? (tls-alignment layout) 4096 and
+        nat-equal? (tls-memory-size layout) 1052673 and
+        nat-equal? (tls-block-size layout) 1056768 and
+        byte-vector=? (tls-template-bytes layout) [17,0,0,0,0,0,0,0]
+
+tls60-offset-law : Bool
+tls60-offset-law =
+  tls60-plan
+    | Left _ = False
+    | Right layout =
+        tls-offset "init60" layout
+          | Right (negsuc 1056767) =
+              tls-offset "zero60" layout
+                | Right (negsuc 1052671) = True
+                | _ = False
+          | _ = False
+
+tls60-patch-law : Bool
+tls60-patch-law =
+  tls60-plan
+    | Left _ = False
+    | Right layout =
+        let ref = ReferenceAt 12 "init60" TLSLocalOffset32 (pos 0) in
+        tls-patch-site layout ref (tls-address-bytes ++ [195])
+          | Left _ = False
+          | Right bytes =
+              tls-check-site? layout ref bytes and
+              byte-vector=? (take-octets 12 bytes) tls-address-prefix and
+              byte-vector=? (drop-octets 16 bytes) [195]
+
+tls60-missing-provider-law : Bool
+tls60-missing-provider-law =
+  tls60-plan
+    | Left _ = False
+    | Right layout =
+        tls-offset "missing60" layout
+          | Left (TLSMissingProvider _) = True
+          | _ = False
+
+tls60-scalar-source : ScalarFunction
+tls60-scalar-source = ScalarDefinition "main" []
+  [ScalarTLSLoad "init60" ScalarI64,
+   ScalarTLSStore "init60" ScalarI64 (FPLocal 0),
+   ScalarTLSLoad "init60" ScalarI64] ScalarI64 (FPLocal 2)
+
+tls60-cfg-source : TypedCFGFunction
+tls60-cfg-source = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarTLSAddress "init60")] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarPtr] [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 0))] (CFGReturn (FPLocal 0))]
+  ScalarI64
+
+tls60-scalar-compile-law : Bool
+tls60-scalar-compile-law =
+  compile-global-scalar-objects LegacySSE2 [] tls60-definitions [tls60-scalar-source]
+    | Right (GlobalObjects [input] [zero,initialized]) =
+        static-has-tls-reference? (static-input-references input) and
+        data-object-tls? zero and data-object-tls? initialized
+    | _ = False
+
+tls60-cfg-compile-law : Bool
+tls60-cfg-compile-law =
+  compile-global-cfg-objects LegacySSE2 [] tls60-definitions [tls60-cfg-source]
+    | Right (GlobalObjects [input] _) = static-has-tls-reference? (static-input-references input)
+    | _ = False
+
+tls60-closed-runtime-reject-law : Bool
+tls60-closed-runtime-reject-law =
+  compile-global-scalar-objects LegacySSE2 [] tls60-definitions [tls60-scalar-source]
+    | Right (GlobalObjects codes objects) =
+        link-global-executable "main" codes objects
+          | Left (GlobalUnsupportedTLS _) = True
+          | _ = False
+    | _ = False

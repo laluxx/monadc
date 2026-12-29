@@ -1,5 +1,6 @@
 ;;; Native.mon --- textual word source through the checked native pipeline
 
+import Builtin.Bool
 import Builtin.String
 import Builtin.List
 import Builtin.Nat
@@ -18,10 +19,11 @@ import Compiler.Pass.Erasure.Verify
 import Compiler.Pass.TypedCFG.EffectBridge
 import Compiler.Driver.TypedCFG
 import Compiler.Target.X64.SSE2
+import Compiler.Format.ELF64.Write
 import Compiler.Format.ELF64.StaticLink
 import Compiler.Support.Bytes
 
-module Compiler.Bootstrap.Text.Native [compile-word-native, read-native, compile-loaded]
+module Compiler.Bootstrap.Text.Native [compile-word-native, read-native, compile-loaded, compile-loaded-as]
 
 
 native-cfg-error : CFGCompileError → String
@@ -56,14 +58,24 @@ native-text-functions (source ∷ rest) =
                       | Right later = Right (typed ∷ later)
 
 
-native-text-image : LoweredTextModule → Either String ByteVector
-native-text-image lowered =
+native-text-image : Bool → LoweredTextModule → Either String ByteVector
+native-text-image object lowered =
   native-text-functions (symbol-functions (lowered-functions lowered))
     | Left message = Left message
-    | Right functions =
-        compile-cfg-executable LegacySSE2 "main" functions
-          | Left err = Left (native-cfg-error err)
-          | Right image = Right (static-executable-bytes image)
+    | Right functions = native-image object functions
+
+
+| One checked ELF object per function. Never discard other definitions.
+native-image : Bool → List TypedCFGFunction → Either String ByteVector
+native-image True functions =
+  compile-cfg-objects LegacySSE2 functions
+    | Left err = Left (native-cfg-error err)
+    | Right (one ∷ []) = Right (elf-file-bytes (static-input-elf one))
+    | Right _ = Left "native: --emit-obj requires exactly one function"
+native-image False functions =
+  compile-cfg-executable LegacySSE2 "main" functions
+    | Left err = Left (native-cfg-error err)
+    | Right image = Right (static-executable-bytes image)
 
 
 | Read one module. `imported` is the name it is imported by, or "" for the
@@ -94,7 +106,11 @@ located imported message =
   else primStringAppend "import " (primStringAppend imported (primStringAppend ": " message))
 
 compile-loaded : Loading → Either String ByteVector
-compile-loaded loading =
+compile-loaded loading = compile-loaded-as False loading
+
+
+compile-loaded-as : Bool → Loading → Either String ByteVector
+compile-loaded-as object loading =
   link-loaded loading
     | Left err = Left (primStringAppend "resolver: " (text-error-message err))
     | Right syntax =
@@ -103,7 +119,7 @@ compile-loaded loading =
           | Right resolved =
               lower-text-module resolved
                 | Left err = Left (primStringAppend "lowering: " (text-error-message err))
-                | Right lowered = native-text-image lowered
+                | Right lowered = native-text-image object lowered
 
 | A program of one module.
 compile-word-native : String → Either String ByteVector

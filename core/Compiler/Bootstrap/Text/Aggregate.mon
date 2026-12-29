@@ -1,0 +1,511 @@
+;;; Aggregate.mon --- Pass finite sums of scalar fields by value
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Data.Maybe
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Match
+
+module Compiler.Bootstrap.Text.Aggregate where
+
+
+| Each argument has a nominal tag followed by the fields of each alternative
+| in declaration order. Inactive fields carry typed zeroes. A clause sees
+| only the fields belonging to the tag it matched. The ordinary matcher
+| checks coverage and the ordinary lowering checks every active field.
+data Shapes :: Set
+  ShapesOf : List TextData → List TextFunction → Shapes
+
+variants-of : String → List TextData → List TextCase
+variants-of _ [] = []
+variants-of typ (Variants owner cases _ ∷ rest) =
+  if primStringEquality typ owner then cases else variants-of typ rest
+variants-of typ (_ ∷ rest) = variants-of typ rest
+
+fields-of : List TextCase → List String
+fields-of [] = []
+fields-of (CaseFields _ fields ∷ rest) = Builtin.List._++_ fields (fields-of rest)
+
+has-variants? : List TextData → Bool
+has-variants? [] = False
+has-variants? (Variants _ _ _ ∷ _) = True
+has-variants? (_ ∷ rest) = has-variants? rest
+
+scalar-fields : List String → Either TextFrontendError ()
+scalar-fields [] = Right ()
+scalar-fields (typ ∷ rest) =
+  if primStringEquality typ "Signed64" or primStringEquality typ "Boolean64"
+  then scalar-fields rest
+  else Left (UnsupportedRuntimeType typ)
+
+tag-types : List TextData → Either TextFrontendError (List TextData)
+tag-types [] = Right []
+tag-types (Variants typ cases span ∷ rest) =
+  scalar-fields (fields-of cases)
+    | Left err = Left err
+    | Right _ = tag-types (Data typ (case-names cases) span ∷ rest)
+tag-types (first ∷ rest) =
+  tag-types rest
+    | Left err = Left err
+    | Right later = Right (first ∷ later)
+
+expanded-chain : List TextData → List String → Either TextFrontendError (List String)
+expanded-chain _ [] = Right []
+expanded-chain _ (typ ∷ []) = Right [typ]
+expanded-chain types (typ ∷ rest) =
+  expanded-chain types rest
+    | Left err = Left err
+    | Right later = Right (typ ∷ Builtin.List._++_ (fields-of (variants-of typ types)) later)
+
+
+| The matcher numbers its parameters in order. A whole-value binder keeps
+| its tag name and forwards the adjacent anonymous parameters by index.
+data Forward :: Set
+  LocalFields : String → String → Forward
+  Forwarded : String → String → Nat → Forward
+
+data Expanded :: Set
+  ExpandedRow : List TextPattern → List Forward → Expanded
+
+ignored : List String → TextSpan → List TextPattern
+ignored [] _ = []
+ignored (_ ∷ rest) span = WildcardPattern span ∷ ignored rest span
+
+bindings : List String → TextSpan → List TextPattern
+bindings [] _ = []
+bindings (name ∷ rest) span =
+  if primStringEquality name "_" then WildcardPattern span ∷ bindings rest span
+  else NamePattern name span ∷ bindings rest span
+
+case-patterns : String → List String → TextSpan → List TextCase →
+                Either TextFrontendError (List TextPattern)
+case-patterns con _ span [] = Left (UnknownConstructor con span)
+case-patterns con names span (CaseFields first fields ∷ rest) =
+  if primStringEquality con first
+  then active-patterns con names span fields rest
+  else later-patterns fields span (case-patterns con names span rest)
+
+active-patterns : String → List String → TextSpan → List String → List TextCase →
+                  Either TextFrontendError (List TextPattern)
+active-patterns con names span fields rest =
+  if nat-equal? (length names) (length fields)
+  then Right (Builtin.List._++_ (bindings names span) (ignored (fields-of rest) span))
+  else Left (InvalidSourceArity con (length fields) (length names))
+
+later-patterns : List String → TextSpan → Either TextFrontendError (List TextPattern) →
+                 Either TextFrontendError (List TextPattern)
+later-patterns _ _ (Left err) = Left err
+later-patterns fields span (Right later) = Right (Builtin.List._++_ (ignored fields span) later)
+
+tag-pattern : String → List String → TextSpan → List TextCase → Either TextFrontendError Expanded
+tag-pattern con names span cases =
+  case-patterns con names span cases
+    | Left err = Left err
+    | Right parts = Right (ExpandedRow (NamePattern con span ∷ parts) [])
+
+expand-pattern : String → List TextCase → Nat → TextPattern → Either TextFrontendError Expanded
+expand-pattern _ [] _ pattern = Right (ExpandedRow [pattern] [])
+expand-pattern _ cases _ (FieldPattern con names span) = tag-pattern con names span cases
+expand-pattern typ cases index (NamePattern name span) =
+  if capital-name? name then tag-pattern name [] span cases
+  else Right (ExpandedRow (NamePattern name span ∷ ignored (fields-of cases) span) [Forwarded name typ (S index)])
+expand-pattern _ cases _ (WildcardPattern span) =
+  Right (ExpandedRow (WildcardPattern span ∷ ignored (fields-of cases) span) [])
+expand-pattern _ _ _ (NumberPattern _ span) = Left (MismatchedRuntimeType span)
+expand-pattern _ _ _ (BooleanPattern _ span) = Left (MismatchedRuntimeType span)
+
+expand-patterns : List TextData → List String → List TextPattern → Nat →
+                  Either TextFrontendError Expanded
+expand-patterns _ (_ ∷ []) [] _ = Right (ExpandedRow [] [])
+expand-patterns types (typ ∷ rest) (pattern ∷ more) index =
+  expand-pattern typ (variants-of typ types) index pattern
+    | Left err = Left err
+    | Right (ExpandedRow parts names) =
+        expand-patterns types rest more (nat-add index (length parts))
+          | Left err = Left err
+          | Right (ExpandedRow later forwards) =
+              Right (ExpandedRow (Builtin.List._++_ parts later) (Builtin.List._++_ names forwards))
+expand-patterns _ chain pats _ = Left (InvalidSourceArity "clause" (nat-sub (length chain) 1) (length pats))
+
+
+| Never infer source arity from the expanded list. Every call is partitioned
+| according to its original declaration before a single slot is inserted.
+signature-of : String → List TextFunction → List String
+signature-of _ [] = []
+signature-of name (Function first chain _ _ ∷ rest) =
+  if primStringEquality name first then chain else signature-of name rest
+
+inactive : List String → TextSpan → List TextExpression
+inactive [] _ = []
+inactive (typ ∷ rest) span =
+  if primStringEquality typ "Boolean64" then BooleanExpression False span ∷ inactive rest span
+  else NumberExpression (pos 0) span ∷ inactive rest span
+
+case-values : String → List TextExpression → TextSpan → List TextCase →
+              Either TextFrontendError (List TextExpression)
+case-values con _ span [] = Left (UnknownConstructor con span)
+case-values con args span (CaseFields first fields ∷ rest) =
+  if primStringEquality con first
+  then active-values con args span fields rest
+  else later-values fields span (case-values con args span rest)
+
+active-values : String → List TextExpression → TextSpan → List String → List TextCase →
+                Either TextFrontendError (List TextExpression)
+active-values con args span fields rest =
+  if nat-equal? (length args) (length fields)
+  then Right (Builtin.List._++_ args (inactive (fields-of rest) span))
+  else Left (InvalidSourceArity con (length fields) (length args))
+
+later-values : List String → TextSpan → Either TextFrontendError (List TextExpression) →
+               Either TextFrontendError (List TextExpression)
+later-values _ _ (Left err) = Left err
+later-values fields span (Right later) = Right (Builtin.List._++_ (inactive fields span) later)
+
+tag-values : String → List TextExpression → TextSpan → List TextCase →
+             Either TextFrontendError (List TextExpression)
+tag-values con args span cases =
+  case-values con args span cases
+    | Left err = Left err
+    | Right parts = Right (VariableExpression con span ∷ parts)
+
+slot-values : List String → Nat → TextSpan → List TextExpression
+slot-values [] _ _ = []
+slot-values (_ ∷ rest) index span =
+  VariableExpression (primShowNat index) span ∷ slot-values rest (S index) span
+
+forward-value : String → String → TextSpan → List TextCase → List Forward →
+                Either TextFrontendError (List TextExpression)
+forward-value _ name span cases [] = tag-values name [] span cases
+forward-value typ name span cases (LocalFields first owner ∷ rest) =
+  if primStringEquality name first
+  then local-values typ name span owner (fields-of cases)
+  else forward-value typ name span cases rest
+forward-value typ name span cases (Forwarded first owner start ∷ rest) =
+  if primStringEquality name first
+  then checked-forward typ name span owner start (fields-of cases)
+  else forward-value typ name span cases rest
+
+checked-forward : String → String → TextSpan → String → Nat → List String →
+                  Either TextFrontendError (List TextExpression)
+checked-forward typ name span owner start fields =
+  if primStringEquality typ owner
+  then Right (VariableExpression name span ∷ slot-values fields start span)
+  else Left (MismatchedRuntimeType span)
+
+expand-argument : String → List TextCase → List Forward → TextExpression →
+                  Either TextFrontendError (List TextExpression)
+expand-argument _ [] _ expr = Right [expr]
+expand-argument typ cases names (VariableExpression name span) = forward-value typ name span cases names
+expand-argument _ cases _ (ApplyExpression con args span) = tag-values con args span cases
+expand-argument _ _ _ expr = Left (UnsupportedForm (expression-span expr) "a constructor or forwarded argument")
+
+expand-arguments : List TextData → List Forward → List String → List TextExpression →
+                   Either TextFrontendError (List TextExpression)
+expand-arguments _ _ (_ ∷ []) [] = Right []
+expand-arguments types names (typ ∷ chain) (arg ∷ args) =
+  expand-argument typ (variants-of typ types) names arg
+    | Left err = Left err
+    | Right parts =
+        expand-arguments types names chain args
+          | Left err = Left err
+          | Right rest = Right (Builtin.List._++_ parts rest)
+expand-arguments _ _ chain args = Left (InvalidSourceArity "call" (nat-sub (length chain) 1) (length args))
+
+chain-result : List String → String
+chain-result [] = ""
+chain-result (typ ∷ []) = typ
+chain-result (_ ∷ rest) = chain-result rest
+
+producer-type : Shapes → TextExpression → String
+producer-type (ShapesOf types functions) (ApplyExpression name _ _) =
+  aggregate-type types (chain-result (signature-of name functions))
+producer-type _ _ = ""
+
+aggregate-type : List TextData → String → String
+aggregate-type types typ =
+  variants-of typ types
+    | [] = ""
+    | _ = typ
+
+| Keep the usual flat call when all arguments are already scalarized.
+has-producer? : Shapes → List TextExpression → Bool
+has-producer? _ [] = False
+has-producer? shapes (arg ∷ rest) =
+  if primStringEquality (producer-type shapes arg) "" then has-producer? shapes rest else True
+
+expand-call : Shapes → List Forward → String → List TextExpression → TextSpan →
+              Either TextFrontendError TextExpression
+expand-call (ShapesOf types functions) names name args span =
+  signature-of name functions
+    | [] = Right (ApplyExpression name args span)
+    | chain = prepare-call (ShapesOf types functions) names name chain args span
+
+prepare-call : Shapes → List Forward → String → List String → List TextExpression → TextSpan →
+               Either TextFrontendError TextExpression
+prepare-call shapes names name chain args span =
+  if has-producer? shapes args
+  then ordered-call shapes names name chain args span 0 []
+  else flat-call shapes names name chain args span
+
+flat-call : Shapes → List Forward → String → List String → List TextExpression → TextSpan →
+            Either TextFrontendError TextExpression
+flat-call (ShapesOf types _) names name chain args span =
+  expand-arguments types names chain args
+    | Left err = Left err
+    | Right values = Right (ApplyExpression name values span)
+
+| Bind every operand in source order before inlining a producer. Generated
+| names are local to the call and cannot be written by a source program.
+ordered-call : Shapes → List Forward → String → List String → List TextExpression → TextSpan →
+               Nat → List TextExpression → Either TextFrontendError TextExpression
+ordered-call _ _ name (_ ∷ []) [] span _ done = Right (ApplyExpression name done span)
+ordered-call (ShapesOf types functions) names name (typ ∷ chain) (arg ∷ args) span index done =
+  let key = local-slot "call" index in
+  let fields = fields-of (variants-of typ types) in
+  let slots = local-slots key 0 (typ ∷ fields) span in
+  ordered-call (ShapesOf types functions) names name chain args span (S index) (Builtin.List._++_ done slots)
+    | Left err = Left err
+    | Right inner = bind-argument (ShapesOf types functions) names key typ arg inner span
+ordered-call _ _ name chain args _ _ _ = Left (InvalidSourceArity name (nat-sub (length chain) 1) (length args))
+
+bind-argument : Shapes → List Forward → String → String → TextExpression → TextExpression →
+                TextSpan → Either TextFrontendError TextExpression
+bind-argument (ShapesOf types functions) names key typ arg body span =
+  producer-type (ShapesOf types functions) arg
+    | "" = bind-flat types names key typ arg body span
+    | owner =
+        if primStringEquality typ owner then Right (BindWords key typ arg body span)
+        else Left (MismatchedRuntimeType span)
+
+bind-flat : List TextData → List Forward → String → String → TextExpression → TextExpression →
+            TextSpan → Either TextFrontendError TextExpression
+bind-flat types names key typ arg body span =
+  let cases = variants-of typ types in
+  expand-argument typ cases names arg
+    | Left err = Left err
+    | Right values = bind-slots key 0 (typ ∷ fields-of cases) values body span
+
+| Bare payload constructors cannot be used as their numeric tag, even
+| inside a discarded let binding. Only tag-values inserts such references.
+payload-arity : String → List TextData → Nat
+payload-arity _ [] = 0
+payload-arity name (Variants _ cases _ ∷ rest) =
+  nat-add (case-arity name cases) (payload-arity name rest)
+payload-arity name (_ ∷ rest) = payload-arity name rest
+
+case-arity : String → List TextCase → Nat
+case-arity _ [] = 0
+case-arity name (CaseFields con fields ∷ rest) =
+  if primStringEquality name con then length fields else case-arity name rest
+
+expand-body : Shapes → List Forward → TextExpression → Either TextFrontendError TextExpression
+expand-body (ShapesOf types _) _ (VariableExpression name span) =
+  payload-arity name types
+    | Z = Right (VariableExpression name span)
+    | S n = Left (InvalidSourceArity name (S n) 0)
+expand-body shapes names (ApplyExpression name args span) =
+  expand-bodies shapes names args
+    | Left err = Left err
+    | Right values = expand-call shapes names name values span
+expand-body shapes names (PrimitiveExpression op args span) =
+  expand-bodies shapes names args
+    | Left err = Left err
+    | Right values = Right (PrimitiveExpression op values span)
+expand-body shapes names (ConditionalExpression test yes no span) =
+  expand-bodies shapes names [test, yes, no]
+    | Left err = Left err
+    | Right (a ∷ b ∷ c ∷ []) = Right (ConditionalExpression a b c span)
+    | Right _ = Left (UnexpectedToken span "conditional")
+expand-body shapes names (LetExpression name value body span) =
+  expand-body shapes names value
+    | Left err = Left err
+    | Right bound = expand-let shapes names name bound body span
+expand-body _ _ expr = Right expr
+
+expand-bodies : Shapes → List Forward → List TextExpression →
+                Either TextFrontendError (List TextExpression)
+expand-bodies _ _ [] = Right []
+expand-bodies shapes names (first ∷ rest) =
+  expand-body shapes names first
+    | Left err = Left err
+    | Right value =
+        expand-bodies shapes names rest
+          | Left err = Left err
+          | Right later = Right (value ∷ later)
+
+| The source lexer cannot spell these slot names. Evaluate fields in
+| order, before introducing the source binder. Each is held exactly once.
+local-slot : String → Nat → String
+local-slot name index = primStringAppend (primShowNat index) (primStringAppend "#" name)
+
+local-slots : String → Nat → List String → TextSpan → List TextExpression
+local-slots _ _ [] _ = []
+local-slots name index (_ ∷ rest) span =
+  VariableExpression (local-slot name index) span ∷ local-slots name (S index) rest span
+
+local-values : String → String → TextSpan → String → List String →
+               Either TextFrontendError (List TextExpression)
+local-values typ name span owner fields =
+  if primStringEquality typ owner
+  then Right (VariableExpression name span ∷ local-slots name 0 fields span)
+  else Left (MismatchedRuntimeType span)
+
+constructor-owner : String → List TextData → String
+constructor-owner _ [] = ""
+constructor-owner name (Variants typ cases _ ∷ rest) =
+  constructor-position name (case-names cases) 0
+    | Just _ = typ
+    | Nothing = constructor-owner name rest
+constructor-owner name (_ ∷ rest) = constructor-owner name rest
+
+bound-owner : String → List Forward → List TextData → String
+bound-owner name [] types = constructor-owner name types
+bound-owner name (Forwarded first owner _ ∷ rest) types =
+  if primStringEquality name first then owner else bound-owner name rest types
+bound-owner name (LocalFields first owner ∷ rest) types =
+  if primStringEquality name first then owner else bound-owner name rest types
+
+value-owner : TextExpression → List Forward → List TextData → String
+value-owner (ApplyExpression con _ _) _ types = constructor-owner con types
+value-owner (VariableExpression name _) names types = bound-owner name names types
+value-owner _ _ _ = ""
+
+expand-let : Shapes → List Forward → String → TextExpression → TextExpression → TextSpan →
+             Either TextFrontendError TextExpression
+expand-let (ShapesOf types functions) names name bound body span =
+  producer-type (ShapesOf types functions) bound
+    | "" = ordinary-binding (ShapesOf types functions) names name bound body span
+    | typ =
+        expand-body (ShapesOf types functions) (LocalFields name typ ∷ names) body
+          | Left err = Left err
+          | Right result =
+              let key = primStringAppend "#result#" name in
+              let fields = fields-of (variants-of typ types) in
+              let tag = VariableExpression (local-slot key 0) span in
+              bind-slots name 0 fields (local-slots key 1 fields span) (LetExpression name tag result span) span
+                | Left err = Left err
+                | Right inner = Right (BindWords key typ bound inner span)
+
+ordinary-binding : Shapes → List Forward → String → TextExpression → TextExpression → TextSpan →
+                   Either TextFrontendError TextExpression
+ordinary-binding (ShapesOf types functions) names name bound body span =
+  let typ = value-owner bound names types in
+  expand-binding (ShapesOf types functions) names name bound body span typ (variants-of typ types)
+
+expand-binding : Shapes → List Forward → String → TextExpression → TextExpression → TextSpan →
+                 String → List TextCase → Either TextFrontendError TextExpression
+expand-binding shapes names name value body span _ [] =
+  expand-body shapes names body
+    | Left err = Left err
+    | Right result = Right (LetExpression name value result span)
+expand-binding shapes names name value body span typ cases =
+  expand-argument typ cases names value
+    | Left err = Left err
+    | Right [] = Left (MismatchedRuntimeType span)
+    | Right (tag ∷ fields) =
+        expand-body shapes (LocalFields name typ ∷ names) body
+          | Left err = Left err
+          | Right result = bind-slots name 0 (fields-of cases) fields (LetExpression name tag result span) span
+
+bind-slots : String → Nat → List String → List TextExpression → TextExpression → TextSpan →
+             Either TextFrontendError TextExpression
+bind-slots _ _ [] [] body _ = Right body
+bind-slots name index (typ ∷ types) (value ∷ fields) body span =
+  bind-slots name (S index) types fields body span
+    | Left err = Left err
+    | Right inner = Right (SlotLet (local-slot name index) typ value inner span)
+bind-slots _ _ _ _ _ span = Left (MismatchedRuntimeType span)
+
+
+expand-result : Shapes → List Forward → String → TextExpression → Either TextFrontendError TextExpression
+expand-result (ShapesOf types functions) names typ body =
+  variants-of typ types
+    | [] = expand-body (ShapesOf types functions) names body
+    | cases = result-tail (ShapesOf types functions) names typ cases body
+
+result-tail : Shapes → List Forward → String → List TextCase → TextExpression →
+              Either TextFrontendError TextExpression
+result-tail shapes names typ cases (ConditionalExpression test yes no span) =
+  expand-body shapes names test
+    | Left err = Left err
+    | Right condition =
+        result-tail shapes names typ cases yes
+          | Left err = Left err
+          | Right a =
+              result-tail shapes names typ cases no
+                | Left err = Left err
+                | Right b = Right (ConditionalExpression condition a b span)
+result-tail shapes names typ cases expr =
+  expand-body shapes names expr
+    | Left err = Left err
+    | Right value = result-value shapes names typ cases value
+
+result-value : Shapes → List Forward → String → List TextCase → TextExpression →
+               Either TextFrontendError TextExpression
+result-value shapes names typ cases value =
+  producer-type shapes value
+    | "" = result-parts names typ cases value
+    | actual =
+        if primStringEquality typ actual then Right value
+        else Left (MismatchedRuntimeType (expression-span value))
+
+result-parts : List Forward → String → List TextCase → TextExpression → Either TextFrontendError TextExpression
+result-parts names typ cases value =
+  expand-argument typ cases names value
+    | Left err = Left err
+    | Right parts = Right (ResultWords typ (fields-of cases) parts (expression-span value))
+
+expand-clauses : Shapes → List String → List TextClause → Either TextFrontendError (List TextClause)
+expand-clauses _ _ [] = Right []
+expand-clauses (ShapesOf types functions) chain (Clause pats body span ∷ rest) =
+  expand-patterns types chain pats 0
+    | Left err = Left err
+    | Right (ExpandedRow flat names) =
+        expand-result (ShapesOf types functions) names (chain-result chain) body
+          | Left err = Left err
+          | Right value =
+              expand-clauses (ShapesOf types functions) chain rest
+                | Left err = Left err
+                | Right later = Right (Clause flat value span ∷ later)
+
+expand-functions : Shapes → List TextFunction → Either TextFrontendError (List TextFunction)
+expand-functions _ [] = Right []
+expand-functions (ShapesOf types functions) (Function name chain clauses span ∷ rest) =
+  expanded-chain types chain
+    | Left err = Left err
+    | Right flat =
+        expand-clauses (ShapesOf types functions) chain clauses
+          | Left err = Left err
+          | Right rows =
+              expand-functions (ShapesOf types functions) rest
+                | Left err = Left err
+                | Right later = Right (Function name flat rows span ∷ later)
+
+elaborate-aggregates : String → List TextData → List TextFunction → Either TextFrontendError TextModule
+elaborate-aggregates main types functions =
+  if has-variants? types then elaborate-variants main types functions
+  else elaborate-module main types functions
+
+elaborate-variants : String → List TextData → List TextFunction → Either TextFrontendError TextModule
+elaborate-variants main types functions =
+  tag-types types
+    | Left err = Left err
+    | Right tags =
+        expand-functions (ShapesOf types functions) functions
+          | Left err = Left err
+          | Right expanded =
+              elaborate-functions tags expanded
+                | Left err = Left err
+                | Right defs = Right (Module main tags (mark-producers types defs))
+
+mark-producers : List TextData → List TextDefinition → List TextDefinition
+mark-producers _ [] = []
+mark-producers types (Definition name params chain body span ∷ rest) =
+  let typ = aggregate-type types (chain-result chain) in
+  let value = (if (primStringEquality typ "") body (WordProducer body span)) in
+  Definition name params chain value span ∷ mark-producers types rest

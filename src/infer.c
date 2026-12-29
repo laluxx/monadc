@@ -1,3 +1,4 @@
+#include "debug_flag.h"
 #include "infer.h"
 #include "compat.h"
 #include "compiler_diagnostic.h"
@@ -10,6 +11,7 @@
 #include "reader.h"
 #include "typeclass.h"
 #include "types.h"
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -157,6 +159,68 @@ static Type *infer_type_from_annotation(const char *name) {
       type_nominal_is_registered(name))
     return type;
   return type_unknown();
+}
+
+static bool names_variable(const AST *ast, const char *name) {
+  return ast && ast->type == AST_SYMBOL && ast->symbol &&
+         strcmp(ast->symbol, name) == 0;
+}
+
+/* Whether Lisp code asks if the variable NAME is nil or of some type. */
+static bool lisp_tests_variable(const AST *ast, const char *name) {
+  if (!ast || !name)
+    return false;
+  if (ast->type == AST_LAMBDA) {
+    for (int i = 0; i < ast->lambda.body_count; i++)
+      if (lisp_tests_variable(ast->lambda.body_exprs[i], name))
+        return true;
+    return false;
+  }
+  if (ast->type == AST_ARRAY) { /* A clause or binding in brackets */
+    for (size_t i = 0; i < ast->array.element_count; i++)
+      if (lisp_tests_variable(ast->array.elements[i], name))
+        return true;
+    return false;
+  }
+  if (ast->type != AST_LIST || !ast->list.count)
+    return false;
+  const AST *head = ast->list.items[0];
+  if (head && head->type == AST_SYMBOL && head->symbol) {
+    const char *text = head->symbol;
+    size_t length = strlen(text);
+    if (strcmp(text, "quote") == 0)
+      return false;
+    if (ast->list.count > 1 && names_variable(ast->list.items[1], name)) {
+      if (strcmp(text, "if") == 0 || strcmp(text, "when") == 0 ||
+          strcmp(text, "unless") == 0 || strcmp(text, "while") == 0)
+        return true;
+      if (ast->list.count == 2 && length > 1 &&
+          (text[length - 1] == 'p' || text[length - 1] == '?' ||
+           strcmp(text, "null") == 0 || strcmp(text, "not") == 0 ||
+           strcmp(text, "atom") == 0))
+        return true;
+    }
+    /* Compared with a symbol, it needn't be a number elsewhere. */
+    if (ast->list.count == 3 &&
+        (strcmp(text, "eq") == 0 || strcmp(text, "eq?") == 0 ||
+         strcmp(text, "equal") == 0 || strcmp(text, "equal?") == 0))
+      for (size_t i = 1; i < 3; i++) {
+        const AST *other = ast->list.items[3 - i];
+        if (names_variable(ast->list.items[i], name) && other &&
+            ((other->type == AST_LIST && other->list.count == 2 &&
+              names_variable(other->list.items[0], "quote")) ||
+             names_variable(other, "t") || names_variable(other, "nil")))
+          return true;
+      }
+    if (strcmp(text, "and") == 0 || strcmp(text, "or") == 0)
+      for (size_t i = 1; i < ast->list.count; i++)
+        if (names_variable(ast->list.items[i], name))
+          return true;
+  }
+  for (size_t i = 0; i < ast->list.count; i++)
+    if (lisp_tests_variable(ast->list.items[i], name))
+      return true;
+  return false;
 }
 
 static Type *infer_narrowing_predicate_type(const AST *condition,
@@ -873,7 +937,7 @@ void infer_constrain(InferCtx *ctx, Type *a, Type *b, int line, int col) {
         realloc(ctx->constraints, sizeof(TypeConstraint) * ctx->constraint_cap);
   }
   if (ctx->diagnostic_format != MON_DIAGNOSTIC_FORMAT_JSON &&
-      getenv("MONAD_INFER_CONSTRAINT_DEBUG")) {
+      MONAD_DEBUG_FLAG("MONAD_INFER_CONSTRAINT_DEBUG")) {
     fprintf(stderr, "[infer-constraint] %s:%d:%d %s ~ %s\n",
             ctx && ctx->filename ? ctx->filename : "<unknown>", line, col,
             type_to_string(a), type_to_string(b));
@@ -1006,7 +1070,7 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
   Substitution *s = ctx->subst;
   a = subst_apply_shallow(s, a);
   b = subst_apply_shallow(s, b);
-  if (getenv("MONAD_FIN_DEBUG") && line == 1395 &&
+  if (MONAD_DEBUG_FLAG("MONAD_FIN_DEBUG") && line == 1395 &&
       ((a && strstr(type_to_string(a), "Fin")) ||
        (b && strstr(type_to_string(b), "Fin")))) {
     fprintf(stderr,
@@ -2992,6 +3056,7 @@ TypeScheme *scheme_clone(TypeScheme *s) {
   }
   c->type = s->owns_type ? type_clone(s->type) : s->type;
   c->owns_type = s->owns_type;
+  c->nullary_procedure = s->nullary_procedure;
   if (s->owns_type && !c->type) {
     free(c->quantified);
     free(c);
@@ -5964,7 +6029,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
   case AST_SYMBOL: {
     TypeScheme *sc = infer_env_lookup(ctx, ast->symbol);
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
         (strcmp(ast->symbol, "fuel") == 0 || strcmp(ast->symbol, "env") == 0 ||
          strcmp(ast->symbol, "expand-level") == 0)) {
       const char *debug_type =
@@ -5972,7 +6037,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       fprintf(stderr, "[level-lambda-use] %s at %d:%d => %s\n", ast->symbol,
               ast->line, ast->column, debug_type);
     }
-    if (getenv("MONAD_MAT_INFER_DEBUG") &&
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
         strcmp(ast->symbol, "swap-rows") == 0)
       fprintf(stderr, "[matrix-scope] swap-rows symbol scheme=%s\n",
               sc && sc->type ? type_to_string(sc->type) : "(none)");
@@ -6036,6 +6101,10 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       break;
     }
     result = infer_instantiate(ctx, sc);
+    if (sc->nullary_procedure) {
+      result = type_arrow(type_unknown(), result);
+      result->arrow_is_nullary = true;
+    }
     break;
   }
 
@@ -6232,8 +6301,21 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         }
       }
 
+      /* What Lisp code tests may be nil or of another type than the branch
+       * after the test uses, so that use doesn't determine its type. */
+      if (ctx->env->lisp_semantics && pt &&
+          (!p->type_name || islower((unsigned char)p->type_name[0]))) {
+        Type *known = subst_apply(ctx->subst, pt);
+        if (known && known->kind == TYPE_VAR)
+          for (int body = 0; body < ast->lambda.body_count; body++)
+            if (lisp_tests_variable(ast->lambda.body_exprs[body], p->name)) {
+              pt = type_unknown();
+              break;
+            }
+      }
+
       param_types[i] = pt;
-      if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193) {
+      if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193) {
         const char *debug_type = type_to_string(pt);
         fprintf(stderr, "[level-lambda-param] %s : %s => %s\n", p->name,
                 p->type_name ? p->type_name : "(none)",
@@ -6275,6 +6357,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     for (int i = ast->lambda.param_count - 1; i >= first_visible_param; i--)
       arrow = type_arrow(param_types[i], arrow);
     free(param_types);
+    if (ast->lambda.param_count == 0 && ctx->env->lisp_semantics) {
+      /* A Lisp procedure without parameters is not its own result. */
+      arrow = type_arrow(type_unknown(), arrow);
+      arrow->arrow_is_nullary = true;
+    }
 
     result = arrow;
     break;
@@ -6317,7 +6404,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
 
     AST *head = ast->list.items[0];
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG")) {
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG")) {
       for (size_t i = 0; i < ast->list.count; i++) {
         AST *item = ast->list.items[i];
         if (item && item->type == AST_SYMBOL &&
@@ -6645,7 +6732,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         body_idx--;
 
       Type *val_t = infer_expr(ctx, ast->list.items[body_idx]);
-      if (getenv("MONAD_MAT_INFER_DEBUG") &&
+      if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
           (!strcmp(name, "upper") || !strcmp(name, "left") ||
            !strcmp(name, "corner") || !strcmp(name, "northwest"))) {
         fprintf(stderr, "[matrix-scope] local %s at %d:%d type=%s value=", name,
@@ -6654,7 +6741,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         ast_print(ast->list.items[body_idx]);
         fprintf(stderr, "\n");
       }
-      if (getenv("MONAD_MAT_INFER_DEBUG") && strcmp(name, "exchanged") == 0) {
+      if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") && strcmp(name, "exchanged") == 0) {
         fprintf(stderr,
                 "[matrix-scope] define exchanged at %d:%d value=", ast->line,
                 ast->column);
@@ -6859,7 +6946,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
          * a fresh value variable (often an alias of a boxed editor
          * cell) to Bool before another branch use gives it a value
          * type. */
-        if (cond_t && cond_t->kind != TYPE_UNKNOWN && cond_t->kind != TYPE_VAR)
+        if (cond_t && cond_t->kind != TYPE_UNKNOWN &&
+            cond_t->kind != TYPE_VAR && !ctx->env->lisp_semantics)
           infer_constrain(ctx, cond_t, type_bool(), ast->list.items[1]->line,
                           ast->list.items[1]->column);
         size_t then_idx = infix_subtype_cond ? 4 : 2;
@@ -6945,7 +7033,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           bool dynamic_branch =
               !then_t || !else_t || then_t->kind == TYPE_UNKNOWN ||
               else_t->kind == TYPE_UNKNOWN || then_t->kind == TYPE_VAR ||
-              else_t->kind == TYPE_VAR;
+              else_t->kind == TYPE_VAR ||
+              (ctx->env->lisp_semantics && !types_equal(then_t, else_t));
 
           /* Smart Optional Promotion for Branches */
           bool then_opt = !dynamic_branch && infer_optional_like(ctx, then_t);
@@ -6989,6 +7078,13 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         ast->list.count == 3) {
       Type *left_t = infer_expr(ctx, ast->list.items[1]);
       Type *right_t = infer_expr(ctx, ast->list.items[2]);
+      /* In the editor dialect this is `append', whose arguments are lists of
+       * anything. */
+      if (ctx->env->lisp_semantics && strcmp(head->symbol, "__rt_concat") == 0) {
+        result = type_coll();
+        result->element_type = infer_fresh(ctx);
+        break;
+      }
       Type *left_applied = subst_apply(ctx->subst, left_t);
 
       bool left_is_collection =
@@ -7258,6 +7354,15 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       break;
     }
 
+    /* A Lisp local assigned values of several types: the slot is dynamic. */
+    if (head->type == AST_SYMBOL &&
+        strncmp(head->symbol, "__lisp_", 7) == 0) {
+      for (size_t i = 1; i < ast->list.count; i++)
+        (void)infer_expr(ctx, ast->list.items[i]);
+      result = type_unknown();
+      break;
+    }
+
     /* ---- n-ary logic - (and a b c ...) / (or a b c ...) --------- */
     if (head->type == AST_SYMBOL &&
         (strcmp(head->symbol, "and") == 0 || strcmp(head->symbol, "or") == 0) &&
@@ -7322,8 +7427,10 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           }
           for (int i = regular; i < (int)ast->list.count - 1; i++) {
             Type *at = infer_expr(ctx, ast->list.items[i + 1]);
-            infer_constrain(ctx, at, list_elem, ast->list.items[i + 1]->line,
-                            ast->list.items[i + 1]->column);
+            /* A Lisp argument list may hold values of any kinds. */
+            if (!ctx->env->lisp_semantics)
+              infer_constrain(ctx, at, list_elem, ast->list.items[i + 1]->line,
+                              ast->list.items[i + 1]->column);
           }
           // Return type is the final arrow return
           while (ft && ft->kind == TYPE_ARROW)
@@ -7407,9 +7514,15 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       break;
     }
 
+    /* Asking whether a computed callee is a tensor already infers it.  Keep the
+     * answer: inferring the callee again for the application would double the
+     * work at every nesting level. */
+    Type *computed_head_type = NULL;
     if (ast->list.count >= 2) {
       Type *matrix_type = NULL;
-      if (head->type == AST_ARRAY && head->array.is_matrix) {
+      if (head->type == AST_LAMBDA) {
+        /* A lambda is never a tensor.  This is every lowered `let`. */
+      } else if (head->type == AST_ARRAY && head->array.is_matrix) {
         /* The literal keeps its own annotation; indexing consumes a copy. */
         matrix_type = type_clone(infer_expr(ctx, head));
       } else if (head->type == AST_SYMBOL) {
@@ -7420,7 +7533,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             matrix_type = type_clone(candidate);
         }
       } else {
-        Type *candidate = subst_apply(ctx->subst, infer_expr(ctx, head));
+        computed_head_type = infer_expr(ctx, head);
+        Type *candidate = subst_apply(ctx->subst, computed_head_type);
         if (infer_is_tensor_index_type(candidate))
           matrix_type = type_clone(candidate);
       }
@@ -7621,6 +7735,21 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       }
     }
 
+    /* Lisp comparisons take any number of operands. */
+    if (head->type == AST_SYMBOL && ctx->env->lisp_semantics &&
+        ast->list.count > 3) {
+      static const char *const comparisons[] = {"=", "<", "<=", ">", ">="};
+      bool comparison = false;
+      for (size_t i = 0; i < sizeof(comparisons) / sizeof(*comparisons); i++)
+        comparison |= strcmp(head->symbol, comparisons[i]) == 0;
+      if (comparison) {
+        for (size_t i = 1; i < ast->list.count; i++)
+          infer_expr(ctx, ast->list.items[i]);
+        result = type_bool();
+        break;
+      }
+    }
+
     InferQuantitativeType quantitative_head = {0};
     bool has_quantitative_head = false;
     Type *fn_t = NULL;
@@ -7628,7 +7757,9 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     int dispatch_argument_index = -1;
     if (head->type == AST_SYMBOL) {
       TypeScheme *head_sc = infer_env_lookup(ctx, head->symbol);
-      if (head_sc && head_sc->grade_scheme) {
+      /* Grades say nothing about Lisp functions, whose use is unrestricted. */
+      if (head_sc && head_sc->grade_scheme && !head_sc->nullary_procedure &&
+          !ctx->env->lisp_semantics) {
         InferQuantitativeResult quantitative_result =
             infer_instantiate_quantitative(ctx, head_sc, &quantitative_head);
         if (quantitative_result == INFER_QUANTITATIVE_OK) {
@@ -7701,7 +7832,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line,
                           ast->column,
                           "out of memory lowering optional match branch");
-        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
           fprintf(stderr,
                   "[matrix-scope] lambda application argument %zu type=%s "
                   "kind=%d\n",
@@ -7719,14 +7850,15 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
         ctx->lambda_argument_hints = saved_hints;
         ctx->lambda_argument_hint_count = saved_hint_count;
-        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
           fprintf(stderr, "[matrix-scope] hinted lambda type=%s\n",
                   fn_t ? type_to_string(fn_t) : "(null)");
       }
       free(lambda_hints);
     }
     if (!fn_t)
-      fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
+      fn_t = infer_normalize_annotation_type(
+          computed_head_type ? computed_head_type : infer_expr(ctx, head));
     if (infer_is_text_append(ast, fn_t)) {
       Type *append = infer_collection_append_type(
           ctx, infer_expr(ctx, ast->list.items[1]));
@@ -7735,12 +7867,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         head->inferred_type = append;
       }
     }
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
         head->type == AST_SYMBOL && strcmp(head->symbol, "expand-level") == 0) {
       fprintf(stderr, "[level-direct-callee] %s\n",
               fn_t ? type_to_string(fn_t) : "(null)");
     }
-    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
         strstr(head->symbol, "swap-rows") != NULL) {
       fprintf(stderr,
               "[matrix-scope] infer swap call %s at %d:%d args=%zu fn=%s "
@@ -7806,11 +7938,23 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         }
         known_result = known_result->arrow_ret;
       }
-      if (result_is_known && known_result)
+      if (ast->list.count == 1 && head->type == AST_SYMBOL &&
+          ctx->env->lisp_semantics) {
+        /* (thunk) calls a procedure held in a variable.  Without arguments
+         * the arrow spine says nothing, so state that it is callable. */
+        Type *callee = subst_apply(ctx->subst, fn_t);
+        if (callee && callee->kind == TYPE_VAR)
+          infer_constrain(ctx, fn_t, type_fn(NULL, 0, NULL), ast->line,
+                          ast->column);
+        if (!callee || callee->kind == TYPE_VAR || callee->kind == TYPE_FN ||
+            callee->kind == TYPE_ARROW || callee->kind == TYPE_UNKNOWN)
+          ret_t = type_unknown();
+      }
+      if (!ret_t && result_is_known && known_result)
         ret_t = type_clone(known_result);
       if (!ret_t)
         ret_t = infer_fresh(ctx);
-      if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+      if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
           strcmp(head->symbol, "split-last") == 0)
         fprintf(stderr, "[matrix-scope] split-last call at %d:%d fn=%s\n",
                 ast->line, ast->column, fn_t ? type_to_string(fn_t) : "(null)");
@@ -7873,7 +8017,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             if (argument->type == AST_LAMBDA && fn_t &&
                 dispatch_argument_index < 0) {
               Type *expected_lambda = expected_argument;
-              if (getenv("MONAD_MAT_LAMBDA_DEBUG") &&
+              if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") &&
                   head->type == AST_SYMBOL &&
                   strcmp(head->symbol, "sum-fin") == 0)
                 fprintf(stderr,
@@ -7907,7 +8051,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                 ctx->lambda_argument_hints = saved_hints;
                 ctx->lambda_argument_hint_count = saved_hint_count;
                 free(lambda_hints);
-                if (getenv("MONAD_MAT_LAMBDA_DEBUG") &&
+                if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") &&
                     head->type == AST_SYMBOL &&
                     strcmp(head->symbol, "sum-fin") == 0)
                   fprintf(stderr, "[matrix-scope] sum-fin callback type=%s\n",
@@ -7920,13 +8064,13 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             arg_t = infer_normalize_annotation_type(argument_type);
           }
         }
-        if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+        if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
             head->type == AST_SYMBOL &&
             strcmp(head->symbol, "expand-level") == 0) {
           fprintf(stderr, "[level-direct-arg] %d %s\n", i,
                   arg_t ? type_to_string(arg_t) : "(null)");
         }
-        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
             strcmp(head->symbol, "split-last") == 0)
           fprintf(stderr, "[matrix-scope] split-last arg %d expr=%s type=%s\n",
                   i,
@@ -7934,7 +8078,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                       ? ast->list.items[i]->symbol
                       : "(non-symbol)",
                   arg_t ? type_to_string(arg_t) : "(null)");
-        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
             strcmp(head->symbol, "Mat.entry") == 0 && ast->line == 1817) {
           fprintf(stderr, "[matrix-scope] Mat.entry arg %d type=%s\n", i,
                   arg_t ? type_to_string(arg_t) : "(null)");
@@ -7977,7 +8121,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       }
       infer_quantitative_type_free(&quantitative_head);
     }
-    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
         strcmp(head->symbol, ".") == 0 && ast->list.count == 3) {
       fprintf(stderr,
               "[matrix-scope] dot application fn=%s result=%s hint=%s "
@@ -7995,7 +8139,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       }
     }
     result = ret_t;
-    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
         (strcmp(head->symbol, "nat-add") == 0 ||
          strcmp(head->symbol, "Mat.leading-rank") == 0) &&
         ast->line >= 2350 && ast->line <= 2354) {
@@ -8010,7 +8154,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                     : "(null)");
       fprintf(stderr, "\n");
     }
-    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+    if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
         strstr(head->symbol, "swap-rows") != NULL)
       fprintf(stderr, "[matrix-scope] infer swap result=%s\n",
               ret_t ? type_to_string(ret_t) : "(null)");
@@ -8459,11 +8603,11 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
                    : head->inferred_type
                        ? subst_apply(ctx->subst, head->inferred_type)
                        : infer_instantiate(ctx, sc);
-        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
             strcmp(head->symbol, "Mat.zip-entries") == 0)
           fprintf(stderr, "[matrix-scope] zip-entries type=%s\n",
                   ft ? type_to_string(ft) : "(null)");
-        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
             strcmp(head->symbol, "pivot-order?") == 0) {
           fprintf(stderr, "[matrix-scope] pivot-order call type=%s\n",
                   ft ? type_to_string(ft) : "(null)");
@@ -8479,7 +8623,7 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
                                             : -1);
           }
         }
-        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+        if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
             strstr(head->symbol, "swap-rows") != NULL) {
           fprintf(stderr,
                   "[matrix-scope] swap-rows call name=%s type=%s args=%zu "
@@ -8519,7 +8663,7 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
             if (asc)
               arg_t = infer_instantiate(ctx, asc);
           }
-          if (getenv("MONAD_MAT_INFER_DEBUG") &&
+          if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
               strstr(head->symbol, "pivot-correction") != NULL) {
             TypeScheme *qualified_swap = infer_env_lookup(ctx, "Mat.swap-rows");
             fprintf(stderr, "[matrix-scope] Mat.swap-rows scheme=%s\n",
@@ -8541,7 +8685,7 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
                                        : "(null)",
                     arg->line, arg->column);
           }
-          if (getenv("MONAD_INFER_DEBUG") && head->type == AST_SYMBOL &&
+          if (MONAD_DEBUG_FLAG("MONAD_INFER_DEBUG") && head->type == AST_SYMBOL &&
               strcmp(head->symbol, "vector-entry") == 0 && i == 2 && arg_t &&
               (arg_t->kind == TYPE_ARROW || arg_t->kind == TYPE_FN)) {
             const char *actual = arg_t ? type_to_string(arg_t) : NULL;
@@ -8556,7 +8700,7 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
           if (param_t && arg_t && param_t->kind != TYPE_VAR &&
               param_t->kind != TYPE_UNKNOWN && arg_t->kind != TYPE_VAR &&
               arg_t->kind != TYPE_UNKNOWN) {
-            if (getenv("MONAD_MAT_INFER_DEBUG") &&
+            if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
                 strcmp(head->symbol, "Mat.zip-entries") == 0)
               fprintf(stderr,
                       "[matrix-scope] zip-entries arg%d param-kind=%d "
@@ -8610,8 +8754,10 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
                 (arg_t->kind == TYPE_ARROW || arg_t->kind == TYPE_FN);
             bool param_is_fn =
                 (param_t->kind == TYPE_ARROW || param_t->kind == TYPE_FN);
-            if (arg_is_fn && !param_is_fn) {
-              if (getenv("MONAD_MAT_INFER_DEBUG") &&
+            /* In Lisp a function is as good as any value, and a call without
+             * its optional arguments looks like one. */
+            if (arg_is_fn && !param_is_fn && !ctx->env->lisp_semantics) {
+              if (MONAD_DEBUG_FLAG("MONAD_MAT_INFER_DEBUG") &&
                   strstr(head->symbol, "pivot-correction") != NULL)
                 fprintf(stderr,
                         "[matrix-scope] rejecting pivot callback param-kind=%d "
@@ -8731,6 +8877,9 @@ static bool infer_fused_fragment_supported(InferCtx *ctx, const AST *ast,
                                            bool allow_lambda) {
   if (!ast)
     return true;
+  /* This fragment infers effects, which Lisp sources do not declare. */
+  if (ctx->env->lisp_semantics)
+    return false;
   switch (ast->type) {
   case AST_NUMBER:
   case AST_STRING:
@@ -8884,7 +9033,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       break;
     }
     TypeScheme *scheme = infer_env_lookup(ctx, ast->symbol);
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
         (strcmp(ast->symbol, "fuel") == 0 || strcmp(ast->symbol, "env") == 0 ||
          strcmp(ast->symbol, "expand-level") == 0)) {
       fprintf(stderr, "[level-fused-symbol] %s %s\n", ast->symbol,
@@ -8980,7 +9129,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
   }
   case AST_LIST: {
     AST *head = ast->list.items[0];
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG")) {
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG")) {
       for (size_t i = 0; i < ast->list.count; i++) {
         AST *item = ast->list.items[i];
         if (item && item->type == AST_SYMBOL &&
@@ -9049,7 +9198,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
         scheme_free(narrowed_scheme);
       }
       if (condition && condition->kind != TYPE_UNKNOWN &&
-          condition->kind != TYPE_VAR)
+          condition->kind != TYPE_VAR && !ctx->env->lisp_semantics)
         infer_constrain(ctx, condition, type_bool(), ast->list.items[1]->line,
                         ast->list.items[1]->column);
       summary = infer_source_effect_join(judgment, summary, condition_effect);
@@ -9089,7 +9238,8 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
         bool dynamic_branch =
             !then_type || !else_type || then_type->kind == TYPE_UNKNOWN ||
             else_type->kind == TYPE_UNKNOWN || then_type->kind == TYPE_VAR ||
-            else_type->kind == TYPE_VAR;
+            else_type->kind == TYPE_VAR ||
+              (ctx->env->lisp_semantics && !types_equal(then_type, else_type));
         bool then_optional =
             !dynamic_branch && infer_optional_like(ctx, then_type);
         bool else_optional =
@@ -9251,7 +9401,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
         function = append;
     }
     head->inferred_type = function;
-    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+    if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
         strcmp(head->symbol, "expand-level") == 0) {
       fprintf(stderr, "[level-expand-callee] %d:%d %s\n", ast->line,
               ast->column, type_to_string(function));
@@ -9288,7 +9438,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
         argument =
             infer_fused_fragment(judgment, argument_ast, &argument_effect);
       }
-      if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+      if (MONAD_DEBUG_FLAG("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
           strcmp(head->symbol, "expand-level") == 0) {
         fprintf(stderr, "[level-expand-arg] %d:%d %zu %s\n", ast->line,
                 ast->column, i, type_to_string(argument));

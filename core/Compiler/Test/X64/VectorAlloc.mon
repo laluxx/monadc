@@ -1,0 +1,125 @@
+;;; Cycle 50 allocation certificate and rewrite canaries.
+import Builtin.Nat
+import Builtin.String
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.VectorAlloc
+
+module Compiler.Test.X64.VectorAlloc where
+
+alloc50-plan : ScalarHomePlan
+alloc50-plan = scalar-home-plan [] [ScalarF64,ScalarVector128 I64x2,ScalarVector256 I64x4,ScalarVector256 I64x4]
+
+alloc50-home : Nat → EffectiveAddress
+alloc50-home = scalar-plan-address alloc50-plan
+
+alloc50-candidates : List VectorHome
+alloc50-candidates = vector-candidates alloc50-plan 0
+  [ScalarF64,ScalarVector128 I64x2,ScalarVector256 I64x4,ScalarVector256 I64x4] []
+
+alloc50-scalar : List ScalarMachine
+alloc50-scalar =
+  [ScalarSSE (ScalarStore Binary64 (alloc50-home 0) XMM0),
+   ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (FPMemorySource (alloc50-home 0)))]
+
+alloc50-scalar-rewrite-law : Bool
+alloc50-scalar-rewrite-law =
+  vector-optimize-stream alloc50-candidates alloc50-scalar
+    | [ScalarSSE (ScalarMove Binary64 XMM1 (XMMSource XMM0)),
+       ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (XMMSource XMM1))] = True
+    | _ = False
+
+alloc50-pair-rewrite-law : Bool
+alloc50-pair-rewrite-law =
+  vector-optimize-stream alloc50-candidates
+    [ScalarWide (WideStore (alloc50-home 2)),ScalarClearUpper,ScalarWide (WideLoad (alloc50-home 2))]
+      | [ScalarPacked (PackedMoveReg XMM1 XMM0),ScalarPacked (PackedMoveReg XMM2 XMM10),
+         ScalarClearUpper,ScalarPacked (PackedMoveReg XMM0 XMM1),ScalarPacked (PackedMoveReg XMM10 XMM2)] = True
+      | _ = False
+
+alloc50-live-call-law : Bool
+alloc50-live-call-law =
+  vector-optimize-stream alloc50-candidates
+    [ScalarSSE (ScalarStore Binary64 (alloc50-home 0) XMM0),
+     ScalarReserveStack 0,ScalarDirectCall "external",ScalarReleaseStack 0,
+     ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource (alloc50-home 0)))]
+      | [ScalarSSE (ScalarStore _ _ _),ScalarReserveStack 0,ScalarDirectCall _,ScalarReleaseStack 0,
+         ScalarSSE (ScalarMove _ _ (FPMemorySource _))] = True
+      | _ = False
+
+alloc50-staging-barrier-law : Bool
+alloc50-staging-barrier-law =
+  vector-intervals alloc50-candidates (vector-events 0
+    [ScalarSSE (ScalarStore Binary64 (alloc50-home 0) XMM0),
+     ScalarSSE (ScalarMove Binary64 XMM1 (FPMemorySource (alloc50-home 0)))])
+      | [] = True
+      | _ = False
+
+alloc50-opaque-wide-law : Bool
+alloc50-opaque-wide-law =
+  vector-intervals alloc50-candidates (vector-events 0
+    [ScalarWide (WideStore (alloc50-home 2)),
+     ScalarWide (WideArithmetic I64x4 PackedAdd (alloc50-home 2) (alloc50-home 2))])
+      | [] = True
+      | _ = False
+
+alloc50-duplicate-write-law : Bool
+alloc50-duplicate-write-law =
+  vector-intervals alloc50-candidates (vector-events 0 (alloc50-scalar ++ alloc50-scalar))
+    | [] = True
+    | _ = False
+
+alloc50-overlap-rejected-law : Bool
+alloc50-overlap-rejected-law =
+  let a = VectorLive 31 32 0 8 in
+  let b = VectorLive 63 8 2 4 in
+  not (vector-certificate? [a,b]
+    [VectorAssigned a (VectorPair XMM1 XMM2),VectorAssigned b (VectorOne XMM2)])
+
+alloc50-pair-width-rejected-law : Bool
+alloc50-pair-width-rejected-law =
+  let a = VectorLive 31 32 0 8 in
+  not (vector-certificate? [a] [VectorAssigned a (VectorPair XMM1 XMM1)]) and
+  not (vector-certificate? [a] [VectorAssigned a (VectorOne XMM1)]) and
+  not (vector-certificate? [a] [VectorAssigned a (VectorPair XMM1 XMM6)])
+
+alloc50-colour-reuse-law : Bool
+alloc50-colour-reuse-law =
+  vector-colour-all [VectorLive 31 32 0 1,VectorLive 63 32 2 3] []
+    | [VectorAssigned _ (VectorPair XMM1 XMM2),VectorAssigned _ (VectorPair XMM1 XMM2)] = True
+    | _ = False
+
+alloc50-pressure-law : Bool
+alloc50-pressure-law =
+  let a = VectorLive 31 32 0 9 in
+  let b = VectorLive 63 32 1 9 in
+  let c = VectorLive 95 8 2 9 in
+  let d = VectorLive 127 16 3 9 in
+  vector-colour-all [a,b,c,d] []
+    | [VectorAssigned _ (VectorOne XMM5),VectorAssigned _ (VectorPair XMM3 XMM4),
+       VectorAssigned _ (VectorPair XMM1 XMM2)] = True
+    | _ = False
+
+alloc50-fused-copy-law : Bool
+alloc50-fused-copy-law =
+  let homes = vector-candidates alloc50-plan 2 [ScalarVector256 I64x4] [] in
+  vector-optimize-stream homes
+    [ScalarWide (WideStore (alloc50-home 2)),
+     ScalarWideAssign (WideLoad (alloc50-home 2)) (alloc50-home 3)]
+      | [ScalarPacked (PackedMoveReg XMM1 XMM0),ScalarPacked (PackedMoveReg XMM2 XMM10),
+         ScalarPacked (PackedMoveReg XMM0 XMM1),ScalarPacked (PackedMoveReg XMM10 XMM2),
+         ScalarWide (WideStore _)] = True
+      | _ = False

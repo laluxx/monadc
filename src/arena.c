@@ -59,6 +59,13 @@ void arena_free(Arena *a) {
   a->total_used = 0;
 }
 
+bool arena_contains(const Arena *a, const void *p) {
+  for (const ArenaBlock *block = a->current; block; block = block->next)
+    if ((const char *)p >= block->base && (const char *)p < block->base + block->used)
+      return true;
+  return false;
+}
+
 void arena_reset(Arena *a) {
   if (!a->current)
     return;

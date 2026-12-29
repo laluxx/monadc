@@ -1,5 +1,7 @@
 #include "live_eval.h"
+#include "compiler_diagnostic.h"
 #include "infer.h"
+#include "tooling/live_image.h"
 #include "tooling/repl.h"
 #include "wisp.h"
 
@@ -9,13 +11,22 @@
 
 struct MonadLiveEvaluator {
   REPLContext repl;
+  MonadLiveImage *image;
+  /* The image still answers for the compiler.  Cleared by the first
+   * operation it does not contain. */
+  bool native;
+  MonadLiveRecorder *recorder;
 };
 
 static MonadLiveEvaluator *
-monad_live_evaluator_create_internal(bool disable_core) {
+monad_live_evaluator_create_internal(bool disable_core, bool record) {
   MonadLiveEvaluator *evaluator = calloc(1, sizeof(*evaluator));
   if (!evaluator)
     return NULL;
+  if (record && !(evaluator->recorder = monad_live_recorder_create())) {
+    free(evaluator);
+    return NULL;
+  }
   /* The editor loads one .mon form at a time, but Syntax transformers are
    * intentionally image-global: a macro definition must remain available
    * when the next module form is evaluated. */
@@ -25,74 +36,179 @@ monad_live_evaluator_create_internal(bool disable_core) {
   else
     repl_init_embedded(&evaluator->repl);
   if (!disable_core && evaluator->repl.core_init_failed) {
-    repl_dispose(&evaluator->repl);
-    free(evaluator);
+    monad_live_evaluator_destroy(evaluator);
     return NULL;
   }
+  if (evaluator->recorder)
+    monad_live_recorder_boot(evaluator->recorder, &evaluator->repl);
   return evaluator;
 }
 
 MonadLiveEvaluator *monad_live_evaluator_create(void) {
-  return monad_live_evaluator_create_internal(false);
+  return monad_live_evaluator_create_internal(false, false);
 }
 
 MonadLiveEvaluator *monad_live_evaluator_create_without_core(void) {
-  return monad_live_evaluator_create_internal(true);
+  return monad_live_evaluator_create_internal(true, false);
+}
+
+MonadLiveEvaluator *monad_live_evaluator_create_recording(void) {
+  return monad_live_evaluator_create_internal(false, true);
+}
+
+MonadLiveEvaluator *
+monad_live_evaluator_create_from_image(const char *path, const char *host_id) {
+  MonadLiveEvaluator *evaluator = calloc(1, sizeof(*evaluator));
+  if (!evaluator)
+    return NULL;
+  repl_init_native(&evaluator->repl);
+  evaluator->image = monad_live_image_open(path, host_id, &evaluator->repl);
+  if (!evaluator->image) {
+    free(evaluator);
+    return NULL;
+  }
+  evaluator->native = true;
+  rt_set_allocation(RT_ALLOCATE_COLLECTED);
+  return evaluator;
+}
+
+bool monad_live_evaluator_write_image(MonadLiveEvaluator *evaluator,
+                                      const char *path, const char *host_id) {
+  return evaluator && evaluator->recorder &&
+         monad_live_recorder_write(evaluator->recorder, &evaluator->repl, path,
+                                   host_id);
+}
+
+bool monad_live_evaluator_is_native(const MonadLiveEvaluator *evaluator) {
+  return evaluator && evaluator->native;
+}
+
+void monad_live_evaluator_prepare_compiler(MonadLiveEvaluator *evaluator) {
+  if (!evaluator || !evaluator->native)
+    return;
+  evaluator->native = false;
+  monad_live_image_hydrate(evaluator->image, &evaluator->repl);
 }
 
 void monad_live_evaluator_destroy(MonadLiveEvaluator *evaluator) {
   if (!evaluator)
     return;
-  repl_dispose(&evaluator->repl);
+  if (evaluator->native)
+    repl_reset_diagnostic(&evaluator->repl);
+  else
+    repl_dispose(&evaluator->repl);
+  monad_live_image_close(evaluator->image);
+  monad_live_recorder_destroy(evaluator->recorder);
   free(evaluator);
+}
+
+/* Result visibility belongs to the submitted form.  An interactive evaluation
+ * nested inside a quiet one must still print, and the outer form keeps its own
+ * policy when the inner one returns. */
+static bool live_run(MonadLiveEvaluator *evaluator, const char *source,
+                     const char *source_name, bool quiet) {
+  if (!evaluator || !source)
+    return false;
+  if (!source_name)
+    source_name = "<input>";
+  if (evaluator->native) {
+    MonadLiveImageStatus status = monad_live_image_run(
+        evaluator->image, &evaluator->repl, source, source_name, quiet);
+    if (status != MONAD_LIVE_IMAGE_DIFFERS)
+      return status == MONAD_LIVE_IMAGE_OK;
+    monad_live_evaluator_prepare_compiler(evaluator);
+  }
+  MonadLiveRecorder *recorder = evaluator->recorder;
+  bool in_batch = evaluator->repl.batch_active;
+  size_t token = recorder && !in_batch
+                     ? monad_live_recorder_run_begin(recorder, &evaluator->repl,
+                                                     source, source_name, quiet)
+                     : 0;
+  bool outer = evaluator->repl.suppress_result_output;
+  evaluator->repl.suppress_result_output = quiet;
+  bool ok = repl_eval_source(&evaluator->repl, source, source_name);
+  evaluator->repl.suppress_result_output = outer;
+  if (recorder && in_batch)
+    monad_live_recorder_batch_form(recorder, source, source_name, quiet, ok);
+  else if (recorder)
+    monad_live_recorder_run_end(recorder, token, ok);
+  return ok;
 }
 
 bool monad_live_evaluator_run(MonadLiveEvaluator *evaluator,
                               const char *source) {
-  return monad_live_evaluator_run_named(evaluator, source, "<input>");
+  return live_run(evaluator, source, "<input>", false);
 }
 
 bool monad_live_evaluator_run_quiet(MonadLiveEvaluator *evaluator,
                                     const char *source) {
-  return monad_live_evaluator_run_named_quiet(evaluator, source, "<input>");
+  return live_run(evaluator, source, "<input>", true);
 }
 
 bool monad_live_evaluator_run_named(MonadLiveEvaluator *evaluator,
                                     const char *source,
                                     const char *source_name) {
-  if (!evaluator || !source)
-    return false;
-  /* An interactive evaluation can be nested inside a quiet outer form
-   * (for example keychord dispatch during --eval). Result visibility
-   * belongs to this submitted form, so do not inherit the caller's quiet
-   * policy. Restore it on every ordinary return so the outer transaction
-   * keeps its own output contract. */
-  bool saved = evaluator->repl.suppress_result_output;
-  evaluator->repl.suppress_result_output = false;
-  bool ok = repl_eval_source(&evaluator->repl, source, source_name);
-  evaluator->repl.suppress_result_output = saved;
-  return ok;
+  return live_run(evaluator, source, source_name, false);
 }
 
 bool monad_live_evaluator_run_named_quiet(MonadLiveEvaluator *evaluator,
                                           const char *source,
                                           const char *source_name) {
-  if (!evaluator || !source)
-    return false;
-  bool saved = evaluator->repl.suppress_result_output;
-  evaluator->repl.suppress_result_output = true;
-  bool ok = repl_eval_source(&evaluator->repl, source, source_name);
-  evaluator->repl.suppress_result_output = saved;
-  return ok;
+  return live_run(evaluator, source, source_name, true);
 }
 
 bool monad_live_evaluator_batch_begin(MonadLiveEvaluator *evaluator) {
-  return evaluator && repl_eval_batch_begin(&evaluator->repl);
+  if (!evaluator)
+    return false;
+  if (evaluator->native) {
+    if (monad_live_image_batch_open(evaluator->image))
+      return false;
+    if (monad_live_image_batch_begin(evaluator->image))
+      return true;
+    monad_live_evaluator_prepare_compiler(evaluator);
+  }
+  if (evaluator->repl.batch_active)
+    return false;
+  if (evaluator->recorder)
+    monad_live_recorder_batch_begin(evaluator->recorder, &evaluator->repl);
+  return repl_eval_batch_begin(&evaluator->repl);
 }
 
 bool monad_live_evaluator_batch_end(MonadLiveEvaluator *evaluator,
                                     bool commit) {
-  return evaluator && repl_eval_batch_end(&evaluator->repl, commit);
+  if (!evaluator)
+    return false;
+  if (evaluator->native) {
+    if (!monad_live_image_batch_open(evaluator->image))
+      return false;
+    MonadLiveImageStatus status = monad_live_image_batch_end(
+        evaluator->image, &evaluator->repl, commit);
+    if (status != MONAD_LIVE_IMAGE_DIFFERS)
+      return status == MONAD_LIVE_IMAGE_OK;
+    monad_live_evaluator_prepare_compiler(evaluator);
+  }
+  MonadLiveRecorder *recorder = evaluator->recorder;
+  size_t token =
+      recorder ? monad_live_recorder_batch_commit(recorder, commit) : 0;
+  bool ok = repl_eval_batch_end(&evaluator->repl, commit);
+  if (recorder)
+    monad_live_recorder_run_end(recorder, token, ok);
+  return ok;
+}
+
+bool monad_live_evaluator_batch_ran(const MonadLiveEvaluator *evaluator) {
+  return evaluator && (evaluator->native || evaluator->repl.batch_ran);
+}
+
+void monad_live_evaluator_hold_diagnostics(MonadLiveEvaluator *evaluator) {
+  if (evaluator)
+    mon_diag_hold();
+}
+
+void monad_live_evaluator_release_diagnostics(MonadLiveEvaluator *evaluator,
+                                              bool emit) {
+  if (evaluator)
+    mon_diag_release(emit);
 }
 
 const char *
@@ -121,7 +237,8 @@ bool monad_live_evaluator_include(MonadLiveEvaluator *evaluator,
     return false;
   snprintf(source, size, system_include ? "include <%s>" : "include \"%s\"",
            header);
-  bool ok = repl_eval_line(&evaluator->repl, source);
+  bool ok = live_run(evaluator, source, "<input>",
+                     evaluator->repl.suppress_result_output);
   free(source);
   return ok;
 }
@@ -129,25 +246,71 @@ bool monad_live_evaluator_include(MonadLiveEvaluator *evaluator,
 bool monad_live_evaluator_global(MonadLiveEvaluator *evaluator,
                                  const char *name, const char *symbol,
                                  const char *type, void *address) {
-  return evaluator && repl_publish_external_global(&evaluator->repl, name,
-                                                   symbol, type, address);
+  if (!evaluator)
+    return false;
+  monad_live_evaluator_prepare_compiler(evaluator);
+  if (!repl_publish_external_global(&evaluator->repl, name, symbol, type,
+                                    address))
+    return false;
+  if (evaluator->recorder)
+    monad_live_recorder_publish(evaluator->recorder, &evaluator->repl, name,
+                                symbol, type, false, false, false);
+  return true;
 }
 
 bool monad_live_evaluator_function_with_context(
     MonadLiveEvaluator *evaluator, const char *name, const char *symbol,
     const char *scheme, void *address, void *closure_env, bool closure_abi) {
-  return evaluator && repl_publish_external_function_with_context(
-                          &evaluator->repl, name, symbol, scheme, address,
-                          closure_env, closure_abi);
+  if (!evaluator || !name || !symbol || !scheme)
+    return false;
+  if (evaluator->native) {
+    if (monad_live_image_publish(evaluator->image, name, symbol, scheme,
+                                 address, closure_env, true,
+                                 closure_abi) == MONAD_LIVE_IMAGE_OK)
+      return true;
+    monad_live_evaluator_prepare_compiler(evaluator);
+  }
+  /* The recorder needs the evaluator counters from before the operation;
+   * publication does not advance them. */
+  if (!repl_publish_external_function_with_context(&evaluator->repl, name,
+                                                   symbol, scheme, address,
+                                                   closure_env, closure_abi))
+    return false;
+  if (evaluator->recorder)
+    monad_live_recorder_publish(evaluator->recorder, &evaluator->repl, name,
+                                symbol, scheme, true, closure_abi,
+                                closure_env != NULL);
+  return true;
 }
 
 bool monad_live_evaluator_function(MonadLiveEvaluator *evaluator,
                                    const char *name, const char *symbol,
                                    const char *scheme, void *address,
                                    bool closure_abi) {
-  return evaluator && repl_publish_external_function_with_context(
-                          &evaluator->repl, name, symbol, scheme, address, NULL,
-                          closure_abi);
+  return monad_live_evaluator_function_with_context(
+      evaluator, name, symbol, scheme, address, NULL, closure_abi);
+}
+
+MonadControlBindingKind
+monad_live_entry_control_kind(const EnvEntry *entry) {
+  const Type *type = entry->scheme && entry->scheme->type ? entry->scheme->type
+                     : entry->type                        ? entry->type
+                                                   : entry->return_type;
+  switch (entry->kind) {
+  case ENV_FUNC:
+  case ENV_BUILTIN:
+    return MONAD_CONTROL_BINDING_FUNCTION;
+  case ENV_VAR:
+    return type && (type->kind == TYPE_FN || type->kind == TYPE_ARROW)
+               ? MONAD_CONTROL_BINDING_FUNCTION
+               : MONAD_CONTROL_BINDING_VAR;
+  case ENV_LAYOUT:
+    return MONAD_CONTROL_BINDING_TYPE;
+  case ENV_ADT_CTOR:
+    return MONAD_CONTROL_BINDING_CONSTRUCTOR;
+  default:
+    return MONAD_CONTROL_BINDING_VAR;
+  }
 }
 
 typedef struct {
@@ -170,6 +333,9 @@ bool monad_live_evaluator_bindings(MonadLiveEvaluator *evaluator,
                                    bool *truncated) {
   if (!evaluator || !records || !count || !truncated)
     return false;
+  if (evaluator->native)
+    return monad_live_image_bindings(evaluator->image, records, capacity, count,
+                                     truncated);
   *count = 0;
   *truncated = false;
 
@@ -241,51 +407,59 @@ bool monad_live_evaluator_bindings(MonadLiveEvaluator *evaluator,
              type_text ? type_text : "?");
     snprintf(record->doc, sizeof(record->doc), "%s",
              entry->docstring ? entry->docstring : "");
-    switch (entry->kind) {
-    case ENV_FUNC:
-    case ENV_BUILTIN:
-      record->kind = MONAD_CONTROL_BINDING_FUNCTION;
-      break;
-    case ENV_VAR:
-      record->kind = type && (type->kind == TYPE_FN || type->kind == TYPE_ARROW)
-                         ? MONAD_CONTROL_BINDING_FUNCTION
-                         : MONAD_CONTROL_BINDING_VAR;
-      break;
-    case ENV_LAYOUT:
-      record->kind = MONAD_CONTROL_BINDING_TYPE;
-      break;
-    case ENV_ADT_CTOR:
-      record->kind = MONAD_CONTROL_BINDING_CONSTRUCTOR;
-      break;
-    default:
-      record->kind = MONAD_CONTROL_BINDING_VAR;
-      break;
-    }
+    record->kind = monad_live_entry_control_kind(entry);
   }
   free(candidates);
   return true;
 }
 
+bool monad_live_evaluator_has_binding(const MonadLiveEvaluator *evaluator,
+                                      const char *name) {
+  if (!evaluator || !name || strncmp(name, "__", 2) == 0)
+    return false;
+  return evaluator->native
+             ? monad_live_image_has_binding(evaluator->image, name)
+             : env_lookup(evaluator->repl.cg.env, name) != NULL;
+}
+
 bool monad_live_evaluator_binding_value(MonadLiveEvaluator *evaluator,
                                         const char *name,
                                         RuntimeValue **value) {
-  return evaluator && name && value &&
-         repl_binding_runtime_value(&evaluator->repl, name, value);
+  if (!evaluator || !name || !value)
+    return false;
+  if (evaluator->native) {
+    MonadLiveImageStatus status =
+        monad_live_image_value(evaluator->image, name, value);
+    if (status != MONAD_LIVE_IMAGE_DIFFERS)
+      return status == MONAD_LIVE_IMAGE_OK;
+    monad_live_evaluator_prepare_compiler(evaluator);
+  }
+  return repl_binding_runtime_value(&evaluator->repl, name, value);
 }
 
 bool monad_live_evaluator_binding_scalar(MonadLiveEvaluator *evaluator,
                                          const char *name, const void **address,
                                          size_t *size,
                                          MonadLiveScalarKind *kind) {
-  return evaluator && name && address && size && kind &&
-         repl_binding_runtime_scalar(&evaluator->repl, name, address, size,
-                                     (int *)kind);
+  if (!evaluator || !name || !address || !size || !kind)
+    return false;
+  if (evaluator->native)
+    return monad_live_image_scalar(evaluator->image, name, address, size, kind);
+  int scalar = 0;
+  if (!repl_binding_runtime_scalar(&evaluator->repl, name, address, size,
+                                   &scalar))
+    return false;
+  *kind = (MonadLiveScalarKind)scalar;
+  return true;
 }
 
 bool monad_live_evaluator_binding_set(MonadLiveEvaluator *evaluator,
                                       const char *name, RuntimeValue *value) {
-  return evaluator && name && value &&
-         repl_binding_runtime_set(&evaluator->repl, name, value);
+  if (!evaluator || !name || !value)
+    return false;
+  return evaluator->native
+             ? monad_live_image_assign(evaluator->image, name, value)
+             : repl_binding_runtime_set(&evaluator->repl, name, value);
 }
 
 void monad_live_evaluator_raise_language_error(const char *message) {
@@ -300,16 +474,9 @@ bool monad_live_evaluator_call_closure_guarded(MonadLiveEvaluator *evaluator,
                                                 argv, result);
 }
 
-bool monad_live_evaluator_definition_info(MonadLiveEvaluator *evaluator,
-                                          const char *name,
-                                          MonadLiveDefinitionInfo *info) {
-  if (info)
-    *info = (MonadLiveDefinitionInfo){0};
-  if (!evaluator || !name || !info)
-    return false;
-  EnvEntry *entry = env_lookup(evaluator->repl.cg.env, name);
-  if (!entry)
-    return false;
+void monad_live_entry_info(const EnvEntry *entry,
+                           MonadLiveDefinitionInfo *info) {
+  *info = (MonadLiveDefinitionInfo){0};
   info->source_name = entry->source_name;
   info->line = entry->source_line;
   info->column = entry->source_column;
@@ -340,6 +507,25 @@ bool monad_live_evaluator_definition_info(MonadLiveEvaluator *evaluator,
         info->parameter_is_rest[i] =
             entry->source_ast->lambda.params[i].is_rest;
     }
+    if (count && info->parameter_is_rest[count - 1]) {
+      info->minimum_arity = (int)count - 1;
+      info->maximum_arity = -1;
+    }
   }
+}
+
+bool monad_live_evaluator_definition_info(MonadLiveEvaluator *evaluator,
+                                          const char *name,
+                                          MonadLiveDefinitionInfo *info) {
+  if (info)
+    *info = (MonadLiveDefinitionInfo){0};
+  if (!evaluator || !name || !info)
+    return false;
+  if (evaluator->native)
+    return monad_live_image_definition(evaluator->image, name, info);
+  const EnvEntry *entry = env_lookup(evaluator->repl.cg.env, name);
+  if (!entry)
+    return false;
+  monad_live_entry_info(entry, info);
   return true;
 }

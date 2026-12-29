@@ -1,3 +1,4 @@
+#include "debug_flag.h"
 #include "dep.h"
 #include "compat.h"
 #include "env.h"
@@ -7850,7 +7851,7 @@ static Term *dep_term_of_ast_internal(DepCtx *ctx, AST *ast) {
                                   strcmp(head->symbol, "Char") == 0;
         return cast;
       }
-      if (getenv("MONAD_MAT_DEP_DEBUG") && head && head->type == AST_SYMBOL &&
+      if (MONAD_DEBUG_FLAG("MONAD_MAT_DEP_DEBUG") && head && head->type == AST_SYMBOL &&
           strcmp(head->symbol, "Mat.matrix") == 0)
         fprintf(stderr, "[matrix-scope] Mat.matrix inferred=%s\n",
                 ast->inferred_type ? type_to_string(ast->inferred_type)

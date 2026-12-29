@@ -35,6 +35,7 @@ import Builtin.List
 import Data.Maybe
 import Builtin.String
 import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Kind
 import Compiler.Reader.Scan
 
 module Compiler.Reader.Layout where
@@ -167,16 +168,8 @@ arranged-group done bracket (Arrange inner (close ∷ rest)) =
 opens? : Placed → Bool
 opens? placed = opening-kind? (placed-kind placed)
 
-opening-kind? : LexemeKind → Bool
-opening-kind? Opening = True
-opening-kind? _ = False
-
 closes? : Placed → Bool
 closes? placed = closing-kind? (placed-kind placed)
-
-closing-kind? : LexemeKind → Bool
-closing-kind? Closing = True
-closing-kind? _ = False
 
 | At the top a closing bracket has nothing to close. It becomes a line of
 | its own and reading goes on after it.

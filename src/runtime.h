@@ -7,6 +7,7 @@
 #include <llvm-c/Core.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 /// Arena
@@ -48,6 +49,7 @@ typedef enum {
   RT_CLOSURE,
   RT_PROOF,
   RT_BINDING,
+  RT_CELL, // variable shared by the closures that assign it
   RT_VALUE_TYPE_COUNT, /* sentinel; not a runtime value */
 } RuntimeValueType;
 
@@ -77,10 +79,16 @@ typedef struct {
   void *fn_ptr;     // LLVM-compiled function pointer
   void **env;       // heap array of captured RuntimeValue* pointers
   int env_size;     // number of captured variables
-  int arity;        // number of declared (non-captured) parameters
+  int arity;        // number of declared (non-captured) parameters, or -N for
+                    // N - 1 or more arguments
   char *name;       // optional debug name, NULL if anonymous
   void *opaque_env; // host-owned context for imported closure-ABI calls
+  uint8_t age;      // RuntimeAge, managed by rt_collect
 } RuntimeClosure;
+
+/* Closures and cells made while collection is enabled start YOUNG.  rt_collect
+ * frees those nothing refers to and makes the others OLD. */
+typedef enum { RT_AGE_OLD, RT_AGE_YOUNG, RT_AGE_REACHED } RuntimeAge;
 
 typedef struct RuntimeValue {
   RuntimeValueType type;
@@ -99,6 +107,11 @@ typedef struct RuntimeValue {
     RuntimeClosure *closure_val;
     struct RuntimeProof *proof_val;
     void *opaque_val;
+    struct {
+      struct RuntimeValue *value;
+      uint8_t age;
+      bool dirty; // an OLD cell assigned since the last collection
+    } cell;
     struct {
       char *name;
       char *type;
@@ -144,9 +157,19 @@ void rt_profile_call_stack_enable(bool enabled);
 extern volatile sig_atomic_t rt_profile_call_stack_enabled;
 void rt_profile_call_enter(const char *name);
 void rt_profile_call_exit(void);
+/* An error has been signaled here: remember the calls that led to it. */
+enum { RT_ERROR_CALLS = 64 };
+void rt_profile_note_error(void);
+size_t rt_profile_error_calls(const char (**calls)[64]); /* Innermost first */
+void rt_profile_forget_error(void);
+/* How many calls are noted, and back to that many after leaving some without
+ * rt_profile_call_exit. */
+int rt_profile_call_depth(void);
+void rt_profile_call_restore(int depth);
 size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity);
 void rt_closure_destroy_unique(RuntimeValue *closure, uint64_t moved_fields);
 void *rt_closure_get_env(RuntimeValue *closure);
+void *rt_closure_tail_env(RuntimeValue *closure);
 void *rt_closure_get_fn_ptr(RuntimeValue *closure);
 
 /// HOF Callback Types
@@ -200,6 +223,7 @@ typedef struct RuntimeSet {
   int64_t range_start;
   int64_t range_step;
   int64_t range_end;
+  bool kept; // outlives the arena, so what is added must too
 } RuntimeSet;
 
 /// RuntimeSet
@@ -216,6 +240,7 @@ typedef struct RuntimeMap {
   size_t capacity;
   size_t count;
   size_t tombstones;
+  bool kept; // outlives the arena, so what is added must too
 } RuntimeMap;
 
 /// Thunks
@@ -240,6 +265,32 @@ RuntimeList *rt_list_cdr(RuntimeList *list);
  * continue to use rt_list_cdr, which intentionally truncates non-list tails. */
 RuntimeValue *rt_list_cdr_value(RuntimeList *list);
 RuntimeValue *rt_value_cons(RuntimeValue *head, RuntimeValue *tail);
+/* `string-ref' and `string-length' of the Lisp dialect, which read the string
+ * where it is.  BOXED is a value; otherwise TEXT holds the characters.  What
+ * they do not accept goes to the host's primitive of that name, which reports
+ * it. */
+RuntimeValue *rt_lisp_string_ref(RuntimeValue *boxed, const char *text,
+                                 RuntimeValue *index);
+RuntimeValue *rt_lisp_string_length(RuntimeValue *boxed, const char *text);
+char *rt_lisp_character_string(int64_t code);
+char *rt_lisp_to_string(RuntimeValue *value);
+char *rt_lisp_make_string(int64_t count, int64_t code);
+/* Comparison of the Lisp dialect.  An operand whose value is NULL is the
+ * integer beside it, so that integers need not be boxed. */
+enum {
+  RT_LISP_EQUAL,
+  RT_LISP_UNEQUAL,
+  RT_LISP_LESS,
+  RT_LISP_AT_MOST,
+  RT_LISP_GREATER,
+  RT_LISP_AT_LEAST,
+};
+int rt_lisp_compare(int operation, RuntimeValue *left, int64_t left_integer,
+                    RuntimeValue *right, int64_t right_integer);
+typedef RuntimeValue *(*RuntimePrimitiveCall)(const char *name, int argc,
+                                              RuntimeValue **argv);
+extern int64_t (*rt_lisp_object_number)(RuntimeValue *object);
+extern RuntimePrimitiveCall rt_lisp_call_primitive;
 RuntimeValue *rt_list_nth(RuntimeList *list, int64_t index);
 int64_t rt_list_length(RuntimeList *list);
 
@@ -314,6 +365,7 @@ void rt_map_free(RuntimeMap *m);
 /// Equality
 
 int rt_equal_p(RuntimeValue *a, RuntimeValue *b);
+int rt_lisp_equal_p(RuntimeValue *a, RuntimeValue *b);
 int rt_symbol_equal_p(const void *a, const void *b);
 
 /// Value Construction
@@ -326,6 +378,8 @@ RuntimeValue *rt_value_bool(int val);
 RuntimeValue *rt_value_float(double val);
 RuntimeValue *rt_value_char(char val);
 RuntimeValue *rt_value_string(const char *val);
+/* Told of each string that is boxed, for a host that knows more about some. */
+extern void (*rt_string_copied)(const char *from, const char *to);
 RuntimeValue *rt_value_string_take(char *val);
 RuntimeValue *rt_value_symbol(const char *val);
 RuntimeValue *rt_value_keyword(const char *val);
@@ -346,6 +400,34 @@ RuntimeValue *rt_binding_get(RuntimeValue *context, const char *name,
  * top-level cell.  The embedding layer uses this at the setq boundary so a
  * later arena reset cannot invalidate persistent Lisp state. */
 RuntimeValue *rt_value_persist(RuntimeValue *value);
+
+/// Cells
+
+RuntimeValue *rt_lisp_cell(RuntimeValue *value);
+RuntimeValue *rt_lisp_cell_get(RuntimeValue *cell);
+RuntimeValue *rt_lisp_cell_set(RuntimeValue *cell, RuntimeValue *value);
+
+/// Reclamation
+//
+// Values live in g_eval_arena, closures and cells on the heap.  An embedding
+// evaluator collects at points where no generated code is running: it passes
+// every root it stores through rt_survive, then calls rt_collect, which
+// releases everything else.
+
+typedef enum {
+  RT_ALLOCATE_DEFAULT,   // compiled programs and the plain REPL
+  RT_ALLOCATE_COLLECTED, // values live until rt_collect unless they survive
+  RT_ALLOCATE_PERMANENT, // module initializers, whose globals are not roots
+} RuntimeAllocation;
+
+/* Where values made from now on live; returns the previous setting. */
+RuntimeAllocation rt_set_allocation(RuntimeAllocation allocation);
+/* VALUE, or its heap copy if it lives in the arena.  One value has one copy
+ * until the next rt_collect, so sharing is preserved. */
+RuntimeValue *rt_survive(RuntimeValue *value);
+/* Keep CLOSURE for the life of the process. */
+void rt_closure_retain(RuntimeValue *closure);
+void rt_collect(void);
 void *rt_unbox_opaque(RuntimeValue *v);
 
 /// Unboxing
@@ -363,6 +445,7 @@ int rt_value_is_nil(RuntimeValue *v);
  * values used by typed sequence functions. */
 int rt_value_is_nil_or_empty_list(RuntimeValue *v);
 int rt_value_truthy(RuntimeValue *v);
+int rt_value_lisp_truthy(RuntimeValue *v);
 
 /// Array
 
@@ -496,6 +579,7 @@ void *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2,
 RuntimeValue *rt_coll_wrap(RuntimeValue *coll, RuntimeValue *item);
 RuntimeValue *rt_coll_empty(RuntimeValue *coll);
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b);
+RuntimeValue *rt_lisp_append(RuntimeValue *list, RuntimeValue *tail);
 RuntimeValue *rt_coll_prepend(RuntimeValue *item, RuntimeValue *coll);
 RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk);
 RuntimeValue *rt_coll_drop(RuntimeValue *coll, int64_t n);
@@ -550,6 +634,13 @@ LLVMValueRef get_rt_is_pair(CodegenContext *ctx);
 LLVMValueRef get_rt_list_car(CodegenContext *ctx);
 LLVMValueRef get_rt_list_cdr(CodegenContext *ctx);
 LLVMValueRef get_rt_list_cdr_value(CodegenContext *ctx);
+LLVMValueRef get_rt_value_cons(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_string_ref(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_compare(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_string_length(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_character_string(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_to_string(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_make_string(CodegenContext *ctx);
 LLVMValueRef get_rt_list_nth(CodegenContext *ctx);
 LLVMValueRef get_rt_list_length(CodegenContext *ctx);
 LLVMValueRef get_rt_list_append(CodegenContext *ctx);
@@ -681,6 +772,7 @@ LLVMValueRef get_rt_coll_wrap(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_empty(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_concat(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_prepend(CodegenContext *ctx);
+LLVMValueRef get_rt_lisp_append(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_lazy_cons(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_drop(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_count(CodegenContext *ctx);

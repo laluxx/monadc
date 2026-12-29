@@ -30,6 +30,7 @@ import Compiler.IR.Operation
 import Compiler.Bootstrap.Text.Syntax
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Match
+import Compiler.Bootstrap.Text.Aggregate
 
 module Compiler.Reader.Modules where
 
@@ -94,9 +95,9 @@ shown? _ name (Source _ (Only names) _ _ _) = in-names? name names
 
 type-shown? : String → List String → List TextData → Bool
 type-shown? _ _ [] = False
-type-shown? name names (Data typ constructors _ ∷ rest) =
-  (if (in-names? name constructors)
-      (in-names? typ names)
+type-shown? name names (decl ∷ rest) =
+  (if (in-names? name (data-constructors decl))
+      (in-names? (data-name decl) names)
       (type-shown? name names rest))
 
 | The main module's name, the module whose names are read, and all modules.
@@ -162,9 +163,26 @@ rename-types scope (typ ∷ rest) =
 
 rename-type : Scope → String → String
 rename-type scope typ =
-  (if (or (primStringEquality typ "Signed64") (primStringEquality typ "Boolean64"))
-      typ
-      (meaning scope TypeName typ))
+  if primStringEquality typ "Signed64" or primStringEquality typ "Boolean64" then typ
+  else if known-name? scope TypeName typ then meaning scope TypeName typ
+  else if primStringEquality typ "Int" then "Signed64"
+  else if primStringEquality typ "Bool" then "Boolean64"
+  else meaning scope TypeName typ
+
+
+| Ordinary Bool spellings are available unless a declaration owns the name.
+builtin-boolean : Scope → String → Maybe Bool
+builtin-boolean scope name =
+  if primStringEquality name "True" then unshadowed-boolean scope name True
+  else if primStringEquality name "False" then unshadowed-boolean scope name False
+  else Nothing
+
+
+unshadowed-boolean : Scope → String → Bool → Maybe Bool
+unshadowed-boolean scope name value =
+  (if (or (known-name? scope ConstructorName name) (known-name? scope ValueName name))
+      Nothing (Just value))
+
 
 own-names : Scope → List String → List String
 own-names _ [] = []
@@ -174,8 +192,18 @@ own-names scope (name ∷ rest) =
 own-name : Scope → String → String
 own-name (Within main here _) name = full-name main (source-name here) name
 
+rename-cases : Scope → List TextCase → List TextCase
+rename-cases _ [] = []
+rename-cases scope (CaseFields name fields ∷ rest) =
+  CaseFields (own-name scope name) (rename-types scope fields) ∷ rename-cases scope rest
+
 rename-data : Scope → List TextData → List TextData
 rename-data _ [] = []
+rename-data scope (Variants name cases span ∷ rest) =
+  Variants (own-name scope name) (rename-cases scope cases) span ∷ rename-data scope rest
+rename-data scope (Wrapper name con field span ∷ rest) =
+  ((Wrapper (own-name scope name) (own-name scope con) (rename-type scope field) span) ∷
+    (rename-data scope rest))
 rename-data scope (Data name constructors span ∷ rest) =
   ((Data (own-name scope name) (own-names scope constructors) span) ∷
     (rename-data scope rest))
@@ -199,10 +227,15 @@ rename-patterns scope (pattern ∷ rest) =
 
 | A capital makes a constructor, known or not; any other name is bound here.
 rename-pattern : Scope → TextPattern → TextPattern
+rename-pattern scope (FieldPattern con binder span) =
+  FieldPattern (meaning scope ConstructorName con) binder span
 rename-pattern scope (NamePattern name span) =
-  (if (constructor-pattern? scope name)
-      (NamePattern (meaning scope ConstructorName name) span)
-      (NamePattern name span))
+  builtin-boolean scope name
+    | Just value = BooleanPattern value span
+    | Nothing =
+        (if (constructor-pattern? scope name)
+            (NamePattern (meaning scope ConstructorName name) span)
+            (NamePattern name span))
 rename-pattern _ pattern = pattern
 
 constructor-pattern? : Scope → String → Bool
@@ -211,6 +244,8 @@ constructor-pattern? scope name =
 
 bound-names : Scope → List TextPattern → List String
 bound-names _ [] = []
+bound-names scope (FieldPattern _ binder _ ∷ rest) =
+  Builtin.List._++_ binder (bound-names scope rest)
 bound-names scope (NamePattern name _ ∷ rest) =
   (if (constructor-pattern? scope name)
       (bound-names scope rest)
@@ -220,7 +255,9 @@ bound-names scope (_ ∷ rest) = bound-names scope rest
 | Bound names hide declarations.
 rename : Scope → List String → TextExpression → TextExpression
 rename scope bound (VariableExpression name span) =
-  VariableExpression (rename-value scope bound name) span
+  builtin-boolean scope name
+    | Just value = BooleanExpression value span
+    | Nothing = VariableExpression (rename-value scope bound name) span
 rename scope bound (ApplyExpression name arguments span) =
   ApplyExpression (rename-value scope bound name) (rename-all scope bound arguments) span
 rename scope bound (PrimitiveExpression operation arguments span) =
@@ -229,9 +266,16 @@ rename scope bound (ConditionalExpression test yes no span) =
   ConditionalExpression (rename scope bound test) (rename scope bound yes)
     (rename scope bound no) span
 rename scope bound (LetExpression name value body span) =
-  LetExpression (let-name scope name) (rename scope bound value)
-    (rename scope (name ∷ bound) body) span
+  rename-let scope bound name value body span
 rename _ _ expression = expression
+
+| The source binder is visible only in the body. Internal field binders
+| are introduced later, after every source name has been qualified.
+rename-let : Scope → List String → String → TextExpression → TextExpression → TextSpan → TextExpression
+rename-let scope bound name value body span =
+  let renamed = rename scope bound value in
+  let inner = rename scope (name ∷ bound) body in
+  LetExpression (let-name scope name) renamed inner span
 
 rename-all : Scope → List String → List TextExpression → List TextExpression
 rename-all _ _ [] = []
@@ -300,7 +344,7 @@ link-ordered _ _ (Just name) =
 link-ordered main all Nothing =
   join-sources main all all (Joining [] [])
     | Left err = Left err
-    | Right (Joining types functions) = elaborate-module main types functions
+    | Right (Joining types functions) = elaborate-aggregates main types functions
 
 
 ;;; V. Cycles

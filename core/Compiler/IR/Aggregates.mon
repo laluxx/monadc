@@ -1,0 +1,192 @@
+;;; Aggregates.mon --- bounded natural-layout C record ABI vocabulary.
+;;; Records are passed by value at a foreign boundary. Inside the typed
+;;; compiler a record is represented by explicitly borrowed storage, never
+;;; by an integer bitcast or an unchecked fabricated register class.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.ScalarFP
+import Compiler.Support.Bytes
+
+module Compiler.IR.Aggregates where
+
+data AggregateValue :: Set
+  AggregateScalar : ScalarType → AggregateValue
+  AggregateRecord : List ScalarType → AggregateValue
+
+data AggregateField :: Set
+  AggregateFieldAt : ScalarType → Nat → AggregateField
+
+data AggregateLayout :: Set
+  NaturalRecord : Nat → Nat → List AggregateField → AggregateLayout
+
+aggregate-align : Nat → Nat → Nat
+aggregate-align n alignment =
+  divide-positive n alignment
+    | Divided _ Z = n
+    | Divided _ rest = nat-add n (nat-sub alignment rest)
+
+aggregate-max : Nat → Nat → Nat
+aggregate-max a b
+  | nat-less? a b -> b
+  | otherwise -> a
+
+aggregate-layout-many : Nat → Nat → List ScalarType → AggregateLayout
+aggregate-layout-many end alignment [] = NaturalRecord (aggregate-align end alignment) alignment []
+aggregate-layout-many end alignment (type ∷ types) =
+  let width = scalar-type-bytes type in
+  let offset = aggregate-align end width in
+  aggregate-layout-many (nat-add offset width) (aggregate-max alignment width) types
+    | NaturalRecord size aligned fields = NaturalRecord size aligned (AggregateFieldAt type offset ∷ fields)
+
+aggregate-layout : List ScalarType → AggregateLayout
+aggregate-layout fields = aggregate-layout-many 0 1 fields
+
+aggregate-layout-size : AggregateLayout → Nat
+aggregate-layout-size (NaturalRecord size _ _) = size
+
+aggregate-layout-alignment : AggregateLayout → Nat
+aggregate-layout-alignment (NaturalRecord _ alignment _) = alignment
+
+aggregate-layout-fields : AggregateLayout → List AggregateField
+aggregate-layout-fields (NaturalRecord _ _ fields) = fields
+
+aggregate-size : AggregateValue → Nat
+aggregate-size (AggregateScalar type) = scalar-type-bytes type
+aggregate-size (AggregateRecord fields) = aggregate-layout-size (aggregate-layout fields)
+
+aggregate-record? : AggregateValue → Bool
+aggregate-record? (AggregateRecord _) = True
+aggregate-record? _ = False
+
+aggregate-valid? : AggregateValue → Bool
+aggregate-valid? (AggregateScalar type) = scalar-variadic-types? [type]
+aggregate-valid? (AggregateRecord []) = False
+aggregate-valid? (AggregateRecord fields) =
+  nat-leq? (length fields) 16 and scalar-variadic-types? fields and
+    nat-leq? (aggregate-layout-size (aggregate-layout fields)) 64
+
+aggregate-valid-many? : List AggregateValue → Bool
+aggregate-valid-many? [] = True
+aggregate-valid-many? (value ∷ rest) = aggregate-valid? value and aggregate-valid-many? rest
+
+aggregate-value=? : AggregateValue → AggregateValue → Bool
+aggregate-value=? (AggregateScalar a) (AggregateScalar b) = scalar-type=? a b
+aggregate-value=? (AggregateRecord as) (AggregateRecord bs) = scalar-type-list=? as bs
+aggregate-value=? _ _ = False
+
+aggregate-values=? : List AggregateValue → List AggregateValue → Bool
+aggregate-values=? [] [] = True
+aggregate-values=? (a ∷ as) (b ∷ bs) = aggregate-value=? a b and aggregate-values=? as bs
+aggregate-values=? _ _ = False
+
+aggregate-storage-type : AggregateValue → ScalarType
+aggregate-storage-type (AggregateScalar type) = type
+aggregate-storage-type (AggregateRecord _) = ScalarPtr
+
+aggregate-storage-types : List AggregateValue → List ScalarType
+aggregate-storage-types [] = []
+aggregate-storage-types (value ∷ rest) = aggregate-storage-type value ∷ aggregate-storage-types rest
+
+| A returned record is written to a caller-supplied destination in
+| the normalized ABI. That same pointer is returned by outbound adapters.
+aggregate-result-prefix : AggregateValue → List ScalarType
+aggregate-result-prefix (AggregateRecord _) = [ScalarPtr]
+aggregate-result-prefix _ = []
+
+data AggregateSignature :: Set
+  AggregatePrototype : String → List AggregateValue → AggregateValue → AggregateSignature
+  AggregateVariadicPrototype : String → List AggregateValue → AggregateValue → AggregateSignature
+
+aggregate-name : AggregateSignature → String
+aggregate-name (AggregatePrototype name _ _) = name
+aggregate-name (AggregateVariadicPrototype name _ _) = name
+
+aggregate-params : AggregateSignature → List AggregateValue
+aggregate-params (AggregatePrototype _ params _) = params
+aggregate-params (AggregateVariadicPrototype _ params _) = params
+
+aggregate-result : AggregateSignature → AggregateValue
+aggregate-result (AggregatePrototype _ _ result) = result
+aggregate-result (AggregateVariadicPrototype _ _ result) = result
+
+aggregate-variadic? : AggregateSignature → Bool
+aggregate-variadic? (AggregateVariadicPrototype _ _ _) = True
+aggregate-variadic? _ = False
+
+aggregate-signature-valid? : AggregateSignature → Bool
+aggregate-signature-valid? signature =
+  nat-leq? (length (aggregate-params signature)) 254 and aggregate-valid-many? (aggregate-params signature) and
+    aggregate-valid? (aggregate-result signature)
+
+aggregate-normal-params : AggregateSignature → List ScalarType
+aggregate-normal-params signature =
+  aggregate-result-prefix (aggregate-result signature) ++ aggregate-storage-types (aggregate-params signature)
+
+| The variadic normalized body receives an activation-owned cursor last.
+aggregate-export-params : AggregateSignature → List ScalarType
+aggregate-export-params signature =
+  aggregate-normal-params signature ++ (if aggregate-variadic? signature then [ScalarPtr] else [])
+
+aggregate-tail-promote : AggregateValue → AggregateValue
+aggregate-tail-promote (AggregateScalar ScalarF32) = AggregateScalar ScalarF64
+aggregate-tail-promote value = value
+
+aggregate-promote-tail : List AggregateValue → List AggregateValue
+aggregate-promote-tail [] = []
+aggregate-promote-tail (value ∷ rest) = aggregate-tail-promote value ∷ aggregate-promote-tail rest
+
+aggregate-call-shape : AggregateSignature → List AggregateValue → AggregateSignature
+aggregate-call-shape signature tail =
+  AggregatePrototype (aggregate-name signature) (aggregate-params signature ++ tail) (aggregate-result signature)
+
+aggregate-promoted-shape : AggregateSignature → List AggregateValue → AggregateSignature
+aggregate-promoted-shape signature tail = aggregate-call-shape signature (aggregate-promote-tail tail)
+
+aggregate-varcall-valid? : AggregateSignature → List AggregateValue → Bool
+aggregate-varcall-valid? signature tail =
+  aggregate-variadic? signature and aggregate-signature-valid? (aggregate-call-shape signature tail)
+
+aggregate-normal-contract : String → Bool → AggregateSignature → ScalarSignature
+aggregate-normal-contract name indirect signature =
+  ScalarContract name ((if indirect then [ScalarPtr] else []) ++ aggregate-normal-params signature)
+    (aggregate-storage-type (aggregate-result signature))
+
+aggregate-find : String → List AggregateSignature → Maybe AggregateSignature
+aggregate-find _ [] = Nothing
+aggregate-find name (signature ∷ rest)
+  | primStringEquality name (aggregate-name signature) -> Just signature
+  | otherwise -> aggregate-find name rest
+
+| Raw names in prototypes occupy a distinct namespace from scalar
+| functions. Exports define those raw names; imports define new normalized
+| names. Indirect imports need a prototype, not an actual provider.
+data AggregateBridge :: Set
+  AggregateImport : String → String → AggregateBridge
+  AggregateIndirectImport : String → String → AggregateBridge
+  AggregateExport : String → String → AggregateBridge
+  AggregateAddress : String → String → AggregateBridge
+  AggregateVariadicImport : String → String → List AggregateValue → AggregateBridge
+  AggregateVariadicIndirectImport : String → String → List AggregateValue → AggregateBridge
+  AggregateCursorRead : String → String → AggregateBridge
+
+aggregate-bridge-name : AggregateBridge → String
+aggregate-bridge-name (AggregateImport name _) = name
+aggregate-bridge-name (AggregateIndirectImport name _) = name
+aggregate-bridge-name (AggregateExport name _) = name
+aggregate-bridge-name (AggregateAddress name _) = name
+aggregate-bridge-name (AggregateVariadicImport name _ _) = name
+aggregate-bridge-name (AggregateVariadicIndirectImport name _ _) = name
+aggregate-bridge-name (AggregateCursorRead name _) = name
+
+aggregate-bridge-prototype : AggregateBridge → String
+aggregate-bridge-prototype (AggregateImport _ name) = name
+aggregate-bridge-prototype (AggregateIndirectImport _ name) = name
+aggregate-bridge-prototype (AggregateExport name _) = name
+aggregate-bridge-prototype (AggregateAddress _ name) = name
+aggregate-bridge-prototype (AggregateVariadicImport _ name _) = name
+aggregate-bridge-prototype (AggregateVariadicIndirectImport _ name _) = name
+aggregate-bridge-prototype (AggregateCursorRead _ name) = name

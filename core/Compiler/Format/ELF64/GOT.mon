@@ -1,0 +1,102 @@
+;;; Canonical closed-image GOT allocation. Each name+model owns one
+;;; immutable 8-byte slot. Direct relocations cannot target internal slots.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+
+module Compiler.Format.ELF64.GOT where
+
+data GOTRequest :: Set
+  GOTAddressCell : String → GOTRequest
+  GOTThreadCell : String → GOTRequest
+
+data GOTError :: Set
+  GOTCollision : String → GOTError
+  GOTMissingOffset : String → GOTError
+  GOTObjectFailure : DataObjectError → GOTError
+  GOTByteFailure : ByteError → GOTError
+  GOTTooManyCells : Nat → GOTError
+
+got-name : GOTRequest → String
+got-name (GOTAddressCell name) = primStringAppend ".__monad_got_addr." name
+got-name (GOTThreadCell name) = primStringAppend ".__monad_got_tls." name
+
+got-request=? : GOTRequest → GOTRequest → Bool
+got-request=? (GOTAddressCell a) (GOTAddressCell b) = primStringEquality a b
+got-request=? (GOTThreadCell a) (GOTThreadCell b) = primStringEquality a b
+got-request=? _ _ = False
+
+got-member? : GOTRequest → List GOTRequest → Bool
+got-member? _ [] = False
+got-member? request (first ∷ rest) =
+  got-request=? request first or got-member? request rest
+
+got-insert : List GOTRequest → GOTRequest → List GOTRequest
+got-insert seen request =
+  if got-member? request seen then seen else seen ++ [request]
+
+got-collect-references : List GOTRequest → List ExternalRelocation → List GOTRequest
+got-collect-references seen [] = seen
+got-collect-references seen (ReferenceAt _ name GOTRelative32 _ ∷ rest) =
+  got-collect-references (got-insert seen (GOTAddressCell name)) rest
+got-collect-references seen (ReferenceAt _ name TLSInitialExec32 _ ∷ rest) =
+  got-collect-references (got-insert seen (GOTThreadCell name)) rest
+got-collect-references seen (_ ∷ rest) = got-collect-references seen rest
+
+got-collect-inputs : List GOTRequest → List StaticInput → List GOTRequest
+got-collect-inputs seen [] = seen
+got-collect-inputs seen (input ∷ rest) =
+  got-collect-inputs (got-collect-references seen (static-input-references input)) rest
+
+got-collect : List StaticInput → List GOTRequest
+got-collect = got-collect-inputs []
+
+got-object-result : Either DataObjectError DataELF → Either GOTError DataELF
+got-object-result (Left err) = Left (GOTObjectFailure err)
+got-object-result (Right object) = Right object
+
+got-build-cell : (String → Either GOTError Int) → GOTRequest → Either GOTError DataELF
+got-build-cell _ (GOTAddressCell name) =
+  got-object-result (write-data-object (got-name (GOTAddressCell name)) False 8 (zero-bytes 8)
+    [ReferenceAt 0 name Absolute64 (pos 0)])
+got-build-cell offset (GOTThreadCell name) =
+  offset name
+    | Left err = Left err
+    | Right value =
+        i64 value
+          | Left err = Left (GOTByteFailure err)
+          | Right bytes =
+              got-object-result (write-data-object (got-name (GOTThreadCell name)) False 8 bytes [])
+
+got-no-offset : String → Either GOTError Int
+got-no-offset name = Left (GOTMissingOffset name)
+
+got-build-cells : List GOTRequest → List String → (String → Either GOTError Int) →
+                  Either GOTError (List DataELF)
+got-build-cells [] _ _ = Right []
+got-build-cells (request ∷ rest) names offset
+  | string-member? (got-name request) names -> Left (GOTCollision (got-name request))
+  | otherwise ->
+      got-build-cell offset request
+        | Left err = Left err
+        | Right object =
+            got-build-cells rest names offset
+              | Left err = Left err
+              | Right tail = Right (object ∷ tail)
+
+got-build : List StaticInput → List String → (String → Either GOTError Int) →
+            Either GOTError (List DataELF)
+got-build codes names offset =
+  let requests = got-collect codes in
+  let count = nat-add (length names) (length requests) in
+  if nat-less? static-max-objects count
+  then Left (GOTTooManyCells count)
+  else got-build-cells requests names offset

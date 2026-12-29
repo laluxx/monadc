@@ -1,0 +1,241 @@
+;;; Cycle 52 exact fused arithmetic and feature admission obligations.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.FusedFP
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.FusedFP where
+
+fused52-state : VectorState
+fused52-state = VectorObservation 1 469766144 0 6
+
+fused52-feature : FPFeature
+fused52-feature = ObservedVectorTarget fused52-state
+
+fused52-feature-law : Bool
+fused52-feature-law =
+  vector-fma? fused52-state and vector-avx? fused52-state and not (vector-avx2? fused52-state)
+
+fused52-no-bit-law : Bool
+fused52-no-bit-law = not (vector-fma? (VectorObservation 1 469762048 0 6))
+
+fused52-os-state-law : Bool
+fused52-os-state-law =
+  not (vector-fma? (VectorObservation 1 469766144 0 2)) and
+  not (vector-fma? (VectorObservation 1 335548416 0 6)) and
+  not (vector-fma? (VectorObservation 0 469766144 0 6))
+
+fused52-legacy-law : Bool
+fused52-legacy-law = not (fp-fma? LegacySSE2) and not (fp-fma? LegacySSE2Packed)
+
+fused52-f64-code-law : Bool
+fused52-f64-code-law =
+  encode-fused-register fused52-feature (FusedScalarForm Binary64) FusedAdd XMM0 XMM15 XMM14
+    | Right bytes = byte-vector=? bytes [196,194,129,169,198]
+    | Left _ = False
+
+fused52-f32-code-law : Bool
+fused52-f32-code-law =
+  encode-fused-register fused52-feature (FusedScalarForm Binary32) FusedSub XMM0 XMM15 XMM14
+    | Right bytes = byte-vector=? bytes [196,194,1,171,198]
+    | Left _ = False
+
+fused52-wide-code-law : Bool
+fused52-wide-code-law =
+  encode-fused-register fused52-feature (FusedPacked256Form Binary64) FusedNegSub XMM0 XMM15 XMM14
+    | Right bytes = byte-vector=? bytes [196,194,133,174,198]
+    | Left _ = False
+
+fused52-high-register-law : Bool
+fused52-high-register-law =
+  encode-fused-register fused52-feature (FusedPacked128Form Binary32) FusedNegAdd XMM9 XMM10 XMM11
+    | Right bytes = byte-vector=? bytes [196,66,41,172,203]
+    | Left _ = False
+
+fused52-no-feature-law : Bool
+fused52-no-feature-law =
+  encode-fused-register LegacySSE2 (FusedScalarForm Binary64) FusedAdd XMM0 XMM1 XMM2
+    | Left _ = True
+    | Right _ = False
+
+fused52-narrow-cleanup-law : Bool
+fused52-narrow-cleanup-law =
+  encode-fused-narrow fused52-feature (FusedScalarForm Binary64) FusedAdd
+    | Right bytes = byte-vector=? bytes [196,194,129,169,198,197,248,119]
+    | Left _ = False
+
+fused52-wrong-path-law : Bool
+fused52-wrong-path-law =
+  encode-fused-narrow fused52-feature (FusedPacked256Form Binary64) FusedAdd
+    | Left _ = True
+    | Right _ = False
+
+fused52-home0 : EffectiveAddress
+fused52-home0 = BaseAddress RBP (negsuc 31)
+
+fused52-home1 : EffectiveAddress
+fused52-home1 = BaseAddress RBP (negsuc 63)
+
+fused52-home2 : EffectiveAddress
+fused52-home2 = BaseAddress RBP (negsuc 95)
+
+fused52-home3 : EffectiveAddress
+fused52-home3 = BaseAddress RBP (negsuc 127)
+
+fused52-wide-pair-law : Bool
+fused52-wide-pair-law =
+  encode-fused-wide fused52-feature WidePublishPair FusedAdd fused52-home0 fused52-home1 fused52-home2
+    | Right _ = True
+    | Left _ = False
+
+fused52-wide-home-law : Bool
+fused52-wide-home-law =
+  encode-fused-wide fused52-feature (WidePublishHome fused52-home3) FusedNegAdd fused52-home0 fused52-home1 fused52-home2
+    | Right _ = True
+    | Left _ = False
+
+fused52-wide-disabled-law : Bool
+fused52-wide-disabled-law =
+  encode-fused-wide LegacySSE2Packed WidePublishPair FusedAdd fused52-home0 fused52-home1 fused52-home2
+    | Left _ = True
+    | Right _ = False
+
+fused52-integer-shape-law : Bool
+fused52-integer-shape-law =
+  scalar-infer [] (ScalarTypes [ScalarVector128 I64x2] [])
+    (VectorFused I64x2 FusedAdd (FPParameter 0) (FPParameter 0) (FPParameter 0))
+    | Left (PackedOperationUnavailable _) = True
+    | _ = False
+
+fused52-wide-integer-law : Bool
+fused52-wide-integer-law =
+  scalar-infer [] (ScalarTypes [ScalarVector256 I64x4] [])
+    (WideFused I64x4 FusedAdd (FPParameter 0) (FPParameter 0) (FPParameter 0))
+    | Left (WideOperationUnavailable _) = True
+    | _ = False
+
+fused52-source : ScalarFunction
+fused52-source = ScalarDefinition "main" []
+  [ScalarBits ScalarF64 4607182418800017408,ScalarBits ScalarF64 4611686018427387904,
+   ScalarFused Binary64 FusedAdd (FPLocal 0) (FPLocal 1) (FPLocal 1),
+   ScalarFloatToSigned Binary64 (FPLocal 2)] ScalarI64 (FPLocal 3)
+
+fused52-admission-law : Bool
+fused52-admission-law =
+  scalar-check-module LegacySSE2 [fused52-source]
+    | Left FusedFeatureUnavailable = True
+    | _ = False
+
+fused52-scalar-image-law : Bool
+fused52-scalar-image-law =
+  compile-scalar-executable fused52-feature "main" [fused52-source]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable fused52-feature "main" [fused52-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+fused52-cfg-image-law : Bool
+fused52-cfg-image-law =
+  compile-cfg-executable fused52-feature "main" [cfg-from-scalar fused52-source]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable fused52-feature "main" [cfg-from-scalar fused52-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+fused52-cfg-disabled-law : Bool
+fused52-cfg-disabled-law =
+  compile-cfg-executable LegacySSE2 "main" [cfg-from-scalar fused52-source]
+    | Left _ = True
+    | Right _ = False
+
+fused52-memory-sib-law : Bool
+fused52-memory-sib-law =
+  encode-fused-memory fused52-feature (FusedPacked256Form Binary64) FusedAdd XMM9 XMM10
+    (BaseIndexAddress R12 R13 ScaleFour (negsuc 128))
+    | Right bytes = byte-vector=? bytes [196,2,173,168,140,172,127,255,255,255]
+    | Left _ = False
+
+fused52-memory-invalid-index-law : Bool
+fused52-memory-invalid-index-law =
+  encode-fused-memory fused52-feature (FusedScalarForm Binary32) FusedAdd XMM9 XMM10
+    (BaseIndexAddress R12 RSP ScaleFour (pos 0))
+    | Left _ = True
+    | Right _ = False
+
+fused52-wide-source : ScalarFunction
+fused52-wide-source = ScalarDefinition "main" []
+  [ScalarBits (ScalarVector256 F64x4) 4607182418800017408,
+   ScalarBits (ScalarVector256 F64x4) 4611686018427387904,
+   ScalarCopy (FPLocal 1),
+   WideFused F64x4 FusedAdd (FPLocal 0) (FPLocal 1) (FPLocal 2),
+   ScalarCopy (FPLocal 3),WideExtract64 F64x4 (FPLocal 4) 0] ScalarI64 (FPLocal 5)
+
+fused52-wide-image-law : Bool
+fused52-wide-image-law =
+  compile-scalar-executable fused52-feature "main" [fused52-wide-source]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable fused52-feature "main" [fused52-wide-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+fused52-wide-cfg : TypedCFGFunction
+fused52-wide-cfg = CFGDefinition "main" [] [ScalarVector256 F64x4]
+  [CFGBlock []
+    [CFGValue (ScalarBits (ScalarVector256 F64x4) 4607182418800017408),
+     CFGValue (ScalarBits (ScalarVector256 F64x4) 4611686018427387904),
+     CFGWriteCell 0 (FPLocal 0)]
+    (CFGJump (CFGEdge 1 [FPLocal 1])),
+   CFGBlock [ScalarVector256 F64x4]
+    [CFGReadCell 0,
+     CFGValue (WideFused F64x4 FusedAdd (FPLocal 0) (FPParameter 0) (FPParameter 0)),
+     CFGWriteCell 0 (FPLocal 1),
+     CFGReadCell 0,
+     CFGValue (WideExtract64 F64x4 (FPLocal 2) 0)]
+    (CFGReturn (FPLocal 3))] ScalarI64
+
+fused52-wide-cfg-law : Bool
+fused52-wide-cfg-law =
+  compile-cfg-executable fused52-feature "main" [fused52-wide-cfg]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable fused52-feature "main" [fused52-wide-cfg] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+fused52-packed-source : ScalarFunction
+fused52-packed-source = ScalarDefinition "main" []
+  [ScalarBits (ScalarVector128 F32x4) 1065353216,
+   ScalarBits (ScalarVector128 F32x4) 1073741824,
+   VectorFused F32x4 FusedNegSub (FPLocal 0) (FPLocal 1) (FPLocal 1),
+   VectorExtract64 F32x4 (FPLocal 2) 0] ScalarI64 (FPLocal 3)
+
+fused52-packed-image-law : Bool
+fused52-packed-image-law =
+  compile-scalar-executable fused52-feature "main" [fused52-packed-source]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable fused52-feature "main" [fused52-packed-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False

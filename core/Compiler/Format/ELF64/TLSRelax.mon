@@ -1,0 +1,162 @@
+;;; Closed TLS general-dynamic relaxation. A verified 16-byte hosted
+;;; resolver macro becomes the existing 16-byte FS:0 local-exec macro.
+;;; No runtime resolver, DTV or fabricated TLS module lookup is needed.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Target.X64.Calls.Layout
+
+module Compiler.Format.ELF64.TLSRelax where
+
+data TLSRelaxError :: Set
+  TLSRelaxInvalidPair : String → TLSRelaxError
+  TLSRelaxReservedProvider : TLSRelaxError
+  TLSRelaxByteFailure : ByteError → TLSRelaxError
+  TLSRelaxELFFailure : ELFError → TLSRelaxError
+  TLSRelaxExtentChanged : String → TLSRelaxError
+  TLSRelaxStaticFailure : StaticLinkError → TLSRelaxError
+
+data TLSRelaxedCode :: Set
+  TLSRelaxed : ByteVector → List ExternalRelocation → TLSRelaxedCode
+
+tls-relax-bytes : TLSRelaxedCode → ByteVector
+tls-relax-bytes (TLSRelaxed bytes _) = bytes
+
+tls-relax-references : TLSRelaxedCode → List ExternalRelocation
+tls-relax-references (TLSRelaxed _ refs) = refs
+
+| Rewrite only the pair verified by the original object reader.
+| Its second hole has the same coordinate as the TPOFF32 field, so
+| existing entry offsets, branch displacements and all other sites stay
+| unchanged. No other bytes may change.
+tls-relax-sites : String → ByteVector → List ExternalRelocation → Either TLSRelaxError TLSRelaxedCode
+tls-relax-sites _ bytes [] = Right (TLSRelaxed bytes [])
+tls-relax-sites owner bytes (ReferenceAt at name TLSGeneralDynamic32 (negsuc 3) ∷
+  ReferenceAt resolverAt resolver PLTRelative32 (negsuc 3) ∷ rest)
+  | not (tls-gd-pairs-valid? bytes
+      [ReferenceAt at name TLSGeneralDynamic32 (negsuc 3),ReferenceAt resolverAt resolver PLTRelative32 (negsuc 3)]) ->
+      Left (TLSRelaxInvalidPair owner)
+  | otherwise ->
+      patch-range (nat-sub at 4) tls-address-bytes bytes
+        | Left err = Left (TLSRelaxByteFailure err)
+        | Right next =
+            tls-relax-sites owner next rest
+              | Left err = Left err
+              | Right (TLSRelaxed code refs) =
+                  Right (TLSRelaxed code (ReferenceAt (nat-add at 8) name TLSLocalOffset32 (pos 0) ∷ refs))
+tls-relax-sites owner _ (ReferenceAt _ _ TLSGeneralDynamic32 _ ∷ _) = Left (TLSRelaxInvalidPair owner)
+tls-relax-sites owner bytes (ref ∷ rest)
+  | primStringEquality (relocation-name ref) tls-resolver-name -> Left (TLSRelaxInvalidPair owner)
+  | otherwise ->
+      tls-relax-sites owner bytes rest
+        | Left err = Left err
+        | Right (TLSRelaxed code refs) = Right (TLSRelaxed code (ref ∷ refs))
+
+| Independently replay the output inventory and restore each original
+| macro in a copy of the proposed relaxed bytes. The entire restored
+| stream must match the input; neither rewrite nor verifier may broaden
+| the authorized region to a whole function or neighboring branch.
+tls-relax-int=? : Int → Int → Bool
+tls-relax-int=? (pos a) (pos b) = nat-equal? a b
+tls-relax-int=? (negsuc a) (negsuc b) = nat-equal? a b
+tls-relax-int=? _ _ = False
+
+tls-relax-ref=? : ExternalRelocation → ExternalRelocation → Bool
+tls-relax-ref=? (ReferenceAt at name kind addend) (ReferenceAt other target selected bias) =
+  nat-equal? at other and primStringEquality name target and
+  nat-equal? (relocation-code kind) (relocation-code selected) and tls-relax-int=? addend bias
+
+tls-relax-restore : ByteVector → List ExternalRelocation → List ExternalRelocation →
+                    Either TLSRelaxError ByteVector
+tls-relax-restore bytes [] [] = Right bytes
+tls-relax-restore bytes
+  (ReferenceAt at name TLSGeneralDynamic32 (negsuc 3) ∷ ReferenceAt resolverAt resolver PLTRelative32 (negsuc 3) ∷ rest)
+  (ReferenceAt site target TLSLocalOffset32 (pos 0) ∷ tail)
+  | not (nat-equal? resolverAt (nat-add at 8) and nat-equal? site resolverAt and primStringEquality name target and
+      primStringEquality resolver tls-resolver-name and
+      byte-vector=? tls-address-bytes (take-octets 16 (drop-octets (nat-sub at 4) bytes))) ->
+      Left (TLSRelaxInvalidPair name)
+  | otherwise ->
+      patch-range (nat-sub at 4) tls-gd-address-bytes bytes
+        | Left err = Left (TLSRelaxByteFailure err)
+        | Right restored = tls-relax-restore restored rest tail
+tls-relax-restore _ (ReferenceAt _ name TLSGeneralDynamic32 _ ∷ _) _ = Left (TLSRelaxInvalidPair name)
+tls-relax-restore bytes (ref ∷ rest) (actual ∷ tail)
+  | not (tls-relax-ref=? ref actual) -> Left (TLSRelaxInvalidPair (relocation-name ref))
+  | otherwise -> tls-relax-restore bytes rest tail
+tls-relax-restore _ _ _ = Left (TLSRelaxInvalidPair "")
+
+tls-relax-replayed? : ByteVector → List ExternalRelocation → TLSRelaxedCode → Bool
+tls-relax-replayed? original refs (TLSRelaxed bytes selected)
+  | not (nat-equal? (length original) (length bytes)) -> False
+  | not (symbol-relocation-invariants? original refs and symbol-relocation-invariants? bytes selected) -> False
+  | otherwise ->
+      tls-relax-restore bytes refs selected
+        | Left _ = False
+        | Right restored = byte-vector=? original restored
+
+tls-relax-code : String → ByteVector → List ExternalRelocation → Either TLSRelaxError TLSRelaxedCode
+tls-relax-code owner bytes refs
+  | not (symbol-relocation-invariants? bytes refs) -> Left (TLSRelaxInvalidPair owner)
+  | otherwise ->
+      tls-relax-sites owner bytes refs
+        | Left err = Left err
+        | Right relaxed
+          | tls-relax-replayed? bytes refs relaxed -> Right relaxed
+          | otherwise -> Left (TLSRelaxInvalidPair owner)
+
+tls-relax-input : StaticInput → Either TLSRelaxError StaticInput
+tls-relax-input input
+  | not (static-has-gd-reference? (static-input-references input)) -> Right input
+  | otherwise ->
+      tls-relax-code (static-input-name input) (static-input-code input) (static-input-references input)
+        | Left err = Left err
+        | Right relaxed =
+            tls-relax-reemit input relaxed
+
+tls-relax-reemit : StaticInput → TLSRelaxedCode → Either TLSRelaxError StaticInput
+tls-relax-reemit input (TLSRelaxed bytes refs)
+  | not (nat-equal? (length bytes) (length (static-input-code input))) ->
+      Left (TLSRelaxExtentChanged (static-input-name input))
+  | otherwise ->
+      let imports = without-defined-name tls-resolver-name (static-input-imports input) in
+      write-elf64-call-object (static-input-name input) bytes imports refs
+        | Left err = Left (TLSRelaxELFFailure err)
+        | Right object = Right (StaticObject (static-input-arity input) imports object)
+
+tls-relax-inputs : List StaticInput → Either TLSRelaxError (List StaticInput)
+tls-relax-inputs [] = Right []
+tls-relax-inputs (input ∷ rest) =
+  tls-relax-input input
+    | Left err = Left err
+    | Right code =
+        tls-relax-inputs rest
+          | Left err = Left err
+          | Right codes = Right (code ∷ codes)
+
+| Both original and relaxed object sets undergo canonical readback.
+| The resolver is admitted only as an implicit import in the first
+| stage; it must disappear before final provider/relocation planning.
+tls-relax-checked : List String → List StaticInput → Either TLSRelaxError (List StaticInput)
+tls-relax-checked names codes
+  | static-has-gd? codes and string-member? tls-resolver-name names -> Left TLSRelaxReservedProvider
+  | otherwise ->
+      let originalNames = if static-has-gd? codes then tls-resolver-name ∷ names else names in
+      check-static-objects originalNames codes
+        | Left err = Left (TLSRelaxStaticFailure err)
+        | Right _
+          | not (static-has-gd? codes) -> Right codes
+          | otherwise ->
+              tls-relax-inputs codes
+                | Left err = Left err
+                | Right relaxed =
+                    check-static-objects names relaxed
+                      | Left err = Left (TLSRelaxStaticFailure err)
+                      | Right _ = Right relaxed

@@ -1,0 +1,366 @@
+;;; Cycle 62: independent native obligations for GOTPCREL and GOTTPOFF.
+;;; Native checking/evaluation is required separately from reference tests.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GOT
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.TLSLayout
+import Compiler.Format.ELF64.TLSLink
+import Compiler.Driver.Globals
+
+module Compiler.Test.X64.GOT where
+
+got62-definitions : List GlobalDefinition
+got62-definitions =
+  [GlobalObject "ordinary62" ScalarI64 True (GlobalBits 25),
+   GlobalObject "readonly62" ScalarI64 False (GlobalBits 4),
+   GlobalTLSObject "local62" ScalarI64 (GlobalBits 47),
+   GlobalTLSStorage "zero62" 13 16 GlobalZeroFill]
+
+got62-signatures : List ScalarSignature
+got62-signatures = global-signatures got62-definitions
+
+got62-context : ScalarContext
+got62-context = ScalarTypes [ScalarI64] []
+
+got62-address-law : Bool
+got62-address-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTGlobalAddress "readonly62")
+    | Right ScalarPtr = True
+    | _ = False
+
+got62-load-law : Bool
+got62-load-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTGlobalLoad "ordinary62" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+got62-store-law : Bool
+got62-store-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTGlobalStore "ordinary62" ScalarI64 (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+got62-readonly-reject-law : Bool
+got62-readonly-reject-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTGlobalStore "readonly62" ScalarI64 (FPParameter 0))
+    | Left _ = True
+    | _ = False
+
+got62-ordinary-tls-reject-law : Bool
+got62-ordinary-tls-reject-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTGlobalLoad "local62" ScalarI64)
+    | Left _ = True
+    | _ = False
+
+got62-tls-ordinary-reject-law : Bool
+got62-tls-ordinary-reject-law =
+  scalar-infer got62-signatures got62-context (ScalarTLSIEAddress "ordinary62")
+    | Left _ = True
+    | _ = False
+
+got62-tls-address-law : Bool
+got62-tls-address-law =
+  scalar-infer got62-signatures got62-context (ScalarTLSIEAddress "zero62")
+    | Right ScalarPtr = True
+    | _ = False
+
+got62-tls-load-law : Bool
+got62-tls-load-law =
+  scalar-infer got62-signatures got62-context (ScalarTLSIELoad "local62" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+got62-tls-store-law : Bool
+got62-tls-store-law =
+  scalar-infer got62-signatures got62-context (ScalarTLSIEStore "local62" ScalarI64 (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+got62-address-only-reject-law : Bool
+got62-address-only-reject-law =
+  scalar-infer got62-signatures got62-context (ScalarTLSIELoad "zero62" ScalarI64)
+    | Left _ = True
+    | _ = False
+
+got62-function-data-reject-law : Bool
+got62-function-data-reject-law =
+  scalar-infer got62-signatures got62-context (ScalarGOTFunctionAddress "ordinary62")
+    | Left _ = True
+    | _ = False
+
+got62-encoding-law : Bool
+got62-encoding-law =
+  scalar-encode-machine (ScalarGOTCodeAddress "func62")
+    | Right bytes = byte-vector=? bytes [72,139,5,0,0,0,0]
+    | _ = False
+
+got62-data-encoding-law : Bool
+got62-data-encoding-law =
+  scalar-encode-machine (ScalarGOTDataAddress "ordinary62")
+    | Right bytes = byte-vector=? bytes [72,139,5,0,0,0,0]
+    | _ = False
+
+got62-ie-encoding-law : Bool
+got62-ie-encoding-law =
+  scalar-encode-machine (ScalarTLSIEDataAddress "local62")
+    | Right bytes = byte-vector=? bytes [100,72,139,4,37,0,0,0,0,72,3,5,0,0,0,0]
+    | _ = False
+
+got62-reference-law : Bool
+got62-reference-law =
+  scalar-machine-reference 64 (ScalarGOTDataRead "ordinary62" ScalarI64)
+    | [ReferenceAt 67 "ordinary62" GOTRelative32 (negsuc 3)] = True
+    | _ = False
+
+got62-ie-reference-law : Bool
+got62-ie-reference-law =
+  scalar-machine-reference 64 (ScalarTLSIEDataWrite "local62" ScalarI64 (BaseAddress RBP (negsuc 7)))
+    | [ReferenceAt 76 "local62" TLSInitialExec32 (negsuc 3)] = True
+    | _ = False
+
+got62-prefix-law : Bool
+got62-prefix-law =
+  symbol-reference-valid? got-address-bytes (ReferenceAt 3 "ordinary62" GOTRelative32 (negsuc 3)) and
+  symbol-reference-valid? tls-ie-address-bytes (ReferenceAt 12 "local62" TLSInitialExec32 (negsuc 3))
+
+got62-prefix-reject-law : Bool
+got62-prefix-reject-law =
+  not (symbol-reference-valid? tls-address-bytes (ReferenceAt 12 "local62" TLSInitialExec32 (negsuc 3))) and
+  not (symbol-reference-valid? got-address-bytes (ReferenceAt 3 "ordinary62" PCRelative32 (negsuc 3)))
+
+got62-addend-reject-law : Bool
+got62-addend-reject-law =
+  not (symbol-reference-valid? got-address-bytes (ReferenceAt 3 "ordinary62" GOTRelative32 (pos 0))) and
+  not (symbol-reference-valid? tls-ie-address-bytes (ReferenceAt 12 "local62" TLSInitialExec32 (pos 0)))
+
+got62-hole-reject-law : Bool
+got62-hole-reject-law =
+  not (symbol-reference-valid? (got-address-prefix ++ [1,0,0,0]) (ReferenceAt 3 "ordinary62" GOTRelative32 (negsuc 3)))
+
+got62-span-reject-law : Bool
+got62-span-reject-law =
+  not (symbol-span-clear? (ReferenceAt 12 "local62" TLSInitialExec32 (negsuc 3))
+    [ReferenceAt 5 "ordinary62" GOTRelative32 (negsuc 3)])
+
+got62-effect-reject-law : Bool
+got62-effect-reject-law =
+  not (external-effects=? [ExternalGOTGlobalReadEffect "ordinary62" ScalarI64]
+    [ExternalGlobalReadEffect "ordinary62" ScalarI64]) and
+  not (external-effects=? [ExternalTLSIEReadEffect "local62" ScalarI64]
+    [ExternalTLSReadEffect "local62" ScalarI64])
+
+got62-refs : List ExternalRelocation
+got62-refs = [ReferenceAt 3 "ordinary62" GOTRelative32 (negsuc 3),
+              ReferenceAt 19 "local62" TLSInitialExec32 (negsuc 3)]
+
+got62-object : Either ELFError ELFObject
+got62-object = write-elf64-call-object "probe62" (got-address-bytes ++ tls-ie-address-bytes ++ [195])
+  ["ordinary62","local62"] got62-refs
+
+got62-readback-law : Bool
+got62-readback-law =
+  got62-object
+    | Left _ = False
+    | Right object =
+        readback-elf object ["ordinary62","local62"]
+          | Right _ = True
+          | _ = False
+
+got62-model-role-law : Bool
+got62-model-role-law =
+  tls-name? "local62" got62-refs and not (tls-name? "ordinary62" got62-refs) and
+  ordinary-name? "ordinary62" got62-refs
+
+got62-collection-law : Bool
+got62-collection-law =
+  got-collect-references [] (got62-refs ++ got62-refs)
+    | [GOTAddressCell "ordinary62",GOTThreadCell "local62"] = True
+    | _ = False
+
+got62-build-address-law : Bool
+got62-build-address-law =
+  got-build-cell got-no-offset (GOTAddressCell "ordinary62")
+    | Left _ = False
+    | Right cell =
+        not (data-object-writable? cell) and nat-equal? (data-object-size cell) 8 and
+        nat-equal? (data-object-alignment cell) 8 and
+        byte-vector=? (data-object-content cell) (zero-bytes 8) and
+        primStringEquality (data-object-name cell) ".__monad_got_addr.ordinary62"
+
+got62-test-offset : String → Either GOTError Int
+got62-test-offset _ = Right (negsuc 15)
+
+got62-build-tls-law : Bool
+got62-build-tls-law =
+  got-build-cell got62-test-offset (GOTThreadCell "local62")
+    | Left _ = False
+    | Right cell =
+        not (data-object-writable? cell) and nat-equal? (data-object-alignment cell) 8 and
+        byte-vector=? (data-object-content cell) [240,255,255,255,255,255,255,255] and
+        nat-equal? (length (data-object-references cell)) 0
+
+got62-collision-law : Bool
+got62-collision-law =
+  got-build-cells [GOTAddressCell "ordinary62"] [".__monad_got_addr.ordinary62"] got-no-offset
+    | Left (GOTCollision _) = True
+    | _ = False
+
+got62-missing-offset-law : Bool
+got62-missing-offset-law =
+  got-build-cell got-no-offset (GOTThreadCell "local62")
+    | Left (GOTMissingOffset _) = True
+    | _ = False
+
+got62-static-reject-law : Bool
+got62-static-reject-law =
+  write-elf64-call-object "main" (got-address-bytes ++ [195]) [] [ReferenceAt 3 "main" GOTRelative32 (negsuc 3)]
+    | Left _ = False
+    | Right object =
+        prepare-static-layout "main" [StaticObject 0 [] object]
+          | Left (StaticUnsupportedGOT _) = True
+          | _ = False
+
+got62-source : List ScalarFunction
+got62-source =
+  [ScalarDefinition "main" []
+    [ScalarGOTGlobalLoad "ordinary62" ScalarI64,
+     ScalarTLSIELoad "local62" ScalarI64,
+     ScalarWordBinary Add (FPLocal 0) (FPLocal 1),
+     ScalarTLSIEStore "local62" ScalarI64 (FPLocal 2),
+     ScalarTLSLoad "local62" ScalarI64,
+     ScalarGOTGlobalStore "ordinary62" ScalarI64 (FPLocal 4),
+     ScalarGOTGlobalLoad "ordinary62" ScalarI64] ScalarI64 (FPLocal 6)]
+
+got62-compiled : Either GlobalCompileError GlobalExecutable
+got62-compiled = compile-global-scalar-executable LegacySSE2 "main" [] got62-definitions got62-source
+
+got62-cfg : TypedCFGFunction
+got62-cfg = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarTLSIEAddress "local62")] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarPtr] [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 0))] (CFGReturn (FPLocal 0))]
+  ScalarI64
+
+got62-scalar-verify-law : Bool
+got62-scalar-verify-law =
+  got62-compiled
+    | Left _ = False
+    | Right executable =
+        verify-global-scalar-executable LegacySSE2 "main" [] got62-definitions got62-source
+          (global-executable-bytes executable)
+          | Right _ = True
+          | _ = False
+
+got62-cfg-verify-law : Bool
+got62-cfg-verify-law =
+  compile-global-cfg-executable LegacySSE2 "main" [] got62-definitions [got62-cfg]
+    | Left _ = False
+    | Right executable =
+        verify-global-cfg-executable LegacySSE2 "main" [] got62-definitions [got62-cfg]
+          (global-executable-bytes executable)
+          | Right _ = True
+          | _ = False
+
+got62-slot-value-law : Bool
+got62-slot-value-law =
+  got62-compiled
+    | Left _ = False
+    | Right executable =
+        let layout = global-executable-layout executable in
+        global-find-symbol "ordinary62" layout
+          | Just (GlobalObjectAt target 8) =
+              global-find-symbol ".__monad_got_addr.ordinary62" layout
+                | Just (GlobalObjectAt slot 8) =
+                    field-is (nat-sub slot static-image-base) 8 target (global-executable-bytes executable)
+                | _ = False
+          | _ = False
+
+got62-slot-tamper? : String → Bool
+got62-slot-tamper? name =
+  got62-compiled
+    | Left _ = False
+    | Right executable =
+        global-find-symbol name (global-executable-layout executable)
+          | Just (GlobalObjectAt slot 8) =
+              patch-range (nat-sub slot static-image-base) (zero-bytes 8) (global-executable-bytes executable)
+                | Left _ = False
+                | Right file =
+                    verify-global-scalar-executable LegacySSE2 "main" [] got62-definitions got62-source file
+                      | Left _ = True
+                      | _ = False
+          | _ = False
+
+got62-address-tamper-law : Bool
+got62-address-tamper-law = got62-slot-tamper? ".__monad_got_addr.ordinary62"
+
+got62-offset-tamper-law : Bool
+got62-offset-tamper-law = got62-slot-tamper? ".__monad_got_tls.local62"
+
+got62-function-only-law : Bool
+got62-function-only-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] []
+    [ScalarDefinition "main" [] [ScalarGOTFunctionAddress "helper62",ScalarIndirectCall "helper62" (FPLocal 0) []]
+      ScalarI64 (FPLocal 1),
+     ScalarDefinition "helper62" [] [ScalarBits ScalarI64 72] ScalarI64 (FPLocal 0)]
+    | Left _ = False
+    | Right executable =
+        global-find-symbol ".__monad_got_addr.helper62" (global-executable-layout executable)
+          | Just (GlobalObjectAt _ 8) = True
+          | _ = False
+
+got62-tls-slot-value-law : Bool
+got62-tls-slot-value-law =
+  got62-compiled
+    | Left _ = False
+    | Right executable =
+        global-find-symbol ".__monad_got_tls.local62" (global-executable-layout executable)
+          | Just (GlobalObjectAt slot 8) =
+              byte-vector=? [224,255,255,255,255,255,255,255]
+                (take-octets 8 (drop-octets (nat-sub slot static-image-base) (global-executable-bytes executable)))
+          | _ = False
+
+got62-raw-role-reject-law : Bool
+got62-raw-role-reject-law =
+  write-elf64-call-object "main" (got-address-bytes ++ [195]) ["local62"]
+    [ReferenceAt 3 "local62" GOTRelative32 (negsuc 3)]
+    | Left _ = False
+    | Right code =
+        write-tls-data-object "local62" 8 8 (zero-bytes 8)
+          | Left _ = False
+          | Right object =
+              link-tls-executable "main" [StaticObject 0 ["local62"] code] [object]
+                | Left (TLSLinkWrongRole _ _) = True
+                | _ = False
+
+got62-hidden-target-reject-law : Bool
+got62-hidden-target-reject-law =
+  write-data-object "alias62" False 8 (zero-bytes 8)
+    [ReferenceAt 0 ".__monad_got_addr.ordinary62" Absolute64 (pos 0)]
+    | Left _ = False
+    | Right object =
+        global-check-data-targets ["ordinary62"] [object]
+          | Left (GlobalUnresolvedSymbol _ _) = True
+          | _ = False

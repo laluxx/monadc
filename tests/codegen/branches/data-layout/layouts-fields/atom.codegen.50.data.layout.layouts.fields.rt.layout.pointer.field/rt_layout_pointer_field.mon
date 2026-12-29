@@ -1,7 +1,6 @@
 :TEST-ID tests.codegen.rt-layout-pointer-field
-:TEST-TIER known-fail
-:TEST-STATUS quarantined-baseline-2026-06-15
-:TEST-KNOWN-FAILURE desugar-mismatch
+:TEST-TIER regression
+:TEST-STATUS active
 :TEST-CODEGEN-ATOM atom.codegen.50.data.layout.layouts.fields.rt.layout.pointer.field
 :TEST-QUALITY branch-regression
 :TEST-SUBSET layouts-fields

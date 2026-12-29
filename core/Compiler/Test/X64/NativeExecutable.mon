@@ -1,0 +1,283 @@
+;;; NativeExecutable.mon --- native executable, source contracts and readback
+;;; These Bool laws require a real Monad host; hardware reference is separate.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Data.Maybe
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Driver.NativeExecutable
+
+module Compiler.Test.X64.NativeExecutable where
+
+native44-leaf : NamedEffectFunction
+native44-leaf = EffectFunction "leaf" (EffectGraph 0 []
+  [EffectBasicBlock 0 [] [] (SSAReturn (Constant 42))])
+
+native44-main : NamedEffectFunction
+native44-main = EffectFunction "main" (EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Invoke 1 "leaf" [], Invoke 2 "leaf" [],
+     Compute 3 Add [Register 1, Register 2]] (SSAReturn (Register 3))])
+
+native44-accepts? : List NamedEffectFunction → Bool
+native44-accepts? units =
+  compile-effect-executable 600 "main" units
+    | Left _ = False
+    | Right image =
+        verify-effect-executable 600 "main" units (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+forward-call-image-law : Bool
+forward-call-image-law = native44-accepts? [native44-main, native44-leaf]
+
+backward-call-image-law : Bool
+backward-call-image-law = native44-accepts? [native44-leaf, native44-main]
+
+recursion44 : String → String → NamedEffectFunction
+recursion44 name target = EffectFunction name (EffectGraph 0 [0]
+  [EffectBasicBlock 0 [] [] (SSABranch (Parameter 0) 1 2),
+   EffectBasicBlock 1 []
+    [Compute 1 Sub [Parameter 0, Constant 1], Invoke 2 target [Register 1],
+     Compute 3 Add [Register 2, Constant 1]] (SSAReturn (Register 3)),
+   EffectBasicBlock 2 [] [] (SSAReturn (Constant 0))])
+
+recursive44-main : NamedEffectFunction
+recursive44-main = EffectFunction "main" (EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Invoke 1 "count" [Constant 5]] (SSAReturn (Register 1))])
+
+self-recursive-image-law : Bool
+self-recursive-image-law = native44-accepts? [recursive44-main, recursion44 "count" "count"]
+
+mutual-recursive-image-law : Bool
+mutual-recursive-image-law = native44-accepts?
+  [recursion44 "other" "count", recursive44-main, recursion44 "count" "other"]
+
+wide44-leaf : NamedEffectFunction
+wide44-leaf = EffectFunction "wide" (EffectGraph 0 [0,1,2,3,4,5,6,7]
+  [EffectBasicBlock 0 [] [Compute 1 Add [Parameter 6, Parameter 7]] (SSAReturn (Register 1))])
+
+wide44-main : NamedEffectFunction
+wide44-main = EffectFunction "main" (EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Invoke 1 "wide"
+    [Constant 1,Constant 2,Constant 3,Constant 4,Constant 5,Constant 6,Constant 7,Constant 8]]
+    (SSAReturn (Register 1))])
+
+wide-abi-image-law : Bool
+wide-abi-image-law = native44-accepts? [wide44-main, wide44-leaf]
+
+duplicate44-law : Bool
+duplicate44-law = check-native-module "main" [native44-main, native44-leaf, native44-leaf]
+  | Left (NativeDuplicateFunction _) = True
+  | _ = False
+
+missing-provider44-law : Bool
+missing-provider44-law = check-native-module "main" [native44-main]
+  | Left (NativeMissingProvider _ _) = True
+  | _ = False
+
+missing-entry44-law : Bool
+missing-entry44-law = check-native-module "main" [native44-leaf]
+  | Left (NativeMissingFunction _) = True
+  | _ = False
+
+wrong-arity44-law : Bool
+wrong-arity44-law =
+  check-native-module "main" [recursive44-main, EffectFunction "count" (native-function-graph native44-leaf)]
+    | Left (NativeWrongArity _ _ 0 1) = True
+    | _ = False
+
+entry-arity44-law : Bool
+entry-arity44-law = check-native-module "count" [recursion44 "count" "count"]
+  | Left (NativeWrongArity _ _ 0 1) = True
+  | _ = False
+
+typed44-main : RuntimeFunction
+typed44-main = HFunction "main" 0 [] [ForeignWord "typed_leaf" [] Signed64] Signed64
+  [HBlock 0 [] [HCall (RuntimeBind 1 Signed64) "typed_leaf" []] (HReturn (LocalAtom 1))]
+
+typed44-leaf : RuntimeFunction
+typed44-leaf = HFunction "typed_leaf" 0 [] [] Signed64
+  [HBlock 0 [] [] (HReturn (LiteralAtom 77))]
+
+typed44-image-law : Bool
+typed44-image-law =
+  compile-runtime-executable 600 "main" [typed44-main, typed44-leaf]
+    | Left _ = False
+    | Right image =
+        verify-runtime-executable 600 "main" [typed44-main, typed44-leaf] (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True
+
+typed44-mismatch-law : Bool
+typed44-mismatch-law =
+  check-native-runtime-module "main"
+    [typed44-main, HFunction "typed_leaf" 0 [] [] Unsigned64 [HBlock 0 [] [] (HReturn (LiteralAtom 77))]]
+    | Left (NativeSignatureMismatch _ _) = True
+    | _ = False
+
+typed44-entry-law : Bool
+typed44-entry-law =
+  check-native-runtime-module "main"
+    [HFunction "main" 0 [] [] Pointer64 [HBlock 0 [] [] (HReturn (LiteralAtom 0))]]
+    | Left (NativeEntryType _) = True
+    | _ = False
+
+self44-relocation : ExternalRelocation
+self44-relocation = ReferenceAt 1 "self" PLTRelative32 (negsuc 3)
+
+self44-code : ByteVector
+self44-code = [232,0,0,0,0,195]
+
+self44-raw-reject-law : Bool
+self44-raw-reject-law = write-elf64-relocatable "self" self44-code ["self"] [self44-relocation]
+  | Left _ = True
+  | Right _ = False
+
+self44-defined-symbol-law : Bool
+self44-defined-symbol-law = write-elf64-call-object "self" self44-code ["self"] [self44-relocation]
+  | Left _ = False
+  | Right object =
+      let file = elf-file-bytes object in
+      read-section 2 file
+        | Nothing = False
+        | Just rela =
+            read-section 3 file
+              | Nothing = False
+              | Just sym =
+                  field-is (nat-add (section-offset rela) 12) 4 2 file and
+                  nat-equal? (section-size sym) 72
+
+self44-readback-law : Bool
+self44-readback-law = write-elf64-call-object "self" self44-code ["self"] [self44-relocation]
+  | Left _ = False
+  | Right object =
+      readback-elf object ["self"]
+        | Left _ = False
+        | Right _ = True
+
+native44-objects : Either NativeExecutableError (List StaticInput)
+native44-objects = prepare-native-objects 600 "main" [native44-main, native44-leaf]
+
+native44-corrupt? : Nat → Nat → Bool
+native44-corrupt? at byte =
+  native44-objects
+    | Left _ = False
+    | Right objects =
+        link-static-executable "main" objects
+          | Left _ = False
+          | Right image =
+              patch-range at [byte] (static-executable-bytes image)
+                | Left _ = False
+                | Right corrupted =
+                    verify-static-executable "main" objects corrupted
+                      | Left _ = True
+                      | Right _ = False
+
+image-entry44-corruption-law : Bool
+image-entry44-corruption-law = native44-corrupt? 24 1
+
+image-stack44-corruption-law : Bool
+image-stack44-corruption-law = native44-corrupt? 124 7
+
+image-padding44-corruption-law : Bool
+image-padding44-corruption-law = native44-corrupt? 200 1
+
+image-call44-corruption-law : Bool
+image-call44-corruption-law = native44-corrupt? 4097 0
+
+image-text44-corruption-law : Bool
+image-text44-corruption-law = native44-corrupt? 4101 144
+
+image-trailing44-rejected-law : Bool
+image-trailing44-rejected-law =
+  native44-objects
+    | Left _ = False
+    | Right objects =
+        link-static-executable "main" objects
+          | Left _ = False
+          | Right image =
+              verify-static-executable "main" objects (static-executable-bytes image ++ [0])
+                | Left _ = True
+                | Right _ = False
+
+non-call44-relocation-law : Bool
+non-call44-relocation-law =
+  write-elf64-call-object "self" [144,0,0,0,0,195] ["self"] [self44-relocation]
+    | Left _ = True
+    | Right object =
+        link-static-executable "self" [StaticObject 0 ["self"] object]
+          | Left _ = True
+          | Right _ = False
+
+overlap44-relocation-law : Bool
+overlap44-relocation-law =
+  write-elf64-call-object "self" self44-code ["self"] [self44-relocation,self44-relocation]
+    | Left _ = True
+    | Right _ = False
+
+unused44-import-law : Bool
+unused44-import-law =
+  write-elf64-call-object "self" [195] ["self"] []
+    | Left _ = True
+    | Right object =
+        link-static-executable "self" [StaticObject 0 ["self"] object]
+          | Left _ = True
+          | Right _ = False
+
+empty44-image-law : Bool
+empty44-image-law = write-static-linux-image []
+  | Left _ = True
+  | Right _ = False
+
+image-header44-roundtrip-law : Bool
+image-header44-roundtrip-law =
+  write-static-linux-image [195]
+    | Left _ = False
+    | Right file =
+        read-static-linux-image file
+          | Left _ = False
+          | Right text = byte-vector=? text [195]
+
+noncanonical44-object-law : Bool
+noncanonical44-object-law =
+  write-elf64-call-object "main" [195] [] []
+    | Left _ = False
+    | Right object =
+        patch-range 65 [1] (elf-file-bytes object)
+          | Left _ = False
+          | Right file =
+              link-static-executable "main"
+                [StaticObject 0 [] (RelocatableELF file [195] [] "main")]
+                | Left _ = True
+                | Right _ = False
+
+self44-external-inventory-law : Bool
+self44-external-inventory-law =
+  write-elf64-call-object "self" [232,0,0,0,0,232,0,0,0,0,195]
+    ["leaf","self"]
+    [self44-relocation, ReferenceAt 6 "leaf" PLTRelative32 (negsuc 3)]
+    | Left _ = False
+    | Right object =
+        let file = elf-file-bytes object in
+        read-section 2 file
+          | Nothing = False
+          | Just rela =
+              readback-elf object ["leaf","self"]
+                | Left _ = False
+                | Right _ =
+                    field-is (nat-add (section-offset rela) 12) 4 2 file and
+                    field-is (nat-add (section-offset rela) 36) 4 3 file

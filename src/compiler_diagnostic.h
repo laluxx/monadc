@@ -112,6 +112,11 @@ MonDiagnosticSeverity
 mon_diag_effective_severity(const MonDiagnosticPolicy *policy,
                             MonDiagnosticId id);
 
+/* Hold back diagnostics for stderr until released: written out when EMIT is
+ * set, dropped otherwise.  For work whose failure leads to another attempt. */
+void mon_diag_hold(void);
+void mon_diag_release(bool emit);
+
 /* Writes one complete diagnostic record to out. Warning policy is resolved
  * here; mandatory errors and internal failures cannot be suppressed.
  * Returns true when the effective severity is an error or worse, or when

@@ -62,6 +62,7 @@ InferEnv *infer_env_create_child(InferEnv *parent) {
     return NULL;
   env->parent = parent;
   env->tc_registry = parent ? parent->tc_registry : NULL;
+  env->lisp_semantics = parent && parent->lisp_semantics;
   return env;
 }
 

@@ -12,7 +12,9 @@
  *     errors don't kill the process.
  */
 
+#include "live_eval.h"
 #include "repl.h"
+#include "lisp_lowering.h"
 #include "../HIR/src/hir_sha256.h"
 #include "../compiler_diagnostic.h"
 #include "codegen.h"
@@ -426,6 +428,8 @@ bool repl_call_closure_guarded(REPLContext *ctx, RuntimeValue *closure,
 
 void __monad_runtime_error(const char *file, long line, long col,
                            const char *msg) {
+  if (!file || strcmp(file, "<host primitive>") != 0)
+    rt_profile_note_error(); /* The host has noted its own */
   if (runtime_callback_guard) {
     RuntimeCallbackGuard *guard = runtime_callback_guard;
     repl_capture_diagnostic(
@@ -459,6 +463,10 @@ void repl_raise_language_error(const char *message) {
 #define WRAPPER_FMT "__repl_wrap_%u"
 static char g_wrapper_name[64] = "__repl_wrap_0";
 static unsigned int g_wrapper_seq = 0;
+static const ReplImageHooks *g_image_hooks;
+/* Number of generated top-level wrappers on the C stack.  A host primitive
+ * may evaluate again while an outer wrapper is running. */
+static unsigned int g_eval_depth;
 
 static REPLContext *g_repl_ctx = NULL;
 static char **g_repl_source_directories;
@@ -489,8 +497,11 @@ static void repl_capture_backend_error(void *opaque, LLVMErrorRef err) {
   if (!ctx || !err)
     return;
   char *message = LLVMGetErrorMessage(err);
-  snprintf(ctx->backend_error, sizeof(ctx->backend_error), "%s",
-           message ? message : "unknown compiler backend failure");
+  /* The first error names the cause; those after it only say what failed
+   * because of it. */
+  if (!ctx->backend_error_pending)
+    snprintf(ctx->backend_error, sizeof(ctx->backend_error), "%s",
+             message ? message : "unknown compiler backend failure");
   ctx->backend_error_pending = true;
   LLVMDisposeErrorMessage(message);
 }
@@ -514,6 +525,16 @@ static void repl_report_llvm_error(REPLContext *ctx, const char *prefix,
   snprintf(diagnostic, sizeof(diagnostic), "%.160s: %.1800s",
            prefix ? prefix : "REPL LLVM JIT failure",
            reported ? reported : "unknown LLVM error");
+  const char *missing =
+      reported ? strstr(reported, "Symbols not found: [ ") : NULL;
+  if (missing) {
+    missing += strlen("Symbols not found: [ ");
+    size_t length = strcspn(missing, "]");
+    while (length > 0 && missing[length - 1] == ' ')
+      length--;
+    snprintf(diagnostic, sizeof(diagnostic),
+             "missing host binding: %.*s is not defined", (int)length, missing);
+  }
   repl_set_last_diagnostic(ctx, diagnostic);
   MonDiagnosticPolicy default_policy;
   const MonDiagnosticPolicy *policy = ctx ? &ctx->cg.diagnostic_policy : NULL;
@@ -596,6 +617,24 @@ static void repl_closure_env_symbol_name(const uint8_t key[32], char *name,
   name[prefix_size + 64] = '\0';
 }
 
+static void repl_closure_env_key(const char *name, const char *symbol,
+                                 uint8_t key[32]) {
+  static const char domain[] = "monad-host-closure-env-v1";
+  HIRSha256 hash;
+  hir_graph_sha256_init(&hash);
+  hir_graph_sha256_update(&hash, domain, sizeof(domain));
+  hir_graph_sha256_update(&hash, name, strlen(name) + 1);
+  hir_graph_sha256_update(&hash, symbol, strlen(symbol) + 1);
+  hir_graph_sha256_final(&hash, key);
+}
+
+void repl_closure_environment_symbol(const char *name, const char *symbol,
+                                     char *result, size_t capacity) {
+  uint8_t key[32];
+  repl_closure_env_key(name, symbol, key);
+  repl_closure_env_symbol_name(key, result, capacity);
+}
+
 static bool repl_register_closure_env_slot(REPLContext *ctx, const char *name,
                                            const char *symbol,
                                            void *closure_env,
@@ -608,14 +647,8 @@ static bool repl_register_closure_env_slot(REPLContext *ctx, const char *name,
   if (!closure_env)
     return true;
 
-  HIRSha256 hash;
   uint8_t key[32];
-  static const char domain[] = "monad-host-closure-env-v1";
-  hir_graph_sha256_init(&hash);
-  hir_graph_sha256_update(&hash, domain, sizeof(domain));
-  hir_graph_sha256_update(&hash, name, strlen(name) + 1);
-  hir_graph_sha256_update(&hash, symbol, strlen(symbol) + 1);
-  hir_graph_sha256_final(&hash, key);
+  repl_closure_env_key(name, symbol, key);
 
   ReplClosureEnvSlot *slot = ctx->closure_env_slots;
   while (slot && memcmp(slot->key, key, sizeof(key)) != 0)
@@ -760,6 +793,14 @@ static void rt_sym_table_init(void) {
   ADD(rt_list_empty);
   ADD(rt_thunk_of_value);
   ADD(rt_equal_p);
+  ADD(rt_lisp_equal_p);
+  ADD(rt_value_cons);
+  ADD(rt_lisp_string_ref);
+  ADD(rt_lisp_character_string);
+  ADD(rt_lisp_to_string);
+  ADD(rt_lisp_make_string);
+  ADD(rt_lisp_compare);
+  ADD(rt_lisp_string_length);
   ADD(rt_symbol_equal_p);
   ADD(rt_list_lazy_cons);
   ADD(rt_list_is_empty_list);
@@ -820,6 +861,11 @@ static void rt_sym_table_init(void) {
   ADD(__print_u128);
   ADD(rt_closure_calln);
   ADD(rt_closure_get_env);
+  ADD(rt_closure_tail_env);
+  ADD(rt_value_lisp_truthy);
+  ADD(rt_lisp_cell);
+  ADD(rt_lisp_cell_get);
+  ADD(rt_lisp_cell_set);
 
   /* Unboxing */
   ADD(rt_unbox_int);
@@ -985,21 +1031,6 @@ static bool repl_orc_run_pass_pipeline(REPLContext *ctx, LLVMModuleRef mod,
  * We add extern declarations so the verifier passes, and the JIT resolves
  * them through ORC's accumulated JITDylib symbol table.
  * ------------------------------------------------------------------------- */
-/*
- * Imported-symbol address table.
- * When handle_import runs repl_compile_module + dlopen, it registers each
- * mangled symbol name and its host address here for reflection and fallback
- * bookkeeping. ORC normally resolves these through its process generator after
- * dlopen(..., RTLD_GLOBAL).
- */
-typedef struct {
-  char name[256];
-  void *addr;
-} ImportedSym;
-#define MAX_IMPORTED 4096
-static ImportedSym g_imported[MAX_IMPORTED];
-static int g_imported_count = 0;
-
 typedef struct {
   char name[256];
   void *addr;
@@ -1007,29 +1038,9 @@ typedef struct {
   TypeKind kind;
 } ReplHostGlobal;
 
-#define MAX_REPL_HOST_GLOBALS 1024
+#define MAX_REPL_HOST_GLOBALS 4096
 static ReplHostGlobal g_repl_host_globals[MAX_REPL_HOST_GLOBALS];
 static int g_repl_host_global_count = 0;
-
-static void register_imported_sym(const char *name, void *addr) {
-  if (!name || !*name || !addr)
-    return;
-
-  for (int i = 0; i < g_imported_count; i++) {
-    if (strcmp(g_imported[i].name, name) == 0) {
-      g_imported[i].addr = addr;
-      return;
-    }
-  }
-
-  if (g_imported_count >= MAX_IMPORTED)
-    return;
-
-  strncpy(g_imported[g_imported_count].name, name, 255);
-  g_imported[g_imported_count].name[255] = '\0';
-  g_imported[g_imported_count].addr = addr;
-  g_imported_count++;
-}
 
 static size_t repl_host_global_size(Type *t) {
   if (!t)
@@ -1068,6 +1079,10 @@ static size_t repl_host_global_size(Type *t) {
   }
 }
 
+size_t repl_global_cell_type_size(Type *type) {
+  return repl_host_global_size(type);
+}
+
 static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
   if (!ctx || !e || e->kind != ENV_VAR || !e->value)
     return true;
@@ -1078,6 +1093,12 @@ static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
 
   for (int i = 0; i < g_repl_host_global_count; i++) {
     if (strcmp(g_repl_host_globals[i].name, name) == 0) {
+      /* A redefinition may change the representation held by the cell. */
+      g_repl_host_globals[i].size = repl_host_global_size(e->type);
+      g_repl_host_globals[i].kind = e->type ? e->type->kind : TYPE_UNKNOWN;
+      if (!repl_orc_define_absolute(ctx, name, g_repl_host_globals[i].addr,
+                                    false))
+        return false;
       LLVMSetInitializer(e->value, NULL);
       LLVMSetLinkage(e->value, LLVMExternalLinkage);
       return true;
@@ -1094,7 +1115,7 @@ static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
   size_t size = repl_host_global_size(e->type);
   if (size == 0)
     size = sizeof(void *);
-  void *addr = calloc(1, size);
+  void *addr = calloc(1, REPL_GLOBAL_CELL_SIZE);
   if (!addr) {
     (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
                         MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
@@ -1128,19 +1149,61 @@ static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
  * commit for the first value of every dynamic live-image global.  Native
  * scalar globals deliberately stay untouched: their raw storage is the
  * embedding fast lane and has no arena ownership to transfer. */
-static void repl_persist_dynamic_globals(void) {
+bool repl_adopt_global_cell(const char *name, void *address, size_t size,
+                            int kind) {
+  if (!name || !*name || !address ||
+      g_repl_host_global_count >= MAX_REPL_HOST_GLOBALS)
+    return false;
+  ReplHostGlobal *slot = &g_repl_host_globals[g_repl_host_global_count++];
+  snprintf(slot->name, sizeof(slot->name), "%s", name);
+  slot->addr = address;
+  slot->size = size;
+  slot->kind = (TypeKind)kind;
+  return true;
+}
+
+size_t repl_global_cell_count(void) { return (size_t)g_repl_host_global_count; }
+
+bool repl_global_cell(size_t index, const char **name, void **address,
+                      size_t *size, int *kind) {
+  if (index >= (size_t)g_repl_host_global_count)
+    return false;
+  ReplHostGlobal *slot = &g_repl_host_globals[index];
+  *name = slot->name;
+  *address = slot->addr;
+  *size = slot->size;
+  *kind = (int)slot->kind;
+  return true;
+}
+
+/* Does a cell of this kind hold a RuntimeValue pointer? */
+static bool repl_kind_is_boxed(TypeKind kind) {
+  switch (kind) {
+  case TYPE_UNKNOWN:
+  case TYPE_VAR:
+  case TYPE_FN:
+  case TYPE_ARROW:
+  case TYPE_LIST:
+  case TYPE_COLL:
+  case TYPE_OPTIONAL:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* Values reachable from globals outlive the evaluation that made them. */
+static void repl_survive_globals(void) {
   for (int i = 0; i < g_repl_host_global_count; ++i) {
     ReplHostGlobal *slot = &g_repl_host_globals[i];
-    if (!slot->addr || slot->kind != TYPE_UNKNOWN ||
-        slot->size < sizeof(RuntimeValue *))
+    if (!slot->addr || slot->size < sizeof(RuntimeValue *) ||
+        !repl_kind_is_boxed(slot->kind))
       continue;
     RuntimeValue *current = NULL;
     memcpy(&current, slot->addr, sizeof(current));
-    if (!current)
-      continue;
-    RuntimeValue *persistent = rt_value_persist(current);
-    if (persistent)
-      memcpy(slot->addr, &persistent, sizeof(persistent));
+    RuntimeValue *survivor = rt_survive(current);
+    if (survivor != current)
+      memcpy(slot->addr, &survivor, sizeof(survivor));
   }
 }
 
@@ -1307,6 +1370,11 @@ bool repl_publish_external_function_with_context(
         env_set_scheme(ctx->cg.env, name, fallback);
         scheme_free(fallback);
       }
+      /* A prelude function of this name (`insert') is shadowed; calls must not
+       * be checked against its type. */
+      InferEnv *types = env_get_infer(ctx->cg.env);
+      if (types && entry->scheme)
+        infer_env_insert(types, name, scheme_clone(entry->scheme));
     } else
       ok = false;
   } else {
@@ -1428,11 +1496,12 @@ static void redeclare_env_symbols(REPLContext *ctx) {
         const char *name =
             (e->llvm_name && e->llvm_name[0]) ? e->llvm_name : e->name;
 
-        /* Only real non-ASCII names need alias mangling here.
-         * ASCII names such as char-upcase are legal LLVM names and
+        /* Only real non-ASCII names without an exported symbol of their
+         * own need alias mangling here.  ASCII names such as char-upcase are legal LLVM names and
          * must keep their typed ABI across REPL modules. */
         char *mangled_name = NULL;
-        if (repl_name_needs_unicode_mangle(name)) {
+        if (repl_name_needs_unicode_mangle(name) &&
+            !dlsym(RTLD_DEFAULT, name)) {
           mangled_name = mangle_unicode_name(name);
           if (mangled_name) {
             name = mangled_name;
@@ -1561,6 +1630,32 @@ static void fresh_module(REPLContext *ctx, const char *mod_name) {
   redeclare_env_symbols(ctx);
 }
 
+static bool repl_batch_note_global(REPLContext *ctx, const char *name) {
+  char **grown = realloc(ctx->batch_globals, (ctx->batch_global_count + 1) *
+                                                 sizeof(*ctx->batch_globals));
+  if (!grown)
+    return false;
+  ctx->batch_globals = grown;
+  char *copy = strdup(name);
+  if (!copy)
+    return false;
+  grown[ctx->batch_global_count++] = copy;
+  return true;
+}
+
+/* An aborted batch leaves no storage for the variables it was to define, so
+ * unless KEEP, they are unbound again. */
+static void repl_batch_settle_globals(REPLContext *ctx, bool keep) {
+  for (size_t i = 0; i < ctx->batch_global_count; i++) {
+    if (!keep)
+      env_remove(ctx->cg.env, ctx->batch_globals[i]);
+    free(ctx->batch_globals[i]);
+  }
+  free(ctx->batch_globals);
+  ctx->batch_globals = NULL;
+  ctx->batch_global_count = 0;
+}
+
 static void repl_define_value_getter(REPLContext *ctx, EnvEntry *e) {
   if (!ctx || !e || e->kind != ENV_VAR || !e->value || !e->type)
     return;
@@ -1587,10 +1682,11 @@ static void repl_define_value_getter(REPLContext *ctx, EnvEntry *e) {
   if (getter)
     return;
 
+  if (ctx->batch_active && !repl_batch_note_global(ctx, e->name))
+    return;
+
   LLVMTypeRef ft = LLVMFunctionType(ret_t, NULL, 0, 0);
-  if (!getter) {
-    getter = LLVMAddFunction(ctx->cg.module, getter_name, ft);
-  }
+  getter = LLVMAddFunction(ctx->cg.module, getter_name, ft);
   LLVMSetLinkage(getter, LLVMExternalLinkage);
 
   LLVMBasicBlockRef saved_bb = LLVMGetInsertBlock(ctx->cg.builder);
@@ -1676,7 +1772,15 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
     if (!address)
       return false;
 
-    int arity = entry->arity_max >= 0 ? entry->arity_max : entry->arity_min;
+    const AST *lambda = entry->source_ast;
+    int declared = lambda && lambda->type == AST_LAMBDA
+                       ? lambda->lambda.param_count
+                       : 0;
+    bool rest = declared > 0 && lambda->lambda.params[declared - 1].is_rest;
+    int arity = rest && ctx->cg.lisp_semantics ? -declared
+                : entry->arity_max >= 0 ? entry->arity_max
+                : ctx->cg.lisp_semantics ? -entry->arity_min - 1
+                                         : entry->arity_min;
     *value = rt_value_closure_with_context_named((void *)(uintptr_t)address,
                                                  NULL, arity, entry->name);
     return *value != NULL;
@@ -1689,13 +1793,19 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
    * values, which may belong to a retired submission module. */
   const void *storage_address = NULL;
   size_t storage_size = 0;
-  if (!repl_binding_global_address(ctx, entry, &storage_address, &storage_size))
-    return false;
+  return repl_binding_global_address(ctx, entry, &storage_address,
+                                     &storage_size) &&
+         repl_box_global_cell(storage_address, storage_size,
+                              (int)entry->type->kind, value);
+}
+
+bool repl_box_global_cell(const void *storage_address, size_t storage_size,
+                          int kind, RuntimeValue **value) {
   /* Top-level REPL values are represented by the same boxed runtime
    * pointers used by generated code.  Keep this conversion deliberately
    * small and total: help/introspection must never dereference a foreign
    * layout it cannot prove. */
-  switch (entry->type->kind) {
+  switch ((TypeKind)kind) {
   case TYPE_INT:
   case TYPE_HEX:
   case TYPE_BIN:
@@ -1739,9 +1849,7 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   case TYPE_SYMBOL: {
     RuntimeValue *boxed = NULL;
     memcpy(&boxed, storage_address, sizeof(boxed));
-    if (!boxed)
-      return false;
-    *value = boxed;
+    *value = boxed; // Null is nil
     return true;
   }
   case TYPE_KEYWORD:
@@ -1754,9 +1862,7 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   case TYPE_VAR: {
     RuntimeValue *boxed = NULL;
     memcpy(&boxed, storage_address, sizeof(boxed));
-    if (!boxed)
-      return false;
-    *value = boxed;
+    *value = boxed; // Null is nil
     return true;
   }
   case TYPE_LIST: {
@@ -1913,6 +2019,39 @@ static bool repl_store_runtime_value(void *address, size_t size, TypeKind kind,
   }
 }
 
+int repl_scalar_cell_kind(int kind) {
+  switch ((TypeKind)kind) {
+  case TYPE_BOOL:
+    return 1;
+  case TYPE_INT:
+  case TYPE_HEX:
+  case TYPE_BIN:
+  case TYPE_OCT:
+  case TYPE_I8:
+  case TYPE_I16:
+  case TYPE_I32:
+  case TYPE_I64:
+    return 2;
+  case TYPE_U8:
+  case TYPE_U16:
+  case TYPE_U32:
+  case TYPE_U64:
+    return 3;
+  case TYPE_F32:
+    return 4;
+  case TYPE_FLOAT:
+    return 5;
+  default:
+    return 0;
+  }
+}
+
+int repl_cell_kind(int kind) {
+  int scalar = repl_scalar_cell_kind(kind);
+  return scalar || !repl_kind_is_boxed(kind) ? scalar
+                                             : MONAD_LIVE_SCALAR_BOXED;
+}
+
 bool repl_binding_runtime_scalar(REPLContext *ctx, const char *name,
                                  const void **address, size_t *size,
                                  int *kind) {
@@ -1925,43 +2064,25 @@ bool repl_binding_runtime_scalar(REPLContext *ctx, const char *name,
   EnvEntry *entry = env_lookup(ctx->cg.env, name);
   if (!entry || entry->kind != ENV_VAR || !entry->type)
     return false;
+  int scalar = repl_cell_kind((int)entry->type->kind);
   const void *storage_address = NULL;
   size_t storage_size = 0;
-  if (!repl_binding_global_address(ctx, entry, &storage_address, &storage_size))
+  if (!scalar || !repl_binding_global_address(ctx, entry, &storage_address,
+                                              &storage_size))
     return false;
-
-  switch (entry->type->kind) {
-  case TYPE_BOOL:
-    *kind = 1;
-    break;
-  case TYPE_INT:
-  case TYPE_HEX:
-  case TYPE_BIN:
-  case TYPE_OCT:
-  case TYPE_I8:
-  case TYPE_I16:
-  case TYPE_I32:
-  case TYPE_I64:
-    *kind = 2;
-    break;
-  case TYPE_U8:
-  case TYPE_U16:
-  case TYPE_U32:
-  case TYPE_U64:
-    *kind = 3;
-    break;
-  case TYPE_F32:
-    *kind = 4;
-    break;
-  case TYPE_FLOAT:
-    *kind = 5;
-    break;
-  default:
-    return false;
-  }
   *address = storage_address;
   *size = storage_size;
+  *kind = scalar;
   return true;
+}
+
+bool repl_assign_global_cell(void *address, size_t size, int kind,
+                             RuntimeValue *value) {
+  /* VALUE normally lives in the evaluation arena.  Snapshot it before the
+   * pointer becomes reachable from the persistent cell. */
+  RuntimeValue *persistent = rt_value_persist(value);
+  return persistent &&
+         repl_store_runtime_value(address, size, (TypeKind)kind, persistent);
 }
 
 bool repl_binding_runtime_set(REPLContext *ctx, const char *name,
@@ -1989,30 +2110,8 @@ bool repl_binding_runtime_set(REPLContext *ctx, const char *name,
   if (!storage || !storage->addr)
     return false;
 
-  /* `value` was produced by the current JIT transaction and normally lives
-   * in g_eval_arena.  Snapshot it before publishing the pointer into the
-   * persistent host-global cell; otherwise the next form's arena reset
-   * turns image-owned lists (timers/hooks/keymaps) into dangling pointers. */
-  RuntimeValue *persistent = rt_value_persist(value);
-  if (!persistent)
-    return false;
-
-  TypeKind kind = entry->type->kind;
-  LLVMOrcJITTargetAddress jit_address = 0;
-  LLVMErrorRef lookup_error =
-      LLVMOrcLLJITLookup(ctx->jit, &jit_address, global_name);
-  if (lookup_error)
-    LLVMConsumeError(lookup_error);
-  void *addresses[2] = {storage->addr,
-                        jit_address ? (void *)(uintptr_t)jit_address : NULL};
-  size_t address_count = addresses[1] && addresses[1] != addresses[0] ? 2 : 1;
-  for (size_t i = 0; i < address_count; ++i) {
-    if (!repl_store_runtime_value(addresses[i], storage->size, kind,
-                                  persistent)) {
-      return false;
-    }
-  }
-  return true;
+  return repl_assign_global_cell(storage->addr, storage->size,
+                                 (int)entry->type->kind, value);
 }
 
 /* Every submitted definition lives in its own permanent ORC module.  ORC
@@ -3553,8 +3652,84 @@ static void repl_jit_cache_arm(REPLContext *ctx, const char *path);
 static LLVMErrorRef repl_jit_cache_capture_object(void *opaque,
                                                   LLVMMemoryBufferRef *object);
 
+/* Commit boxed live-image cells before their transient evaluation arena is
+ * recycled.  The arena still belongs to every outer wrapper and callback on
+ * the stack, so only the outermost evaluation may rewind it. */
+static void repl_commit_values(void) {
+  if (g_eval_depth <= 1 && !runtime_callback_guard) {
+    repl_survive_globals();
+    rt_collect();
+  }
+}
+
+void repl_collect(void) {
+  if (g_eval_depth == 0 && !runtime_callback_guard) {
+    repl_survive_globals();
+    rt_collect();
+  }
+}
+
+/* Run WRAPPER with the evaluator's escape points armed.  The outer
+ * evaluation's points are restored on every exit, so an error raised after a
+ * nested evaluation still unwinds to the right frame. */
+static bool repl_run_guarded(bool (*body)(REPLContext *, void *),
+                             REPLContext *ctx, void *argument) {
+  jmp_buf assert_jmp;
+  repl_jmp_buf outer_escape;
+  memcpy(&outer_escape, &g_repl_escape, sizeof(outer_escape));
+  jmp_buf *outer_assert = g_assert_jmp_ptr;
+  bool outer_in_eval = g_in_eval;
+  unsigned int outer_depth = g_eval_depth;
+  const char *outer_source = g_active_source_name;
+
+  volatile bool ran = false;
+  g_assert_jmp_ptr = &assert_jmp;
+  g_in_eval = true;
+  g_eval_depth = outer_depth + 1;
+  if (setjmp(assert_jmp) == 0 && repl_setjmp(g_repl_escape) == 0)
+    ran = body(ctx, argument);
+
+  memcpy(&g_repl_escape, &outer_escape, sizeof(outer_escape));
+  g_assert_jmp_ptr = outer_assert;
+  g_in_eval = outer_in_eval;
+  g_eval_depth = outer_depth;
+  g_active_source_name = outer_source;
+  rt_interrupted = 0;
+  return ran;
+}
+
+static bool repl_run_native_body(REPLContext *ctx, void *argument) {
+  (void)ctx;
+  void (*wrapper)(void) = NULL;
+  memcpy(&wrapper, argument, sizeof(wrapper));
+  wrapper();
+  repl_commit_values();
+  return true;
+}
+
+bool repl_run_native(REPLContext *ctx, void (*wrapper)(void),
+                     const char *source_name) {
+  if (!ctx || !wrapper)
+    return false;
+  ctx->last_diagnostic[0] = '\0';
+  repl_clear_diagnostic(ctx);
+  const char *outer_source = g_active_source_name;
+  g_active_source_name = source_name ? source_name : "<input>";
+  bool ran = repl_run_guarded(repl_run_native_body, ctx, &wrapper);
+  g_active_source_name = outer_source;
+  return ran;
+}
+
 static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   LLVMBuildRetVoid(ctx->cg.builder);
+
+  if (g_image_hooks && g_image_hooks->replaying) {
+    /* The image already contains this module's machine code and its effects
+     * have happened.  Only the frontend state was wanted. */
+    LLVMDisposeModule(ctx->cg.module);
+    ctx->cg.module = NULL;
+    return true;
+  }
 
   if (getenv("REPL_DUMP_IR") &&
       ctx->cg.diagnostic_policy.format != MON_DIAGNOSTIC_FORMAT_JSON) {
@@ -3592,35 +3767,8 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   LLVMModuleRef mod = ctx->cg.module;
   ctx->cg.module = NULL;
   repl_orc_configure_module(ctx, mod, NULL);
-
-  /* A Glemax startup batch can contain the whole compatibility image in a
-   * single ORC module.  The old 512-name cap silently dropped later
-   * getters/functions, so a following form reported a misleading missing
-   * host binding.  Keep ample headroom for the live image; the fixed-width
-   * names preserve the existing bounded symbol-registration contract. */
-  char defined_names[4096][256];
-  int defined_count = 0;
-  for (LLVMValueRef fnv = LLVMGetFirstFunction(mod);
-       fnv && defined_count < 4096; fnv = LLVMGetNextFunction(fnv)) {
-    const char *name = LLVMGetValueName(fnv);
-    if (!name || !*name)
-      continue;
-    if (strncmp(name, "__repl_wrap_", 12) == 0)
-      continue;
-    if (LLVMCountBasicBlocks(fnv) == 0)
-      continue;
-    LLVMLinkage linkage = LLVMGetLinkage(fnv);
-    if (linkage == LLVMPrivateLinkage || linkage == LLVMInternalLinkage)
-      continue;
-    strncpy(defined_names[defined_count], name,
-            sizeof(defined_names[defined_count]) - 1);
-    defined_names[defined_count][sizeof(defined_names[defined_count]) - 1] =
-        '\0';
-    defined_count++;
-  }
-  /* Do not LLJITLookup data symbols here. LLVM 18's ORC path can fault on
-   * cross-module data lookups in this REPL shape; value definitions expose
-   * exported getter functions instead, and those are covered above. */
+  if (commit_values && g_image_hooks && g_image_hooks->code)
+    g_image_hooks->code(g_image_hooks->context, ctx, mod, g_wrapper_name);
 
   char cache_path[4096] = "";
   bool cache_available =
@@ -3632,8 +3780,12 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
           : NULL;
   bool cache_hit = cached_object != NULL;
   LLVMErrorRef add_err = NULL;
+  /* Owns the module's symbols until it is known to link. */
+  LLVMOrcResourceTrackerRef tracker =
+      LLVMOrcJITDylibCreateResourceTracker(ctx->jd);
   if (cache_hit) {
-    add_err = LLVMOrcLLJITAddObjectFile(ctx->jit, ctx->jd, cached_object);
+    add_err =
+        LLVMOrcLLJITAddObjectFileWithRT(ctx->jit, tracker, cached_object);
     if (add_err) {
       LLVMConsumeError(add_err);
       add_err = NULL;
@@ -3658,6 +3810,7 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
       if (tm)
         LLVMDisposeTargetMachine(tm);
       LLVMDisposeModule(mod);
+      LLVMOrcReleaseResourceTracker(tracker);
       return false;
     }
     if (tm)
@@ -3666,13 +3819,14 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
     LLVMOrcThreadSafeModuleRef tsm =
         LLVMOrcCreateNewThreadSafeModule(mod, ctx->tsc);
     repl_jit_cache_arm(ctx, cache_available ? cache_path : "");
-    add_err = LLVMOrcLLJITAddLLVMIRModule(ctx->jit, ctx->jd, tsm);
+    add_err = LLVMOrcLLJITAddLLVMIRModuleWithRT(ctx->jit, tracker, tsm);
     if (add_err) {
       ctx->jit_cache_pending_path[0] = '\0';
       ctx->jit_cache_pending_fingerprint_valid = false;
     }
   }
   if (add_err) {
+    LLVMOrcReleaseResourceTracker(tracker);
     repl_report_llvm_error(ctx, "Error: ORC could not add REPL module",
                            add_err);
     return false;
@@ -3685,8 +3839,15 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   ctx->jit_cache_pending_fingerprint_valid = false;
   if (lookup_err) {
     repl_report_llvm_error(ctx, "Error: ORC lookup failed", lookup_err);
+    /* ORC remembers symbols that failed.  Forget them, so that the same
+     * definitions can be compiled again. */
+    LLVMErrorRef remove_err = LLVMOrcResourceTrackerRemove(tracker);
+    if (remove_err)
+      LLVMConsumeError(remove_err);
+    LLVMOrcReleaseResourceTracker(tracker);
     return false;
   }
+  LLVMOrcReleaseResourceTracker(tracker);
 
   void (*fn)(void) = (void (*)(void))(uintptr_t)wrapper_addr;
 
@@ -3697,36 +3858,104 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
     return false;
   }
 
+  ctx->batch_ran = true;
+  mon_diag_release(true);
   fn();
-
-  for (int i = 0; i < defined_count; i++) {
-    LLVMOrcExecutorAddress addr = 0;
-    LLVMErrorRef sym_err =
-        LLVMOrcLLJITLookup(ctx->jit, &addr, defined_names[i]);
-    if (sym_err) {
-      repl_report_llvm_error(ctx, "REPL: ORC symbol registration lookup failed",
-                             sym_err);
-      continue;
-    }
-    if (addr)
-      register_imported_sym(defined_names[i], (void *)(uintptr_t)addr);
-  }
-
-  /* Commit boxed live-image cells before their transient evaluation arena
-   * is recycled.  This is the define-side counterpart of
-   * repl_binding_runtime_set (the setq path). */
-  if (commit_values) {
-    repl_persist_dynamic_globals();
-    arena_reset(&g_eval_arena);
-  }
+  if (commit_values)
+    repl_commit_values();
   return true;
 }
 
-static bool close_and_run(REPLContext *ctx) {
+static bool close_and_run_body(REPLContext *ctx, void *argument) {
+  (void)argument;
   return close_and_run_impl(ctx, true);
 }
 
+static bool close_and_run(REPLContext *ctx) {
+  return repl_run_guarded(close_and_run_body, ctx, NULL);
+}
+
 // Discard a broken module and recover a clean state
+/* Everything code generation changes while it is inside a form.  A failed form
+ * jumps out of the middle of a function body, so the enclosing state has to be
+ * put back before the next form is compiled. */
+typedef struct CodegenScope {
+  Env *env;
+  bool is_top_level;
+  const char *function_name;
+  AST *function_lambda;
+  AST *implicit_shape_call;
+  Type *function_return_type;
+  bool function_polymorphic;
+  struct TypeSubst *type_substitution;
+  struct TypeScheme *function_scheme;
+  int in_coalesce_depth;
+  bool tail_position;
+  bool tail_branch_returns;
+  bool closure_abi;
+  int closure_param_count;
+  bool tail_profile_closed;
+  int core_inline_depth;
+  int string_value_depth;
+  struct QttCodegenReplacementScope *qtt_replacement_scope;
+  struct QttCodegenLifetimeScope *qtt_lifetime_scope;
+  struct QttBackendCleanup *qtt_materializing_closure;
+  int specializations;
+} CodegenScope;
+
+static CodegenScope codegen_scope_save(const CodegenContext *cg) {
+  return (CodegenScope){
+      .env = cg->env,
+      .is_top_level = cg->is_top_level,
+      .function_name = cg->current_function_name,
+      .function_lambda = cg->current_function_lambda,
+      .implicit_shape_call = cg->implicit_shape_call,
+      .function_return_type = cg->current_function_return_type,
+      .function_polymorphic = cg->current_function_polymorphic,
+      .type_substitution = cg->current_type_substitution,
+      .function_scheme = cg->current_function_scheme,
+      .in_coalesce_depth = cg->in_coalesce_depth,
+      .tail_position = cg->tail_position,
+      .tail_branch_returns = cg->tail_branch_returns,
+      .closure_abi = cg->current_closure_abi,
+      .closure_param_count = cg->current_closure_param_count,
+      .tail_profile_closed = cg->tail_profile_closed,
+      .core_inline_depth = cg->core_inline_depth,
+      .string_value_depth = cg->string_value_depth,
+      .qtt_replacement_scope = cg->qtt_replacement_scope,
+      .qtt_lifetime_scope = cg->qtt_lifetime_scope,
+      .qtt_materializing_closure = cg->qtt_materializing_closure,
+      .specializations = cg->mono_cache.count,
+  };
+}
+
+static void codegen_scope_restore(CodegenContext *cg,
+                                  const CodegenScope *scope) {
+  cg->env = scope->env;
+  cg->is_top_level = scope->is_top_level;
+  cg->current_function_name = scope->function_name;
+  cg->current_function_lambda = scope->function_lambda;
+  cg->implicit_shape_call = scope->implicit_shape_call;
+  cg->current_function_return_type = scope->function_return_type;
+  cg->current_function_polymorphic = scope->function_polymorphic;
+  cg->current_type_substitution = scope->type_substitution;
+  cg->current_function_scheme = scope->function_scheme;
+  cg->in_coalesce_depth = scope->in_coalesce_depth;
+  cg->tail_position = scope->tail_position;
+  cg->tail_branch_returns = scope->tail_branch_returns;
+  cg->current_closure_abi = scope->closure_abi;
+  cg->current_closure_param_count = scope->closure_param_count;
+  cg->tail_profile_closed = scope->tail_profile_closed;
+  cg->core_inline_depth = scope->core_inline_depth;
+  cg->string_value_depth = scope->string_value_depth;
+  cg->qtt_replacement_scope = scope->qtt_replacement_scope;
+  cg->qtt_lifetime_scope = scope->qtt_lifetime_scope;
+  cg->qtt_materializing_closure = scope->qtt_materializing_closure;
+  /* Specializations made for the failed form go away with its module. */
+  if (cg->mono_cache.count > scope->specializations)
+    cg->mono_cache.count = scope->specializations;
+}
+
 static void recover_module(REPLContext *ctx) {
   if (ctx->cg.module) {
     LLVMDisposeModule(ctx->cg.module);
@@ -3756,7 +3985,9 @@ static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
   ctx->cg.last_diagnostic_column = 0;
   ctx->cg.last_diagnostic_end_column = 0;
   bool previous_error_jmp = ctx->cg.error_jmp_set;
+  const CodegenScope scope = codegen_scope_save(&ctx->cg);
   ctx->cg.error_jmp_set = true;
+  reader_set_error_recovery(codegen_recover_reader_error, &ctx->cg);
   bool ok = false;
   if (setjmp(ctx->cg.error_jmp) == 0) {
     LLVMValueRef closure = codegen_function_value(&ctx->cg, entry);
@@ -3774,6 +4005,7 @@ static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
       ok = close_and_run_impl(ctx, false) && *value != NULL;
     }
   } else {
+    codegen_scope_restore(&ctx->cg, &scope);
     repl_capture_codegen_diagnostic(ctx);
   }
   ctx->cg.error_jmp_set = previous_error_jmp;
@@ -4373,6 +4605,57 @@ static void harvest_source_for_module(Env *env, const char *mod_name,
   }
 }
 
+typedef struct ReplInitializedModule {
+  char *path;
+  struct ReplInitializedModule *next;
+} ReplInitializedModule;
+
+static ReplInitializedModule *g_initialized_modules;
+
+bool repl_note_module_initialized(const char *path) {
+  for (ReplInitializedModule *module = g_initialized_modules; module;
+       module = module->next)
+    if (strcmp(module->path, path) == 0)
+      return false;
+  ReplInitializedModule *module = malloc(sizeof(*module));
+  if (module) {
+    module->path = strdup(path);
+    module->next = g_initialized_modules;
+    if (module->path)
+      g_initialized_modules = module;
+    else
+      free(module);
+  }
+  return true;
+}
+
+static int repl_count_module_symbols(const char *so_path,
+                                     const char *mod_name) {
+  char prefix[256];
+  size_t length = strlen(mod_name);
+  if (length + 3 > sizeof(prefix))
+    return 0;
+  for (size_t i = 0; i < length; i++)
+    prefix[i] = mod_name[i] == '.' ? '_' : mod_name[i];
+  memcpy(prefix + length, "__", 3);
+
+  char command[1600];
+  repl_format_nm_command(command, sizeof(command), so_path);
+  FILE *nm = popen(command, "r");
+  if (!nm)
+    return 0;
+  int count = 0;
+  char line[512];
+  while (fgets(line, sizeof(line), nm)) {
+    char address[32], kind[4], symbol[256];
+    if (sscanf(line, "%31s %3s %255s", address, kind, symbol) == 3 &&
+        strchr("TDB", kind[0]) && strncmp(symbol, prefix, length + 2) == 0)
+      count++;
+  }
+  pclose(nm);
+  return count;
+}
+
 static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
   if (ast->list.count < 2 || ast->list.items[1]->type != AST_SYMBOL) {
     mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
@@ -4620,81 +4903,19 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
     if (*p == '.')
       *p = '_';
   void (*init_fn)(void) = (void (*)(void))dlsym(handle, init_name);
-  if (init_fn)
+  if (init_fn && repl_note_module_initialized(so_path)) {
+    /* A module's own globals are not among the collector's roots. */
+    RuntimeAllocation previous =
+        rt_set_allocation(RT_ALLOCATE_PERMANENT);
     init_fn();
-
-  /* Register alias symbols from env — these have Unicode names that
-   * nm won't find but their addresses are in the dlopen'd .so       */
-  {
-    Env *env = ctx->cg.env;
-    for (size_t bi = 0; bi < env->size; bi++) {
-      for (EnvEntry *e = env->buckets[bi]; e; e = e->next) {
-        if (!e->module_name || strcmp(e->module_name, mod_name) != 0)
-          continue;
-        /* Try to find the symbol by its mangled llvm_name */
-        const char *lname =
-            (e->llvm_name && e->llvm_name[0]) ? e->llvm_name : e->name;
-        void *addr = dlsym(handle, lname);
-        if (!addr) {
-          /* Try mangled version of the name */
-          char *mangled = mangle_unicode_name(lname);
-          if (mangled) {
-            addr = dlsym(handle, mangled);
-            if (addr)
-              register_imported_sym(mangled, addr);
-            free(mangled);
-          }
-        }
-        if (addr) {
-          register_imported_sym(lname, addr);
-          /* Also register under the original name */
-          if (strcmp(lname, e->name) != 0)
-            register_imported_sym(e->name, addr);
-        }
-      }
-    }
+    rt_set_allocation(previous);
   }
+  if (g_image_hooks && g_image_hooks->module)
+    g_image_hooks->module(g_image_hooks->context, so_path, init_name);
 
-  /* ------------------------------------------------------------------ */
-  /* Step 4: Register symbol addresses from the .so                      */
-  /* ------------------------------------------------------------------ */
-  char prefix[256];
-  size_t ml = strlen(mod_name);
-  for (size_t i = 0; i < ml; i++)
-    prefix[i] = (mod_name[i] == '.') ? '_' : mod_name[i];
-  prefix[ml] = prefix[ml + 1] = '_';
-  prefix[ml + 2] = '\0';
-  size_t prefix_len = ml + 2;
-
-  char nm_cmd[1600];
-  repl_format_nm_command(nm_cmd, sizeof(nm_cmd), so_path);
-  FILE *nm = popen(nm_cmd, "r");
-  int count = 0;
-  if (nm) {
-    char line[512];
-    while (fgets(line, sizeof(line), nm)) {
-      char addr_s[32], tc[4], sym[256];
-      if (sscanf(line, "%31s %3s %255s", addr_s, tc, sym) != 3)
-        continue;
-      if (tc[0] != 'T' && tc[0] != 'D' && tc[0] != 'B')
-        continue;
-      if (strncmp(sym, prefix, prefix_len) != 0)
-        continue;
-      void *addr = dlsym(handle, sym);
-      if (!addr)
-        continue;
-      register_imported_sym(sym, addr);
-      /* Also register under any further-mangled name that
-       * mangle_unicode_name would produce for this symbol */
-      char *remangled = mangle_unicode_name(sym);
-      if (remangled) {
-        register_imported_sym(remangled, addr);
-        free(remangled);
-      }
-      count++;
-    }
-    pclose(nm);
-  }
+  /* Generated code reaches the module through the process symbol generator,
+   * so only an interactive announcement needs the exported symbol count. */
+  int count = announce ? repl_count_module_symbols(so_path, mod_name) : 0;
 
   /* The compiled exports retain their source ASTs, including docstrings. */
   char *src_path = module_name_to_path(mod_name);
@@ -4926,6 +5147,30 @@ static bool repl_disable_core;
 
 bool repl_core_loading_disabled(void) { return repl_disable_core; }
 
+/* Contain crashes in generated code.  The handler stays installed after a
+ * fault, so repeated crashes are contained too. */
+static void repl_install_fault_handlers(void) {
+#if defined(_WIN32)
+  signal(SIGSEGV, repl_signal_handler);
+#else
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = repl_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGBUS, &sa, NULL);
+#endif
+}
+
+/* Sources evaluated by an embedding host follow Lisp, not core Monad. */
+static void repl_use_lisp_semantics(REPLContext *ctx) {
+  ctx->cg.lisp_semantics = true;
+  InferEnv *types = env_get_infer(ctx->cg.env);
+  if (types)
+    types->lisp_semantics = true;
+  rt_set_allocation(RT_ALLOCATE_COLLECTED);
+}
+
 static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
                                const MonDiagnosticPolicy *diagnostic_policy,
                                bool disable_core) {
@@ -4956,21 +5201,11 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
 
   rt_sym_table_init();
 
-  /* Install signal handlers so JIT crashes don't kill the process.
-   * No SA_RESETHAND — we want the handler to persist across crashes. */
+  repl_install_fault_handlers();
 #if defined(_WIN32)
-  signal(SIGSEGV, repl_signal_handler);
   if (install_sigint_handler)
     signal(SIGINT, repl_sigint_handler);
 #else
-  struct sigaction sa;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = repl_signal_handler;
-  sigemptyset(&sa.sa_mask);
-  sa.sa_flags = 0; /* persistent, no SA_RESETHAND */
-  sigaction(SIGSEGV, &sa, NULL);
-  sigaction(SIGBUS, &sa, NULL);
-
   if (install_sigint_handler) {
     struct sigaction sa_int;
     memset(&sa_int, 0, sizeof(sa_int));
@@ -5037,6 +5272,19 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
   }
   LLVMOrcJITDylibAddGenerator(ctx->jd, process_gen);
 
+  if (g_image_hooks && g_image_hooks->library) {
+    LLVMOrcDefinitionGeneratorRef image_gen = NULL;
+    LLVMErrorRef image_err = LLVMOrcCreateDynamicLibrarySearchGeneratorForPath(
+        &image_gen, g_image_hooks->library,
+        LLVMOrcLLJITGetGlobalPrefix(ctx->jit), NULL, NULL);
+    if (image_err) {
+      repl_report_llvm_error(ctx, "REPL: could not search the live image",
+                             image_err);
+      _Exit(1);
+    }
+    LLVMOrcJITDylibAddGenerator(ctx->jd, image_gen);
+  }
+
   if (!repl_orc_define_host_symbols(ctx)) {
     _Exit(1);
   }
@@ -5051,7 +5299,8 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
   ctx->cg.ffi->diagnostic_policy = ctx->cg.diagnostic_policy;
   ctx->cg.ffi->diagnostic_failed = ctx->cg.diagnostic_failed;
   register_builtins(&ctx->cg);
-  arena_init(&g_eval_arena, 4 * 1024 * 1024);
+  if (!g_eval_arena.current)
+    arena_init(&g_eval_arena, 4 * 1024 * 1024);
   ctx->expr_count = 0;
 
   /* Populate feature detection and build *features* runtime variable */
@@ -5156,22 +5405,26 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
   }
 }
 
-void repl_init(REPLContext *ctx) { repl_init_internal(ctx, true, NULL, false); }
+void repl_init(REPLContext *ctx) { repl_init_with_policy(ctx, NULL); }
 
 void repl_init_with_policy(REPLContext *ctx,
                            const MonDiagnosticPolicy *diagnostic_policy) {
   repl_init_internal(ctx, true, diagnostic_policy, false);
+  ctx->keep_ir = true;
 }
 
 void repl_init_embedded(REPLContext *ctx) {
   repl_init_internal(ctx, false, NULL, false);
+  repl_use_lisp_semantics(ctx);
 }
 
 void repl_init_embedded_without_core(REPLContext *ctx) {
   repl_init_internal(ctx, false, NULL, true);
+  repl_use_lisp_semantics(ctx);
 }
 
 void repl_dispose(REPLContext *ctx) {
+  reader_set_error_recovery(NULL, NULL);
   repl_clear_diagnostic(ctx);
   repl_reload_state_clear(ctx);
   free(ctx->reload_source_path);
@@ -5434,8 +5687,8 @@ static bool repl_print_expression_type(REPLContext *ctx,
   return ok;
 }
 
-bool repl_eval_source(REPLContext *ctx, const char *line,
-                      const char *source_name) {
+static bool repl_eval_form(REPLContext *ctx, const char *line,
+                           const char *source_name) {
   if (!line)
     return true;
   if (ctx) {
@@ -5765,9 +6018,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
         fresh_module(ctx, mod_name);
         open_wrapper(ctx);
 
+        const CodegenScope scope = codegen_scope_save(&ctx->cg);
         ctx->cg.error_jmp_set = true;
+        reader_set_error_recovery(codegen_recover_reader_error, &ctx->cg);
         if (setjmp(ctx->cg.error_jmp) != 0) {
           ctx->cg.error_jmp_set = false;
+          codegen_scope_restore(&ctx->cg, &scope);
           repl_capture_codegen_diagnostic(ctx);
           ast_free(form);
           free(harvested_doc);
@@ -5861,23 +6117,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
           continue;
         }
 
-        jmp_buf assert_jmp;
-        g_assert_jmp_ptr = &assert_jmp;
-        g_in_eval = true;
-        volatile bool ran = false;
-        if (setjmp(assert_jmp) != 0) {
-          g_assert_jmp_ptr = NULL;
-          g_in_eval = false;
-          rt_interrupted = 0;
-          recover_module(ctx);
-          free((void *)src);
-          return false;
-        }
-        if (repl_setjmp(g_repl_escape) == 0)
-          ran = close_and_run(ctx);
-        g_in_eval = false;
-        g_assert_jmp_ptr = NULL;
-        rt_interrupted = 0;
+        bool ran = close_and_run(ctx);
 
         if (ran) {
           ctx->expr_count++;
@@ -6066,6 +6306,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   g_reader_escape_set = true;
   if (setjmp(g_reader_escape) != 0) {
     g_reader_escape_set = false;
+    reader_set_lisp_dialect(false);
     return false;
   }
 
@@ -6075,12 +6316,19 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
                                  &reader_sink);
   if (setjmp(reader_context.escape)) {
     g_reader_escape_set = false;
+    reader_set_lisp_dialect(false);
     if (ctx->diagnostic_output)
       fputs(ctx->diagnostic_output, stderr);
     return false;
   }
   reader_diagnostic_context_arm(&reader_context);
-  repl_seed_wisp_arities(ctx);
+  reader_set_lisp_dialect(ctx->cg.lisp_semantics);
+  /* In parenthesized Lisp a function on a line of its own is a value, not a
+   * call with the lines that follow. */
+  if (ctx->cg.lisp_semantics && line[strspn(line, " \t\r\n")] == '(')
+    wisp_clear_arities();
+  else
+    repl_seed_wisp_arities(ctx);
   WispInputStatus input_status = wisp_classify_input(line, false);
   if (input_status == WISP_INPUT_INVALID) {
     parser_set_context(g_active_source_name, line);
@@ -6088,6 +6336,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
                     "unexpected or mismatched closing delimiter");
   }
   forms = wisp_parse_all(line, g_active_source_name);
+  reader_set_lisp_dialect(false);
   if (!reader_diagnostic_context_pop(&reader_context))
     reader_diagnostic_abort_invariant(
         "could not restore reader context after REPL parsing");
@@ -6161,6 +6410,10 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
    * this REPL input is being compiled. */
   parser_set_context(g_active_source_name, line);
   parser_set_original_source(line);
+  if (ctx->cg.lisp_semantics) {
+    lisp_lower_form(&ast);
+    tc_shadow_method(ctx->cg.tc_registry, lisp_defined_name(ast));
+  }
 
   /* Definition reflection refers to the user's declaration, not a lambda
    * or body node created by syntax lowering. The original lexer is the
@@ -6248,19 +6501,14 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       emit_proc_print(ctx, e);
       ast_free(ast);
 
-      g_in_eval = true;
-      volatile bool ran = false;
-      if (repl_setjmp(g_repl_escape) == 0)
-        ran = close_and_run(ctx);
-      g_in_eval = false;
-      rt_interrupted = 0;
+      bool ran = close_and_run(ctx);
 
       if (ran)
         ctx->expr_count++;
       char next[64];
       snprintf(next, sizeof(next), "__repl_%u", ctx->expr_count);
       fresh_module(ctx, next);
-      return (bool)ran;
+      return ran;
     }
   }
 
@@ -6280,9 +6528,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   }
 
   /* Phase 1: codegen */
+  const CodegenScope scope = codegen_scope_save(&ctx->cg);
   ctx->cg.error_jmp_set = true;
+  reader_set_error_recovery(codegen_recover_reader_error, &ctx->cg);
   if (setjmp(ctx->cg.error_jmp) != 0) {
     ctx->cg.error_jmp_set = false;
+    codegen_scope_restore(&ctx->cg, &scope);
     repl_capture_codegen_diagnostic(ctx);
     if (ast) {
       ast_free(ast);
@@ -6344,7 +6595,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       if (e)
         env_entry_set_source_location(e, definition_source_name,
                                       declaration_line, declaration_column);
-      if (e && e->func_ref) {
+      if (e && e->func_ref && ctx->keep_ir) {
         char *printed = LLVMPrintValueToString(e->func_ref);
         free(e->repl_ir);
         e->repl_ir = printed ? strdup(printed) : NULL;
@@ -6471,6 +6722,10 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       list_is_rv = true;
   }
 
+  /* The Lisp dialect has a single list representation, the boxed value. */
+  if (ctx->cg.lisp_semantics)
+    list_is_rv = true;
+
   ast_free(ast);
   ast = NULL;
 
@@ -6486,22 +6741,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   }
 
   /* Phase 3: JIT compile + run */
-  jmp_buf assert_jmp;
-  g_assert_jmp_ptr = &assert_jmp;
-  g_in_eval = true;
-  volatile bool ran = false;
-  if (setjmp(assert_jmp) != 0) {
-    g_assert_jmp_ptr = NULL;
-    g_in_eval = false;
-    rt_interrupted = 0;
-    recover_module(ctx);
-    return false;
-  }
-  if (repl_setjmp(g_repl_escape) == 0)
-    ran = close_and_run(ctx);
-  g_in_eval = false;
-  g_assert_jmp_ptr = NULL;
-  rt_interrupted = 0;
+  bool ran = close_and_run(ctx);
 
   if (ran) {
     ctx->expr_count++;
@@ -6521,6 +6761,107 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   return ran;
 }
 
+bool repl_eval_source(REPLContext *ctx, const char *source,
+                      const char *source_name) {
+  const char *outer_source = g_active_source_name;
+  bool ok = repl_eval_form(ctx, source, source_name);
+  g_active_source_name = outer_source;
+  return ok;
+}
+
+void repl_set_image_hooks(const ReplImageHooks *hooks) {
+  g_image_hooks = hooks;
+}
+
+void repl_sequence(const REPLContext *ctx, unsigned int *expression,
+                   unsigned int *wrapper) {
+  *expression = ctx->expr_count;
+  *wrapper = g_wrapper_seq;
+}
+
+void repl_set_sequence(REPLContext *ctx, unsigned int expression,
+                       unsigned int wrapper) {
+  ctx->expr_count = expression;
+  g_wrapper_seq = wrapper;
+}
+
+void repl_reset_diagnostic(REPLContext *ctx) {
+  ctx->last_diagnostic[0] = '\0';
+  repl_clear_diagnostic(ctx);
+}
+
+void repl_init_native(REPLContext *ctx) {
+  memset(ctx, 0, sizeof(*ctx));
+  mon_diag_policy_init(&ctx->cg.diagnostic_policy);
+  repl_install_fault_handlers();
+  if (!g_eval_arena.current)
+    arena_init(&g_eval_arena, 4 * 1024 * 1024);
+}
+
+/* Native procedures use their own ABI, while the host calls boxed closures.
+ * Compile one constructor per entry so an image can make that closure without
+ * a compiler.  NAMES receives the linker name, or stays empty when the entry
+ * has no closure form. */
+LLVMModuleRef
+repl_emit_native_adapters(REPLContext *ctx, EnvEntry *const *entries,
+                               size_t count, const char *module_name,
+                               char (*names)[REPL_ADAPTER_NAME_SIZE]) {
+  LLVMValueRef saved_init = ctx->cg.init_fn;
+  LLVMValueRef saved_top = ctx->cg.top_level_fn;
+  bool had_module = ctx->cg.module != NULL;
+  fresh_module(ctx, module_name);
+  LLVMTypeRef pointer =
+      LLVMPointerType(LLVMInt8TypeInContext(ctx->cg.context), 0);
+  LLVMTypeRef type = LLVMFunctionType(pointer, NULL, 0, 0);
+  for (size_t i = 0; i < count; ++i) {
+    names[i][0] = '\0';
+    char symbol[REPL_ADAPTER_NAME_SIZE];
+    snprintf(symbol, sizeof(symbol), "%s_%zu", module_name, i);
+    LLVMValueRef function = LLVMAddFunction(ctx->cg.module, symbol, type);
+    LLVMPositionBuilderAtEnd(
+        ctx->cg.builder,
+        LLVMAppendBasicBlockInContext(ctx->cg.context, function, "entry"));
+    ctx->cg.init_fn = function;
+    ctx->cg.top_level_fn = function;
+    volatile bool made = false;
+    bool outer_error = ctx->cg.error_jmp_set;
+    const CodegenScope scope = codegen_scope_save(&ctx->cg);
+    ctx->cg.error_jmp_set = true;
+    reader_set_error_recovery(codegen_recover_reader_error, &ctx->cg);
+    if (setjmp(ctx->cg.error_jmp) == 0) {
+      LLVMValueRef closure = codegen_function_value(&ctx->cg, entries[i]);
+      if (closure) {
+        LLVMBuildRet(ctx->cg.builder, closure);
+        made = LLVMVerifyFunction(function, LLVMReturnStatusAction) == 0;
+      }
+    }
+    else
+      codegen_scope_restore(&ctx->cg, &scope);
+    ctx->cg.error_jmp_set = outer_error;
+    if (made)
+      memcpy(names[i], symbol, sizeof(symbol));
+    else {
+      /* Leave a well-formed body; nothing refers to this symbol. */
+      LLVMBasicBlockRef block;
+      while ((block = LLVMGetFirstBasicBlock(function)))
+        LLVMDeleteBasicBlock(block);
+      block = LLVMAppendBasicBlockInContext(ctx->cg.context, function, "none");
+      LLVMPositionBuilderAtEnd(ctx->cg.builder, block);
+      LLVMBuildRet(ctx->cg.builder, LLVMConstNull(pointer));
+    }
+  }
+  LLVMModuleRef module = ctx->cg.module;
+  ctx->cg.module = NULL;
+  ctx->cg.init_fn = saved_init;
+  ctx->cg.top_level_fn = saved_top;
+  if (had_module) {
+    char next[64];
+    snprintf(next, sizeof(next), "__repl_%u", ctx->expr_count);
+    fresh_module(ctx, next);
+  }
+  return module;
+}
+
 bool repl_eval_batch_begin(REPLContext *ctx) {
   if (!ctx || ctx->batch_active)
     return false;
@@ -6530,9 +6871,14 @@ bool repl_eval_batch_begin(REPLContext *ctx) {
   recover_module(ctx);
   ctx->batch_active = true;
   ctx->batch_failed = false;
+  ctx->batch_ran = false;
   snprintf(g_wrapper_name, sizeof(g_wrapper_name), WRAPPER_FMT,
            g_wrapper_seq++);
-  fresh_module(ctx, "__repl_batch");
+  /* Generated helper symbols are prefixed with the module name, so it must be
+   * unique among all batches in the session. */
+  char module_name[64];
+  snprintf(module_name, sizeof(module_name), "__repl_batch_%u", g_wrapper_seq);
+  fresh_module(ctx, module_name);
   open_wrapper(ctx);
   return true;
 }
@@ -6542,23 +6888,11 @@ bool repl_eval_batch_end(REPLContext *ctx, bool commit) {
     return false;
   ctx->batch_active = false;
   bool ok = commit && !ctx->batch_failed && ctx->cg.module && ctx->cg.builder;
-  if (ok) {
-    jmp_buf assert_jmp;
-    g_assert_jmp_ptr = &assert_jmp;
-    g_in_eval = true;
-    if (setjmp(assert_jmp) != 0) {
-      ok = false;
-    } else if (repl_setjmp(g_repl_escape) == 0) {
-      ok = close_and_run(ctx);
-    } else {
-      ok = false;
-    }
-    g_in_eval = false;
-    g_assert_jmp_ptr = NULL;
-    rt_interrupted = 0;
-  }
+  if (ok)
+    ok = close_and_run(ctx);
   if (!ok)
     recover_module(ctx);
+  repl_batch_settle_globals(ctx, ok || ctx->batch_ran);
   /* Return to the ordinary one-form state even after an aborted batch. */
   char next[64];
   snprintf(next, sizeof(next), "__repl_%u", ctx->expr_count);
@@ -8159,6 +8493,7 @@ static void repl_run_initialize(void *opaque) {
     return;
   if (!state->initialized) {
     repl_init_internal(state->ctx, true, state->diagnostic_policy, false);
+    state->ctx->keep_ir = true;
     state->initialized = true;
     repl_seed_wisp_arities(state->ctx);
 #if !defined(_WIN32)
@@ -8197,7 +8532,7 @@ int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
   bool readline_capable =
       stdin_is_terminal && !getenv("INSIDE_EMACS") &&
       !(getenv("TERM") && strcmp(getenv("TERM"), "dumb") == 0);
-  bool show_prompt = !(getenv("MONAD_NO_PROMPT") &&
+  volatile bool show_prompt = !(getenv("MONAD_NO_PROMPT") &&
                        strcmp(getenv("MONAD_NO_PROMPT"), "0") != 0);
   bool use_readline = readline_capable;
 

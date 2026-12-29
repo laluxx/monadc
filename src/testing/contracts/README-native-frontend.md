@@ -73,3 +73,25 @@ at milestones instead of accumulating the entire change until the end. Use
 the normal repository gates; overriding a failed push gate requires explicit
 authorization. Hooks clear repository-local Git environment variables before
 launching tools, so tests can create temporary repositories safely.
+
+## Owned executable checks
+
+Run `python3 -B -m unittest src.testing.contracts.test_native_x86_backend src.testing.contracts.test_backend_compare -v`
+after `./make all`. The shared Int program must run on both explicit backends.
+A word entry must produce the same owned image with no backend flag and an
+empty toolchain PATH after bootstrap. The driver converts its byte list to
+one string before publication. Compare the resulting bytes when optimizing it.
+
+The executable comparison follows the Nytrix performance tools' practice of
+checking behavior before reporting distributions. Use `./make bench backends
+--no-build --json build/bench/backends.json` for raw samples. Keep public
+driver latency separate from process runtime and from self-rebuild evidence.
+
+## Local memory budget
+
+On the 16 GB development machine, check MemAvailable before starting builds.
+Keep at least 2 GiB available for the desktop and other applications. Serialize
+cold native driver bootstraps, use `./make --jobs 2 all` for concurrent work,
+and monitor child RSS while the push gate runs. Stop only the compiler task
+you started if available memory approaches that reserve. Swap does not add
+to the RAM budget.

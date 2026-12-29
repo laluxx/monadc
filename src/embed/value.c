@@ -45,6 +45,17 @@ static monad_value_t *value_encode_i64(int64_t number) {
   return monad_value_i64_immediate(number);
 }
 
+static monad_allocation_hook_t allocation_hook;
+
+void monad_value_set_allocation_hook(monad_allocation_hook_t hook) {
+  allocation_hook = hook;
+}
+
+static void note_allocation(size_t bytes) {
+  if (allocation_hook)
+    allocation_hook(bytes);
+}
+
 static monad_value_t *value_allocate_sized(monad_object_space_t *space,
                                            monad_value_kind_t kind,
                                            size_t extra_bytes) {
@@ -54,6 +65,7 @@ static monad_value_t *value_allocate_sized(monad_object_space_t *space,
       embed_space_allocate(space, sizeof(*node) + extra_bytes);
   if (!node)
     return NULL;
+  note_allocation(sizeof(*node) + extra_bytes);
   /* The value's variable-sized payload follows the inventory node.  Clear
    * it too: constructors publish pointer-owning payloads only after every
    * allocation succeeds, and rollback destroys a partially initialized
@@ -165,6 +177,7 @@ static monad_value_t *cons_allocate(monad_object_space_t *space) {
     space->cons_slabs = slab;
   }
 
+  note_allocation(sizeof(monad_value_t));
   monad_value_t *value = slab->free_values;
   slab->free_values = value->as.cons.cdr;
   slab->live_values++;
@@ -300,6 +313,8 @@ static void value_release_queued(monad_value_t *value,
   }
 }
 
+void (*monad_string_released)(const char *bytes);
+
 static void value_destroy(monad_value_t *value) {
   if (!value)
     return;
@@ -313,6 +328,9 @@ static void value_destroy(monad_value_t *value) {
     monad_object_space_t *space = value->space;
     switch (value->kind) {
     case MONAD_VALUE_STRING:
+      if (monad_string_released)
+        monad_string_released(value->as.text.bytes);
+      /* fallthrough */
     case MONAD_VALUE_SYMBOL:
       embed_space_deallocate(space, value->as.text.bytes);
       break;
@@ -467,6 +485,7 @@ monad_status_t monad_value_make_string(monad_object_space_t *space,
     return embed_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
                       "could not copy string bytes");
   }
+  note_allocation(byte_count + 1);
   value->as.text.byte_count = byte_count;
   *output = value;
   return MONAD_OK;
@@ -678,6 +697,25 @@ monad_status_t monad_value_procedure_info(const monad_value_t *value,
   *name = procedure->name;
   *minimum_arity = procedure->minimum_arity;
   *maximum_arity = procedure->maximum_arity;
+  return MONAD_OK;
+}
+
+monad_status_t monad_value_procedure_target(const monad_value_t *value,
+                                            monad_dynamic_native_fn *function,
+                                            void **context,
+                                            monad_error_t *error) {
+  embed_clear_error(error);
+  if (!value || !function || !context)
+    return embed_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                      "procedure value and outputs are required");
+  monad_status_t status =
+      expect_value_kind(value, MONAD_VALUE_PROCEDURE, error);
+  if (status != MONAD_OK)
+    return status;
+  const struct monad_value_procedure_data *procedure =
+      embed_value_procedure_data_const(value);
+  *function = procedure->function;
+  *context = procedure->context;
   return MONAD_OK;
 }
 

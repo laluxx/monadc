@@ -327,14 +327,17 @@ drop-octets (S n) (_ ∷ rest) = drop-octets n rest
 
 read-range : Nat → Nat → ByteVector → Either ByteError ByteVector
 read-range offset count bytes =
-  read-range-result offset count bytes
-    (nat-less? (length bytes) (nat-add offset count))
+  read-window offset count offset bytes
 
-read-range-result : Nat → Nat → ByteVector → Bool →
-                    Either ByteError ByteVector
-read-range-result offset count _ True = Left (InvalidSlice offset count)
-read-range-result offset count bytes False =
-  Right (take-octets count (drop-octets offset bytes))
+| Stop at the requested window. A zero-width read still has to reach
+| its offset, and a short prefix must report the original coordinates.
+read-window : Nat → Nat → Nat → ByteVector → Either ByteError ByteVector
+read-window offset count Z bytes =
+  let window = take-octets count bytes in
+  if nat-equal? (length window) count then Right window
+  else Left (InvalidSlice offset count)
+read-window offset count (S _) [] = Left (InvalidSlice offset count)
+read-window offset count (S n) (_ ∷ rest) = read-window offset count n rest
 
 patch-range : Nat → ByteVector → ByteVector → Either ByteError ByteVector
 patch-range offset payload original =
@@ -499,6 +502,16 @@ patch-preserves-suffix? at replacement original =
 
 
 tests
+  :bounded-reads:
+  assert-eq (slice-zero? 2 0 [1,2]) True
+    "an empty slice at the end is valid"
+  assert-eq (slice-zero? 3 0 [1,2]) False
+    "an empty slice beyond the end is invalid"
+  assert-eq (slice-zero? 1 2 [1,0]) False
+    "a short suffix cannot satisfy a wider read"
+  assert-eq (slice-zero? 1 2 [1,0,0,2]) True
+    "a read stops before the next field"
+  :bounded-reads:
   :long-division:
   assert-eq (nat-equal? 16 16) True
     "natural equality observes multi-successor values"

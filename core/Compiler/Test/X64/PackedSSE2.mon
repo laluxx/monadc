@@ -1,0 +1,261 @@
+;;; PackedSSE2.mon --- native canaries for the Cycle 46 vector pipeline.
+;;; Hardware and GNU as observations are separate executable reference tests.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Vector128
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.PackedExpand
+import Compiler.Target.X64.PackedSemantics
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Driver.ScalarFP
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.PackedSSE2 where
+
+packed46-bytes? : PackedInstruction → ByteVector → Bool
+packed46-bytes? ins expected =
+  encode-packed-sse2 ins
+    | Left _ = False
+    | Right actual = byte-vector=? actual expected
+
+packed46-high-reg-law : Bool
+packed46-high-reg-law =
+  packed46-bytes? (PackedInteger PAddQ XMM15 XMM8) [102,69,15,212,248] and
+  packed46-bytes? (PackedMoveReg XMM8 XMM15) [243,69,15,111,199]
+
+packed46-load-store-law : Bool
+packed46-load-store-law =
+  packed46-bytes? (PackedLoad XMM0 (BaseAddress RBP (negsuc 15))) [243,15,111,69,240] and
+  packed46-bytes? (PackedStore (BaseAddress RSP (pos 0)) XMM15) [243,68,15,127,60,36]
+
+packed46-sib-law : Bool
+packed46-sib-law = packed46-bytes?
+  (PackedLoad XMM15 (BaseIndexAddress R12 R13 ScaleFour (pos 127))) [243,71,15,111,124,172,127]
+
+packed46-rip-law : Bool
+packed46-rip-law = packed46-bytes?
+  (PackedLoad XMM0 (InstructionPointerAddress (pos 4096))) [243,15,111,5,0,16,0,0]
+
+packed46-float-law : Bool
+packed46-float-law =
+  packed46-bytes? (PackedFloat Binary32 FPAdd XMM0 XMM15) [65,15,88,199] and
+  packed46-bytes? (PackedFloat Binary64 FPDiv XMM15 XMM0) [102,68,15,94,248]
+
+packed46-shift-law : Bool
+packed46-shift-law =
+  packed46-bytes? (PackedLaneShift PackedQwordLanes PackedLogicalRight XMM15 63) [102,65,15,115,215,63] and
+  packed46-bytes? (PackedByteShiftRight XMM0 8) [102,15,115,216,8]
+
+packed46-shuffle-law : Bool
+packed46-shuffle-law = packed46-bytes? (PackedShuffleDwords XMM14 XMM15 245) [102,69,15,112,247,245]
+
+packed46-predicate-law : Bool
+packed46-predicate-law =
+  packed46-bytes? (PackedFloatMask Binary64 4 XMM15 XMM8) [102,69,15,194,248,4]
+
+packed46-invalid-qword-sar-law : Bool
+packed46-invalid-qword-sar-law =
+  encode-packed-sse2 (PackedLaneShift PackedQwordLanes PackedArithmeticRight XMM0 1)
+    | Left _ = True
+    | Right _ = False
+
+packed46-invalid-control-law : Bool
+packed46-invalid-control-law =
+  encode-packed-sse2 (PackedShuffleDwords XMM0 XMM0 256)
+    | Left _ = True
+    | Right _ = False
+
+packed46-invalid-mask-law : Bool
+packed46-invalid-mask-law =
+  encode-packed-sse2 (PackedFloatMask Binary32 8 XMM0 XMM0)
+    | Left _ = True
+    | Right _ = False
+
+packed46-lane-roundtrip-law : Bool
+packed46-lane-roundtrip-law =
+  nat-equal? (packed-join (packed-modulus I64x2) (packed-split I64x2 340282366920938463463374607431768211455))
+    340282366920938463463374607431768211455
+
+packed46-model-result? : Maybe Nat → Nat → Bool
+packed46-model-result? Nothing _ = False
+packed46-model-result? (Just actual) expected = nat-equal? actual expected
+
+packed46-byte-add-wrap-law : Bool
+packed46-byte-add-wrap-law = packed46-model-result? (model-packed-binary I8x16 PackedAdd 255 1) 0
+
+packed46-word-sub-wrap-law : Bool
+packed46-word-sub-wrap-law = packed46-model-result? (model-packed-binary I16x8 PackedSub 0 1) 65535
+
+packed46-dword-mul-wrap-law : Bool
+packed46-dword-mul-wrap-law = packed46-model-result? (model-packed-binary I32x4 PackedMul 4294967295 4294967295) 1
+
+packed46-qword-mul-wrap-law : Bool
+packed46-qword-mul-wrap-law = packed46-model-result?
+  (model-packed-binary I64x2 PackedMul 18446744073709551615 18446744073709551615) 1
+
+packed46-qword-signed-law : Bool
+packed46-qword-signed-law = packed46-model-result?
+  (model-packed-int-compare I64x2 PackedSignedLess 9223372036854775808 1) 18446744073709551615
+
+packed46-qword-unsigned-law : Bool
+packed46-qword-unsigned-law = packed46-model-result?
+  (model-packed-int-compare I64x2 PackedUnsignedGreater 9223372036854775808 1) 18446744073709551615
+
+packed46-equal-high-low-law : Bool
+packed46-equal-high-low-law = packed46-model-result?
+  (model-packed-int-compare I64x2 PackedSignedGreater 4294967295 1) 18446744073709551615
+
+packed46-sar-sign-fill-law : Bool
+packed46-sar-sign-fill-law = packed46-model-result?
+  (model-packed-shift I64x2 PackedArithmeticRight 255 9223372036854775808) 18446744073709551615
+
+packed46-shift-zero-law : Bool
+packed46-shift-zero-law = packed46-model-result?
+  (model-packed-shift I64x2 PackedArithmeticRight 0 9223372036854775808) 9223372036854775808
+
+packed46-shift-saturate-law : Bool
+packed46-shift-saturate-law = packed46-model-result?
+  (model-packed-shift I64x2 PackedLogicalRight 64 9223372036854775808) 0
+
+packed46-nan-mask-law : Bool
+packed46-nan-mask-law = packed46-model-result?
+  (model-packed-fp-compare F32x4 FPUnordered 2143289345 0) 4294967295
+
+packed46-fp-zero-mask-law : Bool
+packed46-fp-zero-mask-law = packed46-model-result?
+  (model-packed-fp-compare F32x4 FPEqual 2147483648 0) 340282366920938463463374607431768211455
+
+packed46-select-noncanonical-law : Bool
+packed46-select-noncanonical-law = nat-equal? (model-packed-select 170 255 0) 170
+
+packed46-sar-no-direct-law : Bool
+packed46-sar-no-direct-law =
+  expand-packed-shift I64x2 PackedArithmeticRight 0
+    | Just [] = True
+    | _ = False
+
+packed46-multiply-expansion-law : Bool
+packed46-multiply-expansion-law =
+  nat-equal? (length packed-byte-multiply) 10 and
+  nat-equal? (length packed-dword-multiply) 9 and
+  nat-equal? (length packed-qword-multiply) 10
+
+packed46-vtype : ScalarType
+packed46-vtype = ScalarVector128 I64x2
+
+packed46-mixed-plan : ScalarABIPlan
+packed46-mixed-plan = scalar-classify
+  [ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,
+   packed46-vtype,ScalarF32,ScalarF64,packed46-vtype,ScalarF32,ScalarF64,
+   packed46-vtype,ScalarF64,packed46-vtype,ScalarI64,ScalarF32]
+
+packed46-stack-padding-law : Bool
+packed46-stack-padding-law =
+  scalar-argument-locations packed46-mixed-plan
+    | [ScalarGPR RDI,ScalarGPR RSI,ScalarGPR RDX,ScalarGPR RCX,ScalarGPR R8,ScalarGPR R9,ScalarStack 0,
+       ScalarXMM XMM0,ScalarXMM XMM1,ScalarXMM XMM2,ScalarXMM XMM3,ScalarXMM XMM4,ScalarXMM XMM5,
+       ScalarXMM XMM6,ScalarXMM XMM7,ScalarStack 2,ScalarStack 4,ScalarStack 5] = True
+    | _ = False
+
+packed46-stack-size-law : Bool
+packed46-stack-size-law =
+  nat-equal? (scalar-stack-count packed46-mixed-plan) 6 and
+  nat-equal? (scalar-outgoing-size packed46-mixed-plan) 48
+
+packed46-home-stride-law : Bool
+packed46-home-stride-law =
+  nat-equal? (scalar-home-frame-bytes (scalar-home-plan [ScalarI64,packed46-vtype] [ScalarF32])) 48 and
+  nat-equal? (scalar-home-frame-bytes (scalar-home-plan [ScalarI64] [ScalarF32,ScalarF64])) 32
+
+packed46-leaf : ScalarFunction
+packed46-leaf = ScalarDefinition "leaf" [packed46-vtype,packed46-vtype]
+  [VectorBinary I64x2 PackedAdd (FPParameter 0) (FPParameter 1)] packed46-vtype (FPLocal 0)
+
+packed46-main : ScalarFunction
+packed46-main = ScalarDefinition "main" []
+  [ScalarBits packed46-vtype 387381625547900583956,
+   ScalarBits ScalarI64 1,VectorSplat64 I64x2 (FPLocal 1),
+   ScalarCall "leaf" [FPLocal 0,FPLocal 2],
+   VectorReduceAdd I64x2 (FPLocal 3)]
+  ScalarI64 (FPLocal 4)
+
+packed46-module : List ScalarFunction
+packed46-module = [packed46-main,packed46-leaf]
+
+packed46-enabled-law : Bool
+packed46-enabled-law =
+  scalar-check-module LegacySSE2Packed packed46-module
+    | Right _ = True
+    | Left _ = False
+
+packed46-disabled-law : Bool
+packed46-disabled-law =
+  scalar-check-module LegacySSE2 packed46-module
+    | Left PackedFeatureUnavailable = True
+    | _ = False
+
+packed46-reject? : ScalarExpression → Bool
+packed46-reject? expr =
+  scalar-check-module LegacySSE2Packed [
+    ScalarDefinition "bad" [packed46-vtype,ScalarI64] [expr] packed46-vtype (FPLocal 0)]
+    | Left _ = True
+    | Right _ = False
+
+packed46-bad-lane-law : Bool
+packed46-bad-lane-law = packed46-reject? (VectorInsert64 I64x2 (FPParameter 0) (FPParameter 1) 2)
+
+packed46-bad-shift-law : Bool
+packed46-bad-shift-law = packed46-reject? (VectorShift I64x2 PackedLeft (FPParameter 0) 256)
+
+packed46-bad-div-law : Bool
+packed46-bad-div-law = packed46-reject? (VectorBinary I64x2 PackedDiv (FPParameter 0) (FPParameter 0))
+
+packed46-bad-type-law : Bool
+packed46-bad-type-law = packed46-reject? (VectorBinary I64x2 PackedAdd (FPParameter 0) (FPParameter 1))
+
+packed46-bad-literal-law : Bool
+packed46-bad-literal-law = packed46-reject?
+  (ScalarBits packed46-vtype 340282366920938463463374607431768211456)
+
+packed46-audit-width-law : Bool
+packed46-audit-width-law =
+  not (scalar-address-owned? (ScalarBounds [ScalarI64,packed46-vtype] 16 []) ScalarIdle False 16
+    (BaseAddress RBP (negsuc 15))) and
+  scalar-address-owned? (ScalarBounds [ScalarI64,packed46-vtype] 16 []) ScalarIdle False 16
+    (BaseAddress RBP (negsuc 31))
+
+packed46-audit-stack-crossing-law : Bool
+packed46-audit-stack-crossing-law =
+  not (scalar-address-owned? (ScalarBounds [] 16 [ScalarSlot 0 8]) ScalarIdle False 16 (BaseAddress RBP (pos 16))) and
+  not (scalar-address-owned? (ScalarBounds [] 16 []) (ScalarStaging 16 [ScalarSlot 0 16]) True 16 (BaseAddress RSP (pos 8)))
+
+packed46-audit-padding-law : Bool
+packed46-audit-padding-law =
+  not (scalar-address-owned? (ScalarBounds [] 16 [ScalarSlot 0 8,ScalarSlot 2 16]) ScalarIdle False 8 (BaseAddress RBP (pos 24))) and
+  scalar-address-owned? (ScalarBounds [] 16 [ScalarSlot 0 8,ScalarSlot 2 16]) ScalarIdle False 16 (BaseAddress RBP (pos 32)) and
+  not (scalar-address-owned? (ScalarBounds [] 16 []) (ScalarStaging 32 [ScalarSlot 0 8,ScalarSlot 2 16]) True 8 (BaseAddress RSP (pos 8)))
+
+packed46-linked-image-law : Bool
+packed46-linked-image-law =
+  compile-scalar-executable LegacySSE2Packed "main" packed46-module
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable LegacySSE2Packed "main" packed46-module (static-executable-bytes image)
+          | Left _ = False
+          | Right _ = True

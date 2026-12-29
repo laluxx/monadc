@@ -1,0 +1,179 @@
+;;; Returns.mon --- Specialize internal aggregate producers at their uses
+
+import Builtin.String
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Aggregate
+
+module Compiler.Bootstrap.Text.Returns where
+
+
+| Matched bodies have no closures. Qualify every local in an inlined
+| producer, including numeric matcher parameters and internal field slots.
+| Function names and nominal type names are already module-qualified.
+qualify-local : String → String → String
+qualify-local prefix name = primStringAppend prefix name
+
+scope-words : String → List TextExpression → List TextExpression
+scope-words _ [] = []
+scope-words prefix (first ∷ rest) = scope-word prefix first ∷ scope-words prefix rest
+
+scope-word : String → TextExpression → TextExpression
+scope-word prefix (VariableExpression name span) = VariableExpression (qualify-local prefix name) span
+scope-word prefix (PrimitiveExpression op args span) = PrimitiveExpression op (scope-words prefix args) span
+scope-word prefix (ApplyExpression fn args span) = ApplyExpression fn (scope-words prefix args) span
+scope-word prefix (ConditionalExpression test yes no span) =
+  ConditionalExpression (scope-word prefix test) (scope-word prefix yes) (scope-word prefix no) span
+scope-word prefix (LetExpression name value body span) =
+  InlineLet (qualify-local prefix name) (scope-word prefix value) (scope-word prefix body) span
+scope-word prefix (InlineLet name value body span) =
+  InlineLet (qualify-local prefix name) (scope-word prefix value) (scope-word prefix body) span
+scope-word prefix (SlotLet name typ value body span) =
+  SlotLet (qualify-local prefix name) typ (scope-word prefix value) (scope-word prefix body) span
+scope-word prefix (WrapperExpression a b value span) = WrapperExpression a b (scope-word prefix value) span
+scope-word prefix (TestExpression name value span) =
+  TestExpression (qualify-local prefix name) (scope-word prefix value) span
+scope-word prefix (ResultWords typ fields values span) = ResultWords typ fields (scope-words prefix values) span
+scope-word _ value = value
+
+
+| Check and evaluate all actuals once in order, even unused parameters.
+supply-words : String → List String → List String → List TextExpression → TextExpression → TextSpan →
+               Either TextFrontendError TextExpression
+supply-words _ [] (_ ∷ []) [] body _ = Right body
+supply-words prefix (param ∷ params) (typ ∷ types) (arg ∷ args) body span =
+  supply-words prefix params types args body span
+    | Left err = Left err
+    | Right inner = Right (SlotLet (qualify-local prefix param) typ arg inner span)
+supply-words _ params _ args _ _ = Left (InvalidSourceArity "producer" (length params) (length args))
+
+
+| A result is consumed only in the selected branch. A producer's source
+| lets have already been checked in its own scope before publication.
+deliver : String → String → TextExpression → TextExpression → Either TextFrontendError TextExpression
+deliver key wanted body (ResultWords typ fields values span) =
+  if primStringEquality wanted typ then bind-slots key 0 (typ ∷ fields) values body span
+  else Left (MismatchedRuntimeType span)
+deliver key typ body (ConditionalExpression test yes no span) =
+  deliver key typ body yes
+    | Left err = Left err
+    | Right a =
+        deliver key typ body no
+          | Left err = Left err
+          | Right b = Right (ConditionalExpression test a b span)
+deliver key typ body (LetExpression name value rest span) =
+  deliver key typ body rest
+    | Left err = Left err
+    | Right later = Right (LetExpression name value later span)
+deliver key typ body (InlineLet name value rest span) =
+  deliver key typ body rest
+    | Left err = Left err
+    | Right later = Right (InlineLet name value later span)
+deliver key typ body (SlotLet name field value rest span) =
+  deliver key typ body rest
+    | Left err = Left err
+    | Right later = Right (SlotLet name field value later span)
+deliver _ _ _ other = Left (MismatchedRuntimeType (expression-span other))
+
+
+| Keep an expansion stack, separate from ordinary scalar calls. Recursive
+| aggregate results need an out-of-line ABI and must not expand forever.
+data ReturnScope :: Set
+  Returning : List TextDefinition → List String → ReturnScope
+
+inline-result : ReturnScope → String → List TextExpression → TextSpan → Either TextFrontendError TextExpression
+inline-result (Returning defs path) name args span =
+  if in-names? name path then Left (ForbiddenSourceFeature (primStringAppend "recursive aggregate result " name))
+  else inline-definition (Returning defs (name ∷ path)) args span (lookup-declaration name defs)
+
+inline-definition : ReturnScope → List TextExpression → TextSpan → Maybe TextDefinition →
+                    Either TextFrontendError TextExpression
+inline-definition (Returning defs path) args span (Just (Definition name params chain (WordProducer value _) _)) =
+  normalize-word (Returning defs path) value
+    | Left err = Left err
+    | Right expanded =
+        let prefix = primStringAppend "#frame#" (primStringAppend (primShowNat (length path)) "#") in
+        supply-words prefix params chain args (scope-word prefix expanded) span
+inline-definition _ _ span _ = Left (MismatchedRuntimeType span)
+
+normalize-words : ReturnScope → List TextExpression → Either TextFrontendError (List TextExpression)
+normalize-words _ [] = Right []
+normalize-words scope (first ∷ rest) =
+  normalize-word scope first
+    | Left err = Left err
+    | Right value =
+        normalize-words scope rest
+          | Left err = Left err
+          | Right later = Right (value ∷ later)
+
+normalize-call : ReturnScope → String → List TextExpression → TextSpan → Either TextFrontendError TextExpression
+normalize-call (Returning defs path) name args span =
+  lookup-declaration name defs
+    | Just (Definition _ _ _ (WordProducer _ _) _) = inline-result (Returning defs path) name args span
+    | _ = Right (ApplyExpression name args span)
+
+normalize-word : ReturnScope → TextExpression → Either TextFrontendError TextExpression
+normalize-word scope (ApplyExpression name args span) =
+  normalize-words scope args
+    | Left err = Left err
+    | Right values = normalize-call scope name values span
+normalize-word scope (PrimitiveExpression op args span) =
+  normalize-words scope args
+    | Left err = Left err
+    | Right values = Right (PrimitiveExpression op values span)
+normalize-word scope (ResultWords typ fields args span) =
+  normalize-words scope args
+    | Left err = Left err
+    | Right values = Right (ResultWords typ fields values span)
+normalize-word scope (BindWords key typ value body span) =
+  normalize-word scope value
+    | Left err = Left err
+    | Right producer =
+        normalize-word scope body
+          | Left err = Left err
+          | Right inner = deliver key typ inner producer
+normalize-word scope (ConditionalExpression test yes no span) =
+  normalize-words scope [test, yes, no]
+    | Left err = Left err
+    | Right (a ∷ b ∷ c ∷ []) = Right (ConditionalExpression a b c span)
+    | Right _ = Left (MismatchedRuntimeType span)
+normalize-word scope (LetExpression name value body span) =
+  normalize-words scope [value, body]
+    | Left err = Left err
+    | Right (a ∷ b ∷ []) = Right (LetExpression name a b span)
+    | Right _ = Left (MismatchedRuntimeType span)
+normalize-word scope (SlotLet name typ value body span) =
+  normalize-words scope [value, body]
+    | Left err = Left err
+    | Right (a ∷ b ∷ []) = Right (SlotLet name typ a b span)
+    | Right _ = Left (MismatchedRuntimeType span)
+normalize-word scope (WrapperExpression a b value span) =
+  normalize-word scope value
+    | Left err = Left err
+    | Right inner = Right (WrapperExpression a b inner span)
+normalize-word _ expr = Right expr
+
+
+has-producers? : List TextDefinition → Bool
+has-producers? [] = False
+has-producers? (Definition _ _ _ (WordProducer _ _) _ ∷ _) = True
+has-producers? (_ ∷ rest) = has-producers? rest
+
+| Validate even unreachable producers. This body checks all arguments,
+| branches and fields through normal typed lowering and is never exported.
+checked-body : List TextDefinition → TextDefinition → Either TextFrontendError TextExpression
+checked-body defs (Definition name _ chain (WordProducer value span) _) =
+  normalize-word (Returning defs [name]) value
+    | Left err = Left err
+    | Right expanded = check-return (chain-result chain) expanded span
+checked-body defs (Definition _ _ _ value _) = normalize-word (Returning defs []) value
+
+check-return : String → TextExpression → TextSpan → Either TextFrontendError TextExpression
+check-return typ value span =
+  deliver "#check" typ (VariableExpression (local-slot "#check" 0) span) value

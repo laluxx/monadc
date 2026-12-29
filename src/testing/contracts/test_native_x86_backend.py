@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import platform
 import signal
+import shutil
 import struct
 import subprocess
 import sys
@@ -200,6 +201,55 @@ text (Just v) = bytes v
 show (text (encode 5))
 ''', '72 57 200 5 9 5 9 .\n')
 
+    def test_linked_image_replay_rejects_mutations(self):
+        """Check the entry, stack flags, padding, instruction bytes and file length."""
+        self.assert_program_prints('''import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Support.Bytes
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Replay where
+
+program : List TypedCFGFunction
+program = [CFGDefinition "main" [] [] [CFGBlock [] [] CFGTrap] ScalarI64]
+
+accepts : ByteVector → Bool
+accepts bytes =
+  verify-cfg-executable LegacySSE2 "main" program bytes
+    | Left _ = False
+    | Right _ = True
+
+reject-change : ByteVector → Nat → Nat → Bool
+reject-change bytes at byte =
+  patch-range at [byte] bytes
+    | Left _ = False
+    | Right changed = not (accepts changed)
+
+check-image : ByteVector → Bool
+check-image bytes =
+  accepts bytes and
+  reject-change bytes 24 1 and
+  reject-change bytes 124 7 and
+  reject-change bytes 200 1 and
+  reject-change bytes 4101 144 and
+  not (accepts (bytes ++ [0]))
+
+check-replay : Bool
+check-replay =
+  compile-cfg-executable LegacySSE2 "main" program
+    | Left _ = False
+    | Right image = check-image (static-executable-bytes image)
+
+show check-replay
+''', 'True\n')
+
     def test_exact_large_naturals_and_structural_observation(self):
         source = '''import Builtin.Nat
 import Builtin.Int
@@ -227,6 +277,12 @@ show (primShowNat (choose False))
 show (primShowNat (nat-add (if True then 1 else 2) 3))
 show (eq? big big)
 show (eq? big larger)
+show (primShowNat (predecessor (S 8191)))
+show (primShowNat (predecessor (S 8192)))
+show (primShowNat (nat-sub 1 8191))
+show (primShowNat (nat-mul 8191 8191))
+show (primShowNat (nat-add 8191 1))
+show (nat-less? 8191 big)
 '''
         with tempfile.TemporaryDirectory(prefix="monadc-large-naturals-") as td:
             path = Path(td) / "Main.mon"
@@ -239,7 +295,7 @@ show (eq? big larger)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(ran.stdout.splitlines(), [str(2**64), str(2**128),
                 str(2**128), "True", "True", "True", str(-(2**64 + 1)), "0", "4",
-                "True", "False"])
+                "True", "False", "8191", "8192", "0", str(8191**2), "8192", "True"])
             optimized = subprocess.run([str(MONAD), "-O2", str(path), "-o", str(binary)],
                                        cwd=ROOT, capture_output=True, text=True, timeout=120)
             self.assertEqual(optimized.returncode, 0, optimized.stdout + optimized.stderr)
@@ -261,6 +317,153 @@ class NativeX86BackendContracts(unittest.TestCase):
                                 "-o", str(output), *extra], cwd=cwd,
                                env=env, capture_output=True, text=True, timeout=600)
         return built, output
+
+    @unittest.skipUnless(shutil.which("cc"), "C link and calling convention probe")
+    def test_owned_relocatable_object_callable_from_c(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = ("module Answer where\nanswer : Int -> Int -> Int\n"
+                      "answer x y = x * 2 + y\n")
+            built, obj = self.compile_source(work, source, "answer.o", extra=("--emit-obj",))
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            image = obj.read_bytes()
+            self.assertEqual(image[:6], b"\x7fELF\x02\x01")
+            self.assertEqual(struct.unpack_from("<HH", image, 16), (1, 62))
+            self.assertFalse(obj.stat().st_mode & 0o111)
+            env = dict(os.environ, PATH=str(work / "absent"))
+            built, other = self.compile_source(work, source, "again.o", env=env,
+                                               extra=("--emit-obj",))
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(other.read_bytes(), image)
+            caller = work / "caller.c"
+            caller.write_text("#include <stdint.h>\nextern int64_t answer(int64_t, int64_t);\n"
+                              "int main(void) { return answer(-3, 5) == -1 && "
+                              "answer(INT64_C(1)<<35, 7) == (INT64_C(1)<<36)+7 ? 42 : 1; }\n")
+            exe = work / "caller"
+            subprocess.run(["cc", caller, obj, "-o", exe], check=True, timeout=30)
+            self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+            built, _ = self.compile_source(work, source + "extra : Int\nextra = 4\n",
+                                           "answer.o", extra=("--emit-obj",))
+            self.assertNotEqual(built.returncode, 0)
+            self.assertEqual(obj.read_bytes(), image)
+
+    def test_driver_bootstrap_isolates_constructor_layouts(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            core = work / "core"
+            entry = core / "Compiler/Driver/NativeCli.mon"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("import Tags\nmodule Probe where\nshow (tag-value Second)\n")
+            (work / "make").touch()
+            shared = work / "shared"
+            shared.mkdir()
+            env = dict(os.environ, MONAD_CORE=str(core), MONAD_CORE_CACHE=str(shared))
+            for order in ("First : Tag\n  Second : Tag", "Second : Tag\n  First : Tag"):
+                (core / "Tags.mon").write_text(
+                    f"module Tags where\ndata Tag :: Set\n  {order}\n"
+                    "tag-value : Tag -> I64\ntag-value First = (I64 1)\ntag-value Second = (I64 0)\n")
+                run, _ = self.compile_source(work, "module Input where\n", env=env)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(run.stdout.strip(), "0")
+                self.assertEqual(list(shared.iterdir()), [])
+                self.assertEqual(list((work / "build/native").glob("bootstrap-*")), [])
+
+    def test_driver_cache_tracks_module_paths_and_same_size_edits(self):
+        # A tiny driver returns zero so cache tests never bootstrap Core.
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            core = work / "core"
+            entry = core / "Compiler/Driver/NativeCli.mon"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("module Probe where\nmain : Int\nmain = 0\n")
+            (work / "make").touch()
+            env = dict(os.environ, MONAD_CORE=str(core))
+            module = core / "A.mon"
+            module.write_text("; a\n")
+
+            def check(count):
+                run, _ = self.compile_source(work, "module Input where\n", env=env)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                drivers = [p for p in (work / "build/native").glob("monadc-x86-64-*")
+                           if not p.suffix]
+                self.assertEqual(len(drivers), count)
+
+            check(1)
+            check(1)
+            stamp = module.stat()
+            module.write_text("; b\n")
+            os.utime(module, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            check(2)
+            module.rename(core / "B.mon")
+            check(3)
+
+    def test_default_route_ignores_documentation_and_trailing_comments(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "Example.mon"
+            output = Path(td) / "example"
+            path.write_text(";;; Commentary:\nmain : Signed64\n;;; Code:\n"
+                            "module Example where\nshow 41\n")
+            subprocess.run([MONAD, path, "-o", output], cwd=ROOT, timeout=600, check=True)
+            self.assertEqual(subprocess.check_output([output], timeout=10).strip(), b"41")
+            path.write_text("module Example where\nmain : Signed64 ; comment\nmain = 41\n")
+            subprocess.run([MONAD, path, "-o", output], cwd=ROOT, timeout=600, check=True)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 41)
+
+    def test_shared_bool_and_constructor_shadowing(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = """module Logic where
+flip : Bool -> Bool
+flip True = False
+flip False = True
+main : Int
+main = if flip False then 42 else 1
+"""
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+            # A user-defined Bool retains its constructors and their declared order.
+            source = """module Shadow where
+data Bool = True | False
+value : Bool -> Int
+value True = 42
+value False = 7
+main : Int
+main = value True
+"""
+            built, output = self.compile_source(work, source, "shadow")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+
+    def test_compiler_reader_classifiers_execute_with_owned_backend(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = """import Compiler.Reader.Kind
+module ReaderProbe where
+main : Signed64
+main = if trivia-kind? Header and opening-kind? Opening and closing-kind? Closing and broken-kind? Broken and not (trivia-kind? Name) then 42 else 1
+"""
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+
+    def test_shared_int_source_and_default_word_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = ("module Example where\nanswer : Int -> Int\n"
+                      "answer x = x * 2 + 2\nmain : Int\nmain = answer 20\n")
+            path = work / "Example.mon"
+            path.write_text(source)
+            for backend in ("llvm", "x86-64"):
+                output = work / backend
+                subprocess.run([MONAD, "--backend=" + backend, path, "-o", output],
+                               cwd=ROOT, timeout=600, check=True)
+                self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+            path.write_text(source.replace("Int", "Signed64"))
+            output = work / "default"
+            subprocess.run([MONAD, path, "-o", output], cwd=ROOT, check=True,
+                           env=dict(os.environ, PATH=str(work / "absent")), timeout=30)
+            self.assertEqual(output.read_bytes(), (work / "x86-64").read_bytes())
 
     def test_source_to_direct_elf_and_toolchain_free_reuse(self):
         with tempfile.TemporaryDirectory(prefix="monadc-owned-x86-") as td:
@@ -399,6 +602,205 @@ data Shape :: Set
   Square : Shape
 """
 
+    def test_signed_wrapper_erases_to_the_same_machine_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            wrapped = """module Wrap where
+data Distance = Metres Int
+value : Distance -> Int
+value (Metres n) = n + 2
+main : Int
+main = value (Metres 40)
+"""
+            plain = """module Wrap where
+value : Int -> Int
+value n = n + 2
+main : Int
+main = value 40
+"""
+            images = []
+            for name, source in (("plain", plain), ("wrapped", wrapped)):
+                built, output = self.compile_source(work, source, name)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+                images.append(output.read_bytes())
+            self.assertEqual(images[0], images[1])
+
+    def test_single_word_wrappers(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "Units.mon").write_text(
+                "module Units [Distance]\ndata Distance = Metres Int\n")
+            source = """import Units
+module Measure where
+data Enabled :: Set
+  Flag : Bool -> Enabled
+read : Distance -> Enabled -> Int
+read (Metres n) (Flag b) = if b then n + 2 else 1
+make : Int -> Distance
+make n = Metres (n + 1)
+main : Int
+main = read (make 39) (Flag True)
+"""
+            for name, program, expected in (
+                ("both", source, 42),
+                ("false", source.replace("Flag True", "Flag False"), 1),
+                ("wide", source.replace("make 39", "make 4294967335")
+                 .replace("n + 2", "(if n < 4294967296 then 0 else n + 2)"), 42),
+                ("ignored", source.replace("Metres n", "Metres _")
+                 .replace("n + 2", "42"), 42),
+            ):
+                with self.subTest(name=name):
+                    built, output = self.compile_source(work, program, name, cwd=work)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([output], timeout=10).returncode, expected)
+
+            for old, new in (("Flag True", "Flag 1"), ("Flag True", "Flag"),
+                             ("Flag True", "Flag True False"), ("make 39", "39"),
+                             ("make 39", "Flag False"),
+                             ("Bool -> Enabled", "Bool -> Distance"),
+                             ("Metres n", "Flag n"), ("Metres n", "Metres"),
+                             ("Metres n", "Unknown n"), ("Flag b", "Flag n"),
+                             ("n + 2", "b + 2"), ("Bool -> Enabled", "Missing -> Enabled"),
+                             ("Bool -> Enabled", "Bool -> Int -> Enabled")):
+                with self.subTest(old=old, new=new):
+                    built, output = self.compile_source(work, source.replace(old, new),
+                                                        "invalid", cwd=work)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
+    def test_internal_aggregate_returns(self):
+        source = """module Produce where
+data Reply = Empty | Pair Int Int | Ready Bool
+make : Int -> Reply
+make n = if n < 0 then Empty else Pair n (n + 2)
+again : Int -> Reply
+again x = make x
+identity : Reply -> Reply
+identity item = item
+score : Reply -> Int
+score Empty = 0
+score (Pair a b) = a + b
+score (Ready flag) = if flag then 42 else 0
+main : Int
+main = """
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            for i, (body, expected) in enumerate((
+                ("score (make 20)", 42),
+                ("score (make (-1))", 0),
+                ("score (again 20)", 42),
+                ("score (identity (Pair 20 22))", 42),
+                ("score (identity (Ready True))", 42),
+                ("let r = make 10 in score r + score r", 44),
+                ("let n = 2 in let r = make 19 in score r + n", 42),
+                ("let unused = make (div(1, 0)) in 0", -signal.SIGFPE),
+            )):
+                with self.subTest(body=body):
+                    built, output = self.compile_source(work, source + body + "\n", f"result{i}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([output], timeout=10).returncode, expected)
+
+            for old, new in (("Pair n (n + 2)", "Pair n True"),
+                             ("Pair n (n + 2)", "Pair n"),
+                             ("Pair n (n + 2)", "42"),
+                             ("again x = make x", "again x = again x"),
+                             ("main = 0", "main = make 42"),
+                             ("main = 0", "main = score (make True)")):
+                with self.subTest(invalid=new):
+                    built, output = self.compile_source(work, (source + "0\n").replace(old, new),
+                                                        "invalid")
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
+    def test_native_product_forwarding(self):
+        source = """module Point where
+data Point = Position Int Int
+total : Point -> Point -> Int
+total (Position a b) (Position c d) = a + b + c - d
+pass : Point -> Point -> Int
+pass first second = total second first
+main : Int
+main = pass (Position 2 1) (Position 3 38)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            built, output = self.compile_source(Path(td), source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+
+    def test_native_aggregate_arguments(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = """module Agg where
+data Reply = Empty | Pair Int Int | Ready Bool
+score : Reply -> Int
+score Empty = 0
+score (Pair x y) = x + y
+score (Ready b) = if b then 2 else 1
+forward : Reply -> Int
+forward r = score r
+main : Int
+main = forward (Pair 20 20) + score (Ready True) + score Empty
+"""
+            family = """data Reply :: Set
+  Empty : Reply
+  Pair : Int -> Int -> Reply
+  Ready : Bool -> Reply"""
+            program = source.replace("data Reply = Empty | Pair Int Int | Ready Bool", family)
+            (work / "Replies.mon").write_text("module Replies [Reply]\n" + family + "\n")
+            imported = source.replace("module Agg where\ndata Reply = Empty | Pair Int Int | Ready Bool",
+                                      "import Replies\nmodule Agg where")
+            prefix = source.split("main =")[0] + "main = "
+            for name, text, expected in (
+                ("let", prefix + "let answer = Pair 1 20 in score answer + forward answer\n", 42),
+                ("boolean", prefix + "let a = Ready True in score a\n", 2),
+                ("alias", prefix + "let a = Pair 20 22 in let b = a in score b\n", 42),
+                ("empty", prefix + "let a = Empty in score a\n", 0),
+                ("strict", prefix + "let unused = Pair 1 (div(1, 0)) in 0\n", -signal.SIGFPE),
+                ("branch", prefix + "let a = Pair 1 41 in if true then score a else 0\n", 42),
+                ("sum", source, 42), ("family", program, 42), ("imported", imported, 42),
+                ("conditional", source.replace("Pair 20 20", "Pair 20 (if false then 4 else 20)"), 42),
+                ("wide", source.replace("Pair 20 20", "Pair 4294967336 1")
+                 .replace("x + y", "if x < 4294967296 then 0 else x + y"), 43),
+                ("ignored", source.replace("Pair x y", "Pair x _").replace("x + y", "x"), 22),
+                ("false", source.replace("Ready True", "Ready False"), 41),
+            ):
+                with self.subTest(name=name):
+                    built, output = self.compile_source(work, text, name, cwd=work)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([output], timeout=10).returncode, expected)
+
+            for old, new in (("Pair 20 20", "Pair 20"), ("Pair 20 20", "Pair True 20"),
+                             ("Ready True", "Ready 1"), ("Pair x y", "Pair x x"),
+                             ("Pair x y", "Pair x"), ("Pair x y", "Pair x y z"),
+                             ("score Empty = 0\n", ""), ("score Empty = 0", "score _ = 0"),
+                             ("score Empty", "score Pair"), ("score r", "score r 0 0 False"),
+                             ("Pair Int Int", "Pair Int Missing"),
+                             ("score : Reply -> Int", "score : Reply -> Reply"),
+                             ("x + y", "let unused = Pair in x + y"),
+                             ("x + y", "let unused = Pair True 2 in x + y"),
+                             ("x + y", "let unused = Pair 1 in x + y")):
+                with self.subTest(old=old, new=new):
+                    built, output = self.compile_source(work, source.replace(old, new),
+                                                        "invalid", cwd=work)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
+    def test_sum_notation_and_payload_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            source = ("module Sum where\ndata Direction = Up | Down\n"
+                      "value : Direction -> Signed64\nvalue Up = 42\nvalue Down = 7\n"
+                      "main : Signed64\nmain = value Up\n")
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+            for invalid in ("Up | Down Signed64", "Up | Up", "Up | 7"):
+                built, output = self.compile_source(work, source.replace("Up | Down", invalid),
+                                                    "invalid")
+                self.assertNotEqual(built.returncode, 0)
+                self.assertFalse(output.exists())
+
     def test_enumerations_and_clauses_run_natively(self):
         programs = {
             "colour": (34, self.COLOURS + """next : Colour -> Colour
@@ -475,7 +877,7 @@ main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
             "bound": ("", "let Red = 1 in 2", "not allowed"),
             "clash": ("data Other :: Set\n  Red : Other\n", "1", "declared twice"),
             "empty": ("data Empty :: Set\n", "1", "Empty"),
-            "field": ("data Box :: Set\n  Boxed : Signed64 -> Box\n", "1", "expected Box"),
+            "badField": ("data Box :: Set\n  Boxed : Signed64 -> Missing -> Box\n", "1", "Missing"),
             "undeclared": ("f : Shade -> Signed64\nf _ = 1\n", "1", "'f'"),
         }
         with tempfile.TemporaryDirectory(prefix="monadc-owned-clauses-") as td:
@@ -517,6 +919,7 @@ main = answer(31)
             "openBlock": (program("1 -| open"), "line 3, column 10: this comment never ends"),
             # Notation of other languages is not a comment here.
             "dashes": (program("1 -- note"), "parser:"),
+            "append": (program("xs ++ ys"), "surface:"),
             "braces": (program("1 {- note -}"), "column 10: expected expression"),
             "digitWord": (program("64-bit"), "nothing is named '64-bit'"),
             "digitName": (program("1", "9lives : Signed64\n9lives = 1\n"), "9lives"),

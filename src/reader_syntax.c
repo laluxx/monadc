@@ -158,6 +158,17 @@ static char *owner_key(const char *path) {
   return absolute ? absolute : strdup(path);
 }
 
+/* Every type name asks to open its own file's scope, so consecutive requests
+ * nearly always repeat one path.  Resolving it walks the file system. */
+static MONAD_THREAD_LOCAL char *g_last_allowed_path;
+static MONAD_THREAD_LOCAL RSScope *g_last_allowed_scope;
+
+static void remember_allowed_path(const char *path) {
+  free(g_last_allowed_path);
+  g_last_allowed_path = path ? strdup(path) : NULL;
+  g_last_allowed_scope = g_scope;
+}
+
 void reader_syntax_scope_push(const char *owner_file) {
   RSScope *scope = calloc(1, sizeof(*scope));
   if (!scope)
@@ -170,10 +181,14 @@ void reader_syntax_scope_push(const char *owner_file) {
 void reader_syntax_scope_allow(const char *owner_file) {
   if (!g_scope)
     return;
+  if (owner_file && g_last_allowed_scope == g_scope && g_last_allowed_path &&
+      strcmp(g_last_allowed_path, owner_file) == 0)
+    return;
   char *key = owner_key(owner_file);
   for (size_t i = 0; i < g_scope->allowed_count; i++) {
     if (strcmp(g_scope->allowed_files[i], key) == 0) {
       free(key);
+      remember_allowed_path(owner_file);
       return;
     }
   }
@@ -190,6 +205,7 @@ void reader_syntax_scope_allow(const char *owner_file) {
     g_scope->allowed_capacity = next_capacity;
   }
   g_scope->allowed_files[g_scope->allowed_count++] = key;
+  remember_allowed_path(owner_file);
 }
 
 void reader_syntax_scope_pop(void) {
@@ -197,6 +213,7 @@ void reader_syntax_scope_pop(void) {
     return;
   RSScope *scope = g_scope;
   g_scope = scope->previous;
+  g_last_allowed_scope = NULL;
   free(scope->owner_file);
   for (size_t i = 0; i < scope->allowed_count; i++)
     free(scope->allowed_files[i]);

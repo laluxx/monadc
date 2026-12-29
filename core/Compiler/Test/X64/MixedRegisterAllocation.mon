@@ -1,0 +1,228 @@
+;;; Cycle 68 -- typed machine effect and mixed ownership canaries.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.PointerMemory
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+import Compiler.Pass.TypedCFG.MixedRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterAudit
+
+module Compiler.Test.X64.MixedRegisterAllocation where
+
+mixed68-frame : CFGFramePlan
+mixed68-frame = CFGFrame [ScalarPtr,ScalarF64,ScalarI64,ScalarF32] []
+  [ScalarPtr,ScalarF64,ScalarI64,ScalarF32] (scalar-home-plan [ScalarPtr,ScalarF64,ScalarI64,ScalarF32] []) []
+
+mixed68-pointer : EffectiveAddress
+mixed68-pointer = word-home-address 7
+
+mixed68-double : EffectiveAddress
+mixed68-double = word-home-address 15
+
+mixed68-word : EffectiveAddress
+mixed68-word = word-home-address 23
+
+mixed68-float : EffectiveAddress
+mixed68-float = word-home-address 31
+
+mixed68-owners : MixedPlan
+mixed68-owners = MixedAllocation [WordInRegister 7 RBX,WordInRegister 23 R12]
+  [MixedXMM 15 ScalarF64 XMM8,MixedXMM 31 ScalarF32 XMM9]
+
+mixed68-streams : List (List ScalarMachine)
+mixed68-streams =
+  [[ScalarEnterFrame 32,ScalarStoreWord mixed68-pointer RDI,
+    ScalarSSE (ScalarStore Binary64 mixed68-double XMM0),ScalarStoreWord mixed68-word RSI,
+    ScalarSSE (ScalarStore Binary32 mixed68-float XMM1)],
+   [ScalarLoadWord RAX mixed68-pointer,
+    ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)),
+    ScalarExternalMemory (PointerWrite ScalarF64 mixed68-pointer mixed68-double),
+    ScalarDirectCall "callee",ScalarSSE (ScalarMove Binary32 XMM0 (FPMemorySource mixed68-float)),
+    ScalarLoadWord RAX mixed68-word,ScalarLeaveFrame]]
+
+mixed68-admit-law : Bool
+mixed68-admit-law = mixed-plan-valid? mixed68-frame mixed68-streams mixed68-owners
+
+mixed68-word-class-law : Bool
+mixed68-word-class-law = mixed-word-key? mixed68-frame 7 and mixed-word-key? mixed68-frame 23 and
+  not (mixed-word-key? mixed68-frame 15)
+
+mixed68-type-identity-law : Bool
+mixed68-type-identity-law =
+  mixed-home-type mixed68-frame 15
+    | Just ScalarF64 = True
+    | _ = False
+
+mixed68-width-law : Bool
+mixed68-width-law = mixed-private-width? mixed68-frame 4 31 and
+  not (mixed-private-width? mixed68-frame 8 31) and not (mixed-private-width? mixed68-frame 4 30)
+
+mixed68-class-reject-law : Bool
+mixed68-class-reject-law = not (mixed-plan-valid? mixed68-frame mixed68-streams
+  (MixedAllocation [WordInRegister 15 RBX] []))
+
+mixed68-duplicate-reject-law : Bool
+mixed68-duplicate-reject-law = not (mixed-plan-valid? mixed68-frame mixed68-streams
+  (MixedAllocation [] [MixedXMM 15 ScalarF64 XMM8,MixedXMM 31 ScalarF32 XMM8]))
+
+mixed68-wrong-vector-type-law : Bool
+mixed68-wrong-vector-type-law = not (mixed-plan-valid? mixed68-frame mixed68-streams
+  (MixedAllocation [] [MixedXMM 15 ScalarF32 XMM8]))
+
+mixed68-explicit-register-reject-law : Bool
+mixed68-explicit-register-reject-law =
+  not (mixed-plan-valid? mixed68-frame [[ScalarEnterFrame 32,ScalarSSE (ScalarBitsIn Binary64 XMM8 RAX),ScalarLeaveFrame]]
+    mixed68-owners)
+
+mixed68-fixed-gpr-reject-law : Bool
+mixed68-fixed-gpr-reject-law =
+  not (mixed-program-valid? mixed68-frame [[ScalarEnterFrame 32,ScalarSSE (ScalarBitsIn Binary64 XMM0 RBX),ScalarLeaveFrame]])
+
+mixed68-vararg-fallback-law : Bool
+mixed68-vararg-fallback-law =
+  not (mixed-program-valid? mixed68-frame [[ScalarEnterFrame 32,ScalarVASave 32,ScalarLeaveFrame]])
+
+mixed68-postalloc-reject-law : Bool
+mixed68-postalloc-reject-law =
+  not (mixed-program-valid? mixed68-frame [[ScalarEnterFrame 32,ScalarMoveWord RAX RBX,ScalarLeaveFrame]])
+
+mixed68-entry-extent-law : Bool
+mixed68-entry-extent-law =
+  not (mixed-program-valid? mixed68-frame [[ScalarEnterFrame 48,ScalarLeaveFrame]])
+
+mixed68-narrow-save-law : Bool
+mixed68-narrow-save-law =
+  mixed-code=? LegacySSE2Packed (mixed-xmm-save (MixedXMM 31 ScalarF32 XMM9))
+    [ScalarSSE (ScalarStore Binary32 mixed68-float XMM9)]
+
+mixed68-narrow-reload-law : Bool
+mixed68-narrow-reload-law =
+  mixed-code=? LegacySSE2Packed (mixed-xmm-reload (MixedXMM 31 ScalarF32 XMM9))
+    [ScalarSSE (ScalarMove Binary32 XMM9 (FPMemorySource mixed68-float))]
+
+mixed68-direct-load-law : Bool
+mixed68-direct-load-law =
+  mixed-produce 32 mixed68-owners (ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)))
+    | Just (MixedTransition [] [ScalarSSE (ScalarMove Binary64 XMM0 (XMMSource XMM8))] []) = True
+    | _ = False
+
+mixed68-direct-store-law : Bool
+mixed68-direct-store-law =
+  mixed-produce 32 mixed68-owners (ScalarSSE (ScalarStore Binary32 mixed68-float XMM0))
+    | Just (MixedTransition [] [ScalarSSE (ScalarMove Binary32 XMM9 (XMMSource XMM0))] []) = True
+    | _ = False
+
+mixed68-pointer-sync-law : Bool
+mixed68-pointer-sync-law =
+  mixed-produce 32 mixed68-owners (ScalarExternalMemory (PointerWrite ScalarF64 mixed68-pointer mixed68-double))
+    | Just (MixedTransition [ScalarStoreWord _ RBX,ScalarSSE (ScalarStore Binary64 _ XMM8)] [_] []) = True
+    | _ = False
+
+mixed68-call-save-law : Bool
+mixed68-call-save-law =
+  mixed-produce 32 mixed68-owners (ScalarDirectCall "callee")
+    | Just piece = mixed-piece-valid? LegacySSE2Packed 32 mixed68-owners (ScalarDirectCall "callee") piece
+    | Nothing = False
+
+mixed68-call-missing-save-law : Bool
+mixed68-call-missing-save-law =
+  not (mixed-piece-valid? LegacySSE2Packed 32 mixed68-owners (ScalarDirectCall "callee")
+    (MixedTransition [] [ScalarDirectCall "callee"] (mixed-reload-vectors (mixed-vectors mixed68-owners))))
+
+mixed68-call-missing-reload-law : Bool
+mixed68-call-missing-reload-law =
+  not (mixed-piece-valid? LegacySSE2Packed 32 mixed68-owners (ScalarDirectCall "callee")
+    (MixedTransition (mixed-save-vectors (mixed-vectors mixed68-owners)) [ScalarDirectCall "callee"] []))
+
+mixed68-symbol-reject-law : Bool
+mixed68-symbol-reject-law =
+  not (mixed-machine=? LegacySSE2Packed (ScalarDirectCall "first") (ScalarDirectCall "second"))
+
+mixed68-relocation-reject-law : Bool
+mixed68-relocation-reject-law =
+  not (mixed-machine=? LegacySSE2Packed (ScalarDataAddress "first") (ScalarDataAddress "second"))
+
+mixed68-cache-class-law : Bool
+mixed68-cache-class-law =
+  not (mixed-cache-safe? mixed68-frame mixed68-owners (ScalarLoadWord RAX mixed68-double)) and
+  not (mixed-cache-safe? mixed68-frame mixed68-owners (ScalarStoreWord mixed68-word RAX)) and
+  mixed-cache-safe? mixed68-frame (MixedAllocation [] []) (ScalarLoadWord RAX mixed68-word)
+
+mixed68-hot-streams : List (List ScalarMachine)
+mixed68-hot-streams =
+  [[ScalarEnterFrame 32,ScalarStoreWord mixed68-pointer RDI,ScalarSSE (ScalarStore Binary64 mixed68-double XMM0)],
+   [ScalarLoadWord RAX mixed68-pointer,ScalarLoadWord RCX mixed68-pointer,
+    ScalarLoadWord RAX mixed68-pointer,ScalarLoadWord RCX mixed68-pointer,
+    ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)),
+    ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)),
+    ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)),
+    ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource mixed68-double)),
+    ScalarLeaveFrame]]
+
+mixed68-hot-plan-law : Bool
+mixed68-hot-plan-law =
+  mixed-plan mixed68-frame mixed68-hot-streams
+    | Just (MixedAllocation [WordInRegister 7 RBX] [MixedXMM 15 ScalarF64 XMM8]) = True
+    | _ = False
+
+mixed68-packed-save-law : Bool
+mixed68-packed-save-law =
+  mixed-code=? LegacySSE2Packed (mixed-xmm-save (MixedXMM 15 (ScalarVector128 I64x2) XMM8))
+    [ScalarPacked (PackedStore mixed68-double XMM8)]
+
+mixed68-packed-direct-law : Bool
+mixed68-packed-direct-law =
+  mixed-direct-packed [MixedXMM 15 (ScalarVector128 I64x2) XMM8] (PackedLoad XMM0 mixed68-double)
+    | PackedMoveReg XMM0 XMM8 = True
+    | _ = False
+
+mixed68-indirect-sync-law : Bool
+mixed68-indirect-sync-law =
+  mixed-produce 32 mixed68-owners (ScalarIndirectTarget "prototype" mixed68-pointer)
+    | Just (MixedTransition [ScalarSSE (ScalarStore Binary64 _ XMM8),ScalarSSE (ScalarStore Binary32 _ XMM9),
+        ScalarStoreWord _ RBX] [ScalarIndirectTarget _ _] [_,_]) = True
+    | _ = False
+
+mixed68-wrong-home-sync-law : Bool
+mixed68-wrong-home-sync-law =
+  not (mixed-piece-valid? LegacySSE2Packed 32 mixed68-owners (ScalarExternalMemory (PointerWrite ScalarF64 mixed68-pointer mixed68-double))
+    (MixedTransition [ScalarStoreWord mixed68-word RBX,ScalarSSE (ScalarStore Binary64 mixed68-double XMM8)]
+      [ScalarExternalMemory (PointerWrite ScalarF64 mixed68-pointer mixed68-double)] []))
+
+mixed68-shrunk-bank-law : Bool
+mixed68-shrunk-bank-law =
+  mixed-free-bank [[ScalarSSE (ScalarMove Binary32 XMM8 (XMMSource XMM0))]] mixed-xmm-bank
+    | [XMM9] = True
+    | _ = False
+
+mixed68-cross-class-materialize-law : Bool
+mixed68-cross-class-materialize-law =
+  mixed-produce 32 mixed68-owners (ScalarLoadWord RAX mixed68-double)
+    | Just (MixedTransition [ScalarSSE (ScalarStore Binary64 _ XMM8)] [ScalarLoadWord RAX _] []) = True
+    | _ = False
+
+mixed68-variadic-shape-law : Bool
+mixed68-variadic-shape-law =
+  mixed-effect (ScalarVariadicInvoke "bad" Nothing [ScalarF64] [ScalarI64] [mixed68-double])
+    | Nothing = True
+    | _ = False
+
+mixed68-indirect-contract-law : Bool
+mixed68-indirect-contract-law =
+  not (mixed-machine=? LegacySSE2Packed (ScalarIndirectTarget "first" mixed68-pointer)
+    (ScalarIndirectTarget "second" mixed68-pointer))

@@ -1,0 +1,416 @@
+;;; DataObject.mon --- canonical one-provider initialized and NOBITS ELF64 data objects.
+;;; Six sections: NULL, .data/.rodata, .rela.data/.rela.rodata, symtab,
+;;; strtab, shstrtab. STT_OBJECT is distinct from STT_FUNC. Imported
+;;; symbols are STT_NOTYPE, as in the older code-object protocol.
+;;; The only new relocations are aligned R_X86_64_64 zero holes with
+;;; nonnegative bounded-at-link addends. NOBITS has no relocation sites.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Format.ELF64.DataObject where
+
+data DataELF :: Set
+  DataRelocatable : String → Bool → Nat → ByteVector → List ExternalRelocation → ByteVector → DataELF
+  DataZeroRelocatable : String → Nat → Nat → ByteVector → DataELF
+  DataTLSRelocatable : String → Nat → Nat → ByteVector → ByteVector → DataELF
+
+data DataObjectError :: Set
+  DataInvalidShape : String → DataObjectError
+  DataInvalidRelocation : String → Nat → DataObjectError
+  DataOverlappingRelocations : Nat → DataObjectError
+  DataEncodingFailure : ELFError → DataObjectError
+  DataByteFailure : ByteError → DataObjectError
+  DataNoncanonical : String → DataObjectError
+
+data-object-name : DataELF → String
+data-object-name (DataRelocatable name _ _ _ _ _) = name
+data-object-name (DataZeroRelocatable name _ _ _) = name
+data-object-name (DataTLSRelocatable name _ _ _ _) = name
+
+data-object-writable? : DataELF → Bool
+data-object-writable? (DataRelocatable _ writable _ _ _ _) = writable
+data-object-writable? (DataZeroRelocatable _ _ _ _) = True
+data-object-writable? (DataTLSRelocatable _ _ _ _ _) = True
+
+data-object-alignment : DataELF → Nat
+data-object-alignment (DataRelocatable _ _ alignment _ _ _) = alignment
+data-object-alignment (DataZeroRelocatable _ alignment _ _) = alignment
+data-object-alignment (DataTLSRelocatable _ alignment _ _ _) = alignment
+
+data-object-content : DataELF → ByteVector
+data-object-content (DataRelocatable _ _ _ bytes _ _) = bytes
+data-object-content (DataZeroRelocatable _ _ _ _) = []
+data-object-content (DataTLSRelocatable _ _ _ content _) = content
+
+data-object-size : DataELF → Nat
+data-object-size (DataRelocatable _ _ _ bytes _ _) = length bytes
+data-object-size (DataZeroRelocatable _ _ size _) = size
+data-object-size (DataTLSRelocatable _ _ size _ _) = size
+
+data-object-zero? : DataELF → Bool
+data-object-zero? (DataZeroRelocatable _ _ _ _) = True
+data-object-zero? (DataTLSRelocatable _ _ _ content _) = nat-equal? (length content) 0
+data-object-zero? _ = False
+
+data-object-tls? : DataELF → Bool
+data-object-tls? (DataTLSRelocatable _ _ _ _ _) = True
+data-object-tls? _ = False
+
+data-object-kind : DataELF → Nat
+data-object-kind object = if data-object-zero? object then 8 else 1
+
+data-object-references : DataELF → List ExternalRelocation
+data-object-references (DataRelocatable _ _ _ _ refs _) = refs
+data-object-references (DataZeroRelocatable _ _ _ _) = []
+data-object-references (DataTLSRelocatable _ _ _ _ _) = []
+
+data-object-file : DataELF → ByteVector
+data-object-file (DataRelocatable _ _ _ _ _ file) = file
+data-object-file (DataZeroRelocatable _ _ _ file) = file
+data-object-file (DataTLSRelocatable _ _ _ _ file) = file
+
+data-max-size : Nat
+data-max-size = 16777216
+
+data-alignment? : Nat → Bool
+data-alignment? 1 = True
+data-alignment? 2 = True
+data-alignment? 4 = True
+data-alignment? 8 = True
+data-alignment? 16 = True
+data-alignment? 32 = True
+data-alignment? 64 = True
+data-alignment? 128 = True
+data-alignment? 256 = True
+data-alignment? 512 = True
+data-alignment? 1024 = True
+data-alignment? 2048 = True
+data-alignment? 4096 = True
+data-alignment? _ = False
+
+data-shape? : Nat → ByteVector → Bool
+data-shape? alignment bytes =
+  data-alignment? alignment and nat-less? 0 (length bytes) and
+  nat-leq? (length bytes) data-max-size and valid-octets? bytes
+
+data-relocation-site? : Nat → ByteVector → ExternalRelocation → Bool
+data-relocation-site? alignment bytes (ReferenceAt at _ Absolute64 (pos addend))
+  | nat-less? alignment 8 -> False
+  | not (fits-signed-width? 8 (pos addend)) -> False
+  | otherwise ->
+      divide-positive at 8
+        | Divided _ Z = slice-zero? at 8 bytes
+        | _ = False
+data-relocation-site? _ _ _ = False
+
+data-check-sites : String → Nat → ByteVector → List ExternalRelocation → Either DataObjectError ()
+data-check-sites _ _ _ [] = Right ()
+data-check-sites name alignment bytes (ref ∷ rest)
+  | not (data-relocation-site? alignment bytes ref) -> Left (DataInvalidRelocation name (relocation-site ref))
+  | otherwise -> data-check-sites name alignment bytes rest
+
+data-imports : List ExternalRelocation → List String
+data-imports [] = []
+data-imports (ref ∷ rest) =
+  let names = data-imports rest in
+  if string-member? (relocation-name ref) names then names else relocation-name ref ∷ names
+
+data-section-name : Bool → String
+data-section-name True = ".data"
+data-section-name False = ".rodata"
+
+data-rela-name : Bool → String
+data-rela-name True = ".rela.data"
+data-rela-name False = ".rela.rodata"
+
+data-section-flags : Bool → Nat
+data-section-flags True = 3
+data-section-flags False = 2
+
+data-section-names : Bool → Either ELFError SectionNames
+data-section-names writable = data-named-sections (data-section-name writable) (data-rela-name writable)
+
+data-named-sections : String → String → Either ELFError SectionNames
+data-named-sections section rela =
+  section-name-entry section
+    | Left err = Left err
+    | Right first =
+        section-name-entry rela
+          | Left err = Left err
+          | Right second =
+              section-name-entry ".symtab"
+                | Left err = Left err
+                | Right third =
+                    section-name-entry ".strtab"
+                      | Left err = Left err
+                      | Right fourth =
+                          section-name-entry ".shstrtab"
+                            | Left err = Left err
+                            | Right fifth =
+                                let a = nat-add 1 (length first) in
+                                let b = nat-add a (length second) in
+                                let c = nat-add b (length third) in
+                                let d = nat-add c (length fourth) in
+                                Right (NamedSections ([0] ++ first ++ second ++ third ++ fourth ++ fifth) 1 a b c d)
+
+data-symbol-tables : String → Nat → List String → Either ELFError SymbolTables
+data-symbol-tables name size imports = data-symbol-tables-for 17 name size imports
+
+data-symbol-tables-for : Nat → String → Nat → List String → Either ELFError SymbolTables
+data-symbol-tables-for info name size imports =
+  nul-terminated-name name
+    | Left err = Left (ELFByteError err)
+    | Right nameBytes =
+        encode-symbol 0 3 0 1 0 0
+          | Left err = Left err
+          | Right sectionRecord =
+              encode-symbol 1 info 0 1 0 size
+                | Left err = Left err
+                | Right objectRecord =
+                    build-external-symbols 3 (nat-add 1 (length nameBytes)) imports
+                      | Left err = Left err
+                      | Right externalTables =
+                          assemble-symbol-tables nameBytes sectionRecord objectRecord externalTables
+
+data-section-headers : Nat → Nat → Nat → ELFOffsets → SectionNames → Nat → Nat → Nat → Nat → ByteVector
+data-section-headers kind flags alignment positions (NamedSections names first second third fourth fifth)
+  size relas symbols strings =
+  zero-bytes 64 ++
+    encode-section-header first kind flags 0 (elf-offset-text positions) size 0 0 alignment 0 ++
+    encode-section-header second 4 0 0 (elf-offset-rela positions) relas 3 1 8 24 ++
+    encode-section-header third 2 0 0 (elf-offset-symtab positions) symbols 4 2 8 24 ++
+    encode-section-header fourth 3 0 0 (elf-offset-strtab positions) strings 0 0 1 0 ++
+    encode-section-header fifth 3 0 0 (elf-offset-shstrtab positions) (length names) 0 0 1 0
+
+data SectionPayload :: Set
+  DataPayload : Nat → ByteVector → SectionPayload
+
+data-place-sections : List SectionPayload → ByteVector → Either ELFError ByteVector
+data-place-sections [] file = Right file
+data-place-sections (DataPayload at bytes ∷ rest) file =
+  place-section at bytes file
+    | Left err = Left err
+    | Right placed = data-place-sections rest placed
+
+data-serialize : Nat → Nat → Nat → Nat → ELFOffsets → SectionNames → ByteVector → ByteVector → ByteVector → ByteVector →
+                  Either ELFError ByteVector
+data-serialize kind size flags alignment positions names content relas symbols strings =
+  let sections = data-section-headers kind flags alignment positions names size
+    (length relas) (length symbols) (length strings) in
+  data-place-sections
+    [DataPayload (elf-offset-text positions) content,
+     DataPayload (elf-offset-rela positions) relas,
+     DataPayload (elf-offset-symtab positions) symbols,
+     DataPayload (elf-offset-strtab positions) strings,
+     DataPayload (elf-offset-shstrtab positions) (section-names-bytes names),
+     DataPayload (elf-offset-headers positions) sections]
+    (encode-elf-header (elf-offset-headers positions))
+
+data-write-sections : String → Bool → Nat → ByteVector → List ExternalRelocation →
+                       ByteVector → ByteVector → ByteVector → Either DataObjectError DataELF
+data-write-sections name writable alignment content refs relas symbols strings =
+  data-section-names writable
+    | Left err = Left (DataEncodingFailure err)
+    | Right names =
+        compute-data-offsets alignment (length content) (length relas) (length symbols) (length strings)
+          (length (section-names-bytes names))
+          | Left err = Left (DataEncodingFailure err)
+          | Right positions =
+              data-serialize 1 (length content) (data-section-flags writable) alignment positions names content relas symbols strings
+                | Left err = Left (DataEncodingFailure err)
+                | Right file = Right (DataRelocatable name writable alignment content refs file)
+
+data-write-tables : String → Bool → Nat → ByteVector → List ExternalRelocation → List String →
+                     Either DataObjectError DataELF
+data-write-tables name writable alignment bytes refs imports =
+  data-symbol-tables name (length bytes) (without-defined-name name imports)
+    | Left err = Left (DataEncodingFailure err)
+    | Right (TablesOf symtab strings externals) =
+        let addresses = with-defined-reference name (string-member? name imports) externals in
+        validate-relocations bytes addresses refs
+          | Left err = Left (DataEncodingFailure err)
+          | Right checked =
+              encode-relocations addresses checked
+                | Left err = Left (DataEncodingFailure err)
+                | Right relocations = data-write-sections name writable alignment bytes checked relocations symtab strings
+
+write-data-object : String → Bool → Nat → ByteVector → List ExternalRelocation → Either DataObjectError DataELF
+write-data-object name writable alignment bytes refs
+  | not (data-shape? alignment bytes) -> Left (DataInvalidShape name)
+  | otherwise ->
+      validate-name name
+        | Left err = Left (DataEncodingFailure err)
+        | Right _ =
+            validate-each-name (data-imports refs)
+              | Left err = Left (DataEncodingFailure err)
+              | Right imports =
+                  data-check-sites name alignment bytes refs
+                    | Left err = Left err
+                    | Right _ =
+                        find-relocation-overlap refs
+                          | Just at = Left (DataOverlappingRelocations at)
+                          | Nothing = data-write-tables name writable alignment bytes refs imports
+
+| Independently inspect the loader/linker-visible fields before canonical
+| replay. Exact byte equality then also covers every string, symbol,
+| RELA entry, alignment gap and the section table's complete extent.
+data-zero-header-valid? : DataELF → Nat → Bool
+data-zero-header-valid? object shoff
+  | not (data-object-zero? object) -> True
+  | otherwise ->
+      let file = data-object-file object in
+      align-offset 64 (data-object-alignment object)
+        | Left _ = False
+        | Right at =
+            field-is (nat-add shoff 88) 8 at file and
+            field-is (nat-add shoff 152) 8 at file and
+            field-is (nat-add shoff 160) 8 0 file and
+            field-is (nat-add shoff 216) 8 at file and
+            field-is (nat-add shoff 224) 8 72 file and
+            slice-zero? 64 (nat-sub at 64) file
+
+| Independently inspect the TLS symbol role at the actual symtab offset.
+| Full replay still validates the names, table layout, and payload bytes.
+data-tls-symbol-valid? : DataELF → Nat → Bool
+data-tls-symbol-valid? object shoff
+  | not (data-object-tls? object) -> True
+  | otherwise ->
+      let file = data-object-file object in
+      read-u64-at (nat-add shoff 216) file
+        | Nothing = False
+        | Just symAt =
+            field-is (nat-add shoff 224) 8 72 file and
+            field-is (nat-add shoff 160) 8 0 file and
+            field-is (nat-add symAt 52) 1 22 file and
+            field-is (nat-add symAt 53) 1 0 file and
+            field-is (nat-add symAt 54) 2 1 file and
+            field-is (nat-add symAt 56) 8 0 file and
+            field-is (nat-add symAt 64) 8 (data-object-size object) file
+
+data-header-valid? : DataELF → Nat → Bool
+data-header-valid? object shoff =
+  let file = data-object-file object in
+  elf-is-relocatable-x64? file and data-zero-header-valid? object shoff and
+  data-tls-symbol-valid? object shoff and
+  nat-equal? (nat-add shoff 384) (length file) and
+  field-is (nat-add shoff 68) 4 (data-object-kind object) file and
+  field-is (nat-add shoff 72) 8 (if data-object-tls? object then 1027 else data-section-flags (data-object-writable? object)) file and
+  field-is (nat-add shoff 96) 8 (data-object-size object) file and
+  field-is (nat-add shoff 112) 8 (data-object-alignment object) file and
+  field-is (nat-add shoff 132) 4 4 file and
+  field-is (nat-add shoff 168) 4 3 file and
+  field-is (nat-add shoff 172) 4 1 file and
+  field-is (nat-add shoff 184) 8 24 file
+
+readback-data-object : DataELF → Either DataObjectError DataELF
+readback-data-object object =
+  elf-section-header-offset (data-object-file object)
+    | Nothing = Left (DataNoncanonical (data-object-name object))
+    | Just at
+      | not (data-header-valid? object at) -> Left (DataNoncanonical (data-object-name object))
+      | otherwise ->
+          data-rewrite-object object
+            | Left err = Left err
+            | Right canonical
+              | byte-vector=? (data-object-file canonical) (data-object-file object) -> Right canonical
+              | otherwise -> Left (DataNoncanonical (data-object-name object))
+
+;;; A data section may have greater alignment than text. Align the first
+;;; offset to the actual section requirement before laying out the tables;
+;;; for NOBITS the physical content extent is zero, never sh_size.
+compute-data-offsets : Nat → Nat → Nat → Nat → Nat → Nat → Either ELFError ELFOffsets
+compute-data-offsets alignment content relas symbols strings sectionNames =
+  align-offset 64 alignment
+    | Left err = Left (ELFByteError err)
+    | Right at =
+        align-offset (nat-add at content) 8
+          | Left err = Left (ELFByteError err)
+          | Right relaAt =
+              align-offset (nat-add relaAt relas) 8
+                | Left err = Left (ELFByteError err)
+                | Right symAt =
+                    let strAt = nat-add symAt symbols in
+                    let namesAt = nat-add strAt strings in
+                    align-offset (nat-add namesAt sectionNames) 8
+                      | Left err = Left (ELFByteError err)
+                      | Right end = Right (ELFPositions at relaAt symAt strAt namesAt end)
+
+data-write-zero-tables : String → Nat → Nat → SectionNames → ByteVector → ByteVector → Either DataObjectError DataELF
+data-write-zero-tables name alignment size names symbols strings =
+  compute-data-offsets alignment 0 0 (length symbols) (length strings) (length (section-names-bytes names))
+    | Left err = Left (DataEncodingFailure err)
+    | Right positions =
+        data-serialize 8 size 3 alignment positions names [] [] symbols strings
+          | Left err = Left (DataEncodingFailure err)
+          | Right file = Right (DataZeroRelocatable name alignment size file)
+
+| Keep the canonical six-section protocol. The relocation section is
+| empty and the .bss section has a logical extent but no file payload.
+| No zeros proportional to the storage size are ever materialized.
+write-zero-data-object : String → Nat → Nat → Either DataObjectError DataELF
+write-zero-data-object name alignment size
+  | not (data-alignment? alignment and nat-less? 0 size and nat-leq? size data-max-size) ->
+      Left (DataInvalidShape name)
+  | otherwise ->
+      validate-name name
+        | Left err = Left (DataEncodingFailure err)
+        | Right _ =
+            data-named-sections ".bss" ".rela.bss"
+              | Left err = Left (DataEncodingFailure err)
+              | Right names =
+                  data-symbol-tables name size []
+                    | Left err = Left (DataEncodingFailure err)
+                    | Right (TablesOf symtab strings _) =
+                        data-write-zero-tables name alignment size names symtab strings
+
+| TLS providers have SHF_TLS | SHF_ALLOC | SHF_WRITE and STT_TLS.
+| Initialized instances use .tdata; all-zero logical instances .tbss.
+| Template relocations are intentionally not supported: numeric pointer
+| bits cannot name a thread-relative address at compile time.
+write-tls-data-object : String → Nat → Nat → ByteVector → Either DataObjectError DataELF
+write-tls-data-object name alignment size content
+  | not (data-alignment? alignment and nat-less? 0 size and nat-leq? size data-max-size) ->
+      Left (DataInvalidShape name)
+  | not ((nat-equal? (length content) 0 or nat-equal? (length content) size) and valid-octets? content) ->
+      Left (DataInvalidShape name)
+  | otherwise ->
+      validate-name name
+        | Left err = Left (DataEncodingFailure err)
+        | Right _ ->
+            let zero = nat-equal? (length content) 0 in
+            data-named-sections (if zero then ".tbss" else ".tdata") (if zero then ".rela.tbss" else ".rela.tdata")
+              | Left err = Left (DataEncodingFailure err)
+              | Right names =
+                  data-symbol-tables-for 22 name size []
+                    | Left err = Left (DataEncodingFailure err)
+                    | Right (TablesOf symbols strings _) =
+                        data-write-tls-tables name alignment size content names symbols strings
+
+data-write-tls-tables : String → Nat → Nat → ByteVector → SectionNames → ByteVector → ByteVector →
+                        Either DataObjectError DataELF
+data-write-tls-tables name alignment size content names symbols strings =
+  compute-data-offsets alignment (length content) 0 (length symbols) (length strings) (length (section-names-bytes names))
+    | Left err = Left (DataEncodingFailure err)
+    | Right positions =
+        data-serialize (if nat-equal? (length content) 0 then 8 else 1) size 1027 alignment positions names content [] symbols strings
+          | Left err = Left (DataEncodingFailure err)
+          | Right file = Right (DataTLSRelocatable name alignment size content file)
+
+data-rewrite-object : DataELF → Either DataObjectError DataELF
+data-rewrite-object (DataRelocatable name writable alignment bytes refs _) =
+  write-data-object name writable alignment bytes refs
+data-rewrite-object (DataZeroRelocatable name alignment size _) =
+  write-zero-data-object name alignment size
+data-rewrite-object (DataTLSRelocatable name alignment size content _) =
+  write-tls-data-object name alignment size content

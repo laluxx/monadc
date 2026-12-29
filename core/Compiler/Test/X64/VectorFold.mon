@@ -1,0 +1,311 @@
+;;; Cycle 51 native Boolean gates. Separate from executable Python/C
+;;; tests: only monadc evaluation of these terms can discharge them.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.VectorFold
+import Compiler.IR.PrivateGather
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedWord
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VectorFold
+import Compiler.Target.X64.PrivateGather
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.VectorFold where
+
+fold51-ones : Nat
+fold51-ones = 18446744073709551615
+
+fold51-byte-max-law : Bool
+fold51-byte-max-law = nat-equal? (qword-fold-value QwordByteSum fold51-ones) 2040
+
+fold51-popcount-low-law : Bool
+fold51-popcount-low-law =
+  nat-equal? (qword-fold-value QwordPopcountLow32 fold51-ones) 32 and
+  nat-equal? (qword-fold-value QwordPopcountLow32 18446744069414584320) 0
+
+fold51-popcount-wide-law : Bool
+fold51-popcount-wide-law = nat-equal? (qword-fold-value QwordPopcount64 fold51-ones) 64
+
+fold51-empty-law : Bool
+fold51-empty-law = nat-equal? (qword-fold-value QwordPopcountLow32 0) 0
+
+fold51-lane-order-law : Bool
+fold51-lane-order-law =
+  qword-fold-lanes QwordByteSum 4 (qword-fold-pack [0,256,257,fold51-ones])
+    | [0,1,2,2040] = True
+    | _ = False
+
+fold51-independent-lanes-law : Bool
+fold51-independent-lanes-law =
+  nat-equal? (qword-fold-vector QwordPopcountLow32 4
+    (qword-fold-pack [fold51-ones,4294967296,1,4294967295]))
+    (qword-fold-pack [32,0,1,32])
+
+fold51-bound-law : Bool
+fold51-bound-law =
+  qword-fold-bounded? QwordByteSum (qword-fold-lanes QwordByteSum 4
+    (qword-fold-pack [fold51-ones,1,0,8675309])) and
+  not (qword-fold-bounded? QwordPopcountLow32 [32,33])
+
+fold51-sad-encoding-law : Bool
+fold51-sad-encoding-law =
+  encode-packed-sse2 (PackedInteger PSADBW XMM14 XMM15)
+    | Right code = byte-vector=? code [102,69,15,246,247]
+    | Left _ = False
+
+fold51-shuffle-encoding-law : Bool
+fold51-shuffle-encoding-law =
+  fold-avx2-shuffle XMM12 XMM14 XMM12
+    | Right code = byte-vector=? code [196,66,13,0,228]
+    | Left _ = False
+
+fold51-native-sad-law : Bool
+fold51-native-sad-law =
+  fold-avx2-op PSADBW XMM0 XMM0 XMM15
+    | Right code = byte-vector=? code [196,193,125,246,199]
+    | Left _ = False
+
+fold51-home : EffectiveAddress
+fold51-home = BaseAddress RBP (negsuc 31)
+
+fold51-destination : EffectiveAddress
+fold51-destination = BaseAddress RBP (negsuc 63)
+
+fold51-avx2-selection-law : Bool
+fold51-avx2-selection-law =
+  wide-native-result? NativeAVX2 (WideFold QwordPopcountLow32 fold51-home) and
+  not (wide-native-result? NativeAVX (WideFold QwordPopcountLow32 fold51-home)) and
+  not (wide-native-result? SplitSSE2 (WideFold QwordPopcountLow32 fold51-home))
+
+fold51-publish-law : Bool
+fold51-publish-law =
+  wide-publishable? NativeAVX2 (WideFold QwordByteSum fold51-home) fold51-destination and
+  not (wide-publishable? NativeAVX (WideFold QwordByteSum fold51-home) fold51-destination)
+
+fold51-fallback-law : Bool
+fold51-fallback-law =
+  encode-wide SplitSSE2 (WideFold QwordPopcount64 fold51-home)
+    | Left _ = False
+    | Right baseline =
+        encode-wide NativeAVX (WideFold QwordPopcount64 fold51-home)
+          | Left _ = False
+          | Right avx = byte-vector=? baseline avx
+
+fold51-native-compact-law : Bool
+fold51-native-compact-law =
+  encode-wide SplitSSE2 (WideFold QwordPopcountLow32 fold51-home)
+    | Left _ = False
+    | Right baseline =
+        encode-wide NativeAVX2 (WideFold QwordPopcountLow32 fold51-home)
+          | Left _ = False
+          | Right native = nat-less? (length native) (length baseline)
+
+fold51-invalid-address-law : Bool
+fold51-invalid-address-law =
+  encode-wide NativeAVX2 (WideFold QwordByteSum (BaseAddress RBP (negsuc 7)))
+    | Left _ = True
+    | Right _ = False
+
+fold51-popcnt-state : VectorState
+fold51-popcnt-state = VectorObservation 1 8388608 0 0
+
+fold51-popcnt-independent-law : Bool
+fold51-popcnt-independent-law =
+  vector-popcnt? fold51-popcnt-state and not (vector-avx? fold51-popcnt-state) and
+  not (vector-popcnt? (VectorObservation 0 8388608 0 0)) and
+  not (vector-popcnt? (VectorObservation 7 469762048 32 6))
+
+fold51-popcnt-register-law : Bool
+fold51-popcnt-register-law = byte-vector=? (typed-popcnt-register R9 R15) [243,77,15,184,207]
+
+fold51-popcnt-fallback-law : Bool
+fold51-popcnt-fallback-law =
+  encode-typed-word-for False (TypedWordUnaryOp WordPopcount64)
+    | Just code = byte-vector=? code typed-word-swar-popcount
+    | Nothing = False
+
+fold51-popcnt-native-law : Bool
+fold51-popcnt-native-law =
+  scalar-encode-machine-for (ObservedVectorTarget fold51-popcnt-state) (ScalarWordInstruction (TypedWordUnaryOp WordPopcount64))
+    | Right code = byte-vector=? code [243,72,15,184,192]
+    | Left _ = False
+
+fold51-popcnt-low-native-law : Bool
+fold51-popcnt-low-native-law =
+  encode-typed-word-for True (TypedWordUnaryOp WordPopcountLow32)
+    | Just code = byte-vector=? code [243,15,184,192]
+    | Nothing = False
+
+fold51-type-admit-law : Bool
+fold51-type-admit-law =
+  scalar-infer [] (ScalarTypes [ScalarVector128 I64x2] [])
+    (VectorQwordFold QwordByteSum (FPParameter 0))
+      | Right (ScalarVector128 I64x2) = True
+      | _ = False
+
+fold51-type-reject-law : Bool
+fold51-type-reject-law =
+  scalar-infer [] (ScalarTypes [ScalarVector256 F64x4] [])
+    (WideQwordFold QwordPopcount64 (FPParameter 0))
+      | Left _ = True
+      | Right _ = False
+
+fold51-opaque-allocator-law : Bool
+fold51-opaque-allocator-law =
+  vector-intervals [VectorCandidate 31 32]
+    (vector-events 0 [ScalarWide (WideStore fold51-home),ScalarWide (WideFold QwordByteSum fold51-home)])
+      | [] = True
+      | _ = False
+
+;;; Private gather semantic, guard and structural audit gates.
+gather51-model-law : Bool
+gather51-model-law =
+  private-gather-model (qword-fold-pack [7,11,13,17]) (qword-fold-pack [24,0,16,8])
+    | Just value = nat-equal? value (qword-fold-pack [17,7,13,11])
+    | Nothing = False
+
+gather51-unaligned-law : Bool
+gather51-unaligned-law =
+  private-gather-word 65536 1
+    | Just value = nat-equal? value 256
+    | Nothing = False
+
+gather51-bounds-law : Bool
+gather51-bounds-law =
+  private-gather-offset? 0 and private-gather-offset? 24 and not (private-gather-offset? 25) and
+  not (private-gather-offset? fold51-ones)
+
+gather51-negative-law : Bool
+gather51-negative-law =
+  private-gather-model 1 (qword-fold-pack [0,0,0,fold51-ones])
+    | Nothing = True
+    | Just _ = False
+
+gather51-invalid-lane-law : Bool
+gather51-invalid-lane-law =
+  gather-lane-address fold51-home 4
+    | Nothing = True
+    | Just _ = False
+
+gather51-lane-address-law : Bool
+gather51-lane-address-law =
+  gather-lane-address fold51-home 3
+    | Just (BaseAddress RBP (negsuc 7)) = True
+    | _ = False
+
+gather51-guard-law : Bool
+gather51-guard-law =
+  gather-guard R9
+    | Right code = byte-vector=? code [73,131,249,24,118,2,15,11]
+    | Left _ = False
+
+gather51-address-reject-law : Bool
+gather51-address-reject-law =
+  encode-private-gather (BaseAddress RSP (pos 0)) fold51-home
+    | Left _ = True
+    | Right _ = False
+
+gather51-no-native-publication-law : Bool
+gather51-no-native-publication-law =
+  not (wide-native-result? NativeAVX2 (WidePrivateGather fold51-home fold51-destination))
+
+gather51-type-reject-law : Bool
+gather51-type-reject-law =
+  scalar-infer [] (ScalarTypes [ScalarI64,ScalarVector256 I64x4] [])
+    (WideGatherPrivate (FPParameter 0) (FPParameter 1))
+      | Left _ = True
+      | Right _ = False
+
+gather51-opaque-allocator-law : Bool
+gather51-opaque-allocator-law =
+  vector-intervals [VectorCandidate 31 32,VectorCandidate 63 32]
+    (vector-events 0 [ScalarWide (WideStore fold51-home),ScalarWide (WideStore fold51-destination),
+      ScalarWide (WidePrivateGather fold51-home fold51-destination)])
+       | [] = True
+       | _ = False
+
+;;; Full checked source to ELF readback through both canonical drivers.
+fold51-source : ScalarFunction
+fold51-source = ScalarDefinition "main" []
+  [ScalarBits (ScalarVector256 I64x4) (qword-fold-pack [255,7,15,31]),
+   ScalarBits (ScalarVector256 I64x4) (qword-fold-pack [24,0,8,16]),
+   WideGatherPrivate (FPLocal 0) (FPLocal 1),
+   WideQwordFold QwordPopcountLow32 (FPLocal 2),
+   WideExtract64 I64x4 (FPLocal 3) 1,
+   ScalarWordUnary WordPopcountLow32 (FPLocal 4)] ScalarI64 (FPLocal 5)
+
+fold51-observed : FPFeature
+fold51-observed = ObservedVectorTarget (VectorObservation 7 478150656 32 6)
+
+fold51-image? : FPFeature → Bool
+fold51-image? feature =
+  compile-scalar-executable feature "main" [fold51-source]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable feature "main" [fold51-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+fold51-image-sse2-law : Bool
+fold51-image-sse2-law = fold51-image? LegacySSE2Packed
+
+fold51-image-avx2-law : Bool
+fold51-image-avx2-law = fold51-image? fold51-observed
+
+fold51-cfg-image-law : Bool
+fold51-cfg-image-law =
+  compile-cfg-executable fold51-observed "main" [cfg-from-scalar fold51-source]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable fold51-observed "main" [cfg-from-scalar fold51-source]
+          (static-executable-bytes image)
+            | Right _ = True
+            | Left _ = False
+
+fold51-popcnt-memory-law : Bool
+fold51-popcnt-memory-law =
+  typed-popcnt-memory True RAX fold51-home
+    | Right code = byte-vector=? code [243,72,15,184,69,224]
+    | Left _ = False
+
+fold51-popcnt-low-memory-law : Bool
+fold51-popcnt-low-memory-law =
+  typed-popcnt-memory False R9 (BaseIndexAddress R12 R13 ScaleTwo (pos 0))
+    | Right code = byte-vector=? code [243,71,15,184,12,108]
+    | Left _ = False
+
+fold51-popcnt-direct-lower-law : Bool
+fold51-popcnt-direct-lower-law =
+  scalar-lower-expression [] (scalar-home-plan [ScalarI64] [ScalarI64]) ScalarI64
+    (ScalarWordUnary WordPopcount64 (FPParameter 0))
+      | Right [ScalarPopcountHome True (BaseAddress RBP (negsuc 7))] = True
+      | _ = False
+
+fold51-popcnt-home-fallback-law : Bool
+fold51-popcnt-home-fallback-law =
+  scalar-encode-popcount-home False True fold51-home
+    | Right code = byte-vector=? code ([72,139,69,224] ++ typed-word-swar-popcount)
+    | Left _ = False

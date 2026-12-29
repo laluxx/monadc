@@ -305,6 +305,12 @@ names-of-constructors (first ∷ rest) =
 | a constructor apart from a pattern variable.
 check-data-list : List TextData → Either TextFrontendError ()
 check-data-list [] = Right ()
+| Aggregate layouts must already have been expanded into tag declarations.
+check-data-list (Variants name _ _ ∷ _) = Left (UnsupportedRuntimeType name)
+check-data-list (Wrapper name con field span ∷ rest) =
+  if primStringEquality field "Signed64" or primStringEquality field "Boolean64"
+  then check-data-list (Data name [con] span ∷ rest)
+  else Left (UnsupportedRuntimeType field)
 check-data-list (Data name [] _ ∷ _) = Left (UnsupportedRuntimeType name)
 check-data-list (Data name constructors _ ∷ rest) =
   bad-capital-name (name ∷ constructors)

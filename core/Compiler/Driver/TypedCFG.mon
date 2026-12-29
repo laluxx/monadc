@@ -76,12 +76,35 @@ compile-cfg-objects feature sources =
     | Left err = Left (CFGCompileAdmission err)
     | Right checked = cfg-compile-many feature (cfg-signatures sources) checked
 
+| Keep module admission and lowering together. Only the linker consumes
+| these intermediate objects, validating their bytes before placement.
+cfg-link-inputs : FPFeature → List TypedCFGFunction → Either CFGCompileError (List StaticInput)
+cfg-link-inputs feature sources =
+  cfg-check-module feature sources
+    | Left err = Left (CFGCompileAdmission err)
+    | Right checked = cfg-emit-inputs feature (cfg-signatures sources) checked
+
+cfg-emit-inputs : FPFeature → List ScalarSignature → List CheckedCFGFunction →
+                  Either CFGCompileError (List StaticInput)
+cfg-emit-inputs _ _ [] = Right []
+cfg-emit-inputs feature signatures (checked ∷ rest) =
+  let source = cfg-checked-source checked in
+  typed-emit-checked feature signatures checked
+    | Left err = Left (cfg-object-error (cfg-owner source) err)
+    | Right emission =
+        typed-link-input (cfg-owner source) (length (cfg-params source)) emission
+          | Left err = Left (cfg-object-error (cfg-owner source) err)
+          | Right input =
+              cfg-emit-inputs feature signatures rest
+                | Left err = Left err
+                | Right inputs = Right (input ∷ inputs)
+
 compile-cfg-executable : FPFeature → String → List TypedCFGFunction → Either CFGCompileError StaticExecutable
 compile-cfg-executable feature entry sources =
   scalar-check-entry entry (cfg-signatures sources)
     | Left err = Left (CFGCompileEntry err)
     | Right _ =
-        compile-cfg-objects feature sources
+        cfg-link-inputs feature sources
           | Left err = Left err
           | Right objects =
               link-static-executable entry objects
@@ -93,7 +116,7 @@ verify-cfg-executable feature entry sources bytes =
   scalar-check-entry entry (cfg-signatures sources)
     | Left err = Left (CFGCompileEntry err)
     | Right _ =
-        compile-cfg-objects feature sources
+        cfg-link-inputs feature sources
           | Left err = Left err
           | Right objects =
               verify-static-executable entry objects bytes

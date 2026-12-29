@@ -1,0 +1,262 @@
+;;; Cycle 56 native obligations. Path inventory is not native execution.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.TypedCFG
+import Compiler.IR.Vector128
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.VariadicABI
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Driver.Symbols
+
+module Compiler.Test.X64.VariadicABI where
+
+va56-contract : ScalarSignature
+va56-contract = ScalarVariadicContract "receiver56" [ScalarI64] ScalarI64
+
+va56-context : ScalarContext
+va56-context = ScalarTypes [ScalarI64,ScalarF32,ScalarF32,ScalarPtr] []
+
+va56-call : ScalarExpression
+va56-call = ScalarVariadicCall "receiver56" Nothing [ScalarI64] [ScalarF32] [FPParameter 0,FPParameter 1]
+
+va56-call-check-law : Bool
+va56-call-check-law =
+  scalar-infer [va56-contract] va56-context va56-call
+    | Right ScalarI64 = True
+    | _ = False
+
+va56-rejected? : ScalarExpression → Bool
+va56-rejected? expr =
+  scalar-infer [va56-contract] va56-context expr
+    | Left _ = True
+    | Right _ = False
+
+va56-fixed-on-var-law : Bool
+va56-fixed-on-var-law = va56-rejected? (ScalarCall "receiver56" [FPParameter 0])
+
+va56-tail-type-law : Bool
+va56-tail-type-law =
+  va56-rejected? (ScalarVariadicCall "receiver56" Nothing [ScalarI64] [ScalarF64] [FPParameter 0,FPParameter 1])
+
+va56-indirect-target-law : Bool
+va56-indirect-target-law =
+  va56-rejected? (ScalarVariadicCall "receiver56" (Just (FPParameter 0)) [ScalarI64] [] [FPParameter 0])
+
+va56-vector-tail-law : Bool
+va56-vector-tail-law =
+  va56-rejected? (ScalarVariadicCall "receiver56" Nothing [ScalarI64] [ScalarVector128 F64x2] [FPParameter 0,FPParameter 1])
+
+va56-read-promoted-law : Bool
+va56-read-promoted-law =
+  va56-rejected? (ScalarVAArg ScalarF32 (FPParameter 3)) and
+  va56-rejected? (ScalarVAArg ScalarI64 (FPParameter 0))
+
+va56-layout-empty-law : Bool
+va56-layout-empty-law =
+  variadic-layout []
+    | VariadicOffsets 0 48 0 = True
+    | _ = False
+
+va56-layout-overflow-law : Bool
+va56-layout-overflow-law =
+  variadic-layout [ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,
+    ScalarF32,ScalarF64,ScalarF32,ScalarF64,ScalarF32,ScalarF64,ScalarF32,ScalarF64,ScalarF32]
+    | VariadicOffsets 48 176 2 = True
+    | _ = False
+
+va56-promotion-law : Bool
+va56-promotion-law =
+  scalar-type-list=? (scalar-vararg-promotions [ScalarF32,ScalarPtr,ScalarF64,ScalarI64])
+    [ScalarF64,ScalarPtr,ScalarF64,ScalarI64]
+
+va56-home-a : EffectiveAddress
+va56-home-a = BaseAddress RBP (negsuc 7)
+
+va56-home-b : EffectiveAddress
+va56-home-b = BaseAddress RBP (negsuc 15)
+
+va56-home-c : EffectiveAddress
+va56-home-c = BaseAddress RBP (negsuc 23)
+
+va56-direct-machine : ScalarMachine
+va56-direct-machine = ScalarVariadicInvoke "receiver56" Nothing [ScalarI64] [ScalarF32] [va56-home-a,va56-home-b]
+
+va56-promoted-encoding-law : Bool
+va56-promoted-encoding-law =
+  scalar-encode-machine va56-direct-machine
+    | Right bytes = byte-vector=? bytes [72,139,125,248,243,15,90,69,240,176,1,232,0,0,0,0]
+    | _ = False
+
+va56-named-f32-encoding-law : Bool
+va56-named-f32-encoding-law =
+  encode-variadic-call Nothing [ScalarF32] [] [va56-home-a]
+    | Right bytes = byte-vector=? bytes [243,15,16,69,248,176,1,232,0,0,0,0]
+    | _ = False
+
+va56-al-zero-law : Bool
+va56-al-zero-law =
+  encode-variadic-call Nothing [] [] []
+    | Right bytes = byte-vector=? bytes [176,0,232,0,0,0,0]
+    | _ = False
+
+va56-relocation-law : Bool
+va56-relocation-law =
+  scalar-machine-reference 100 va56-direct-machine
+    | [ReferenceAt 112 name PLTRelative32 (negsuc 3)] = primStringEquality name "receiver56"
+    | _ = False
+
+va56-indirect-no-relocation-law : Bool
+va56-indirect-no-relocation-law =
+  scalar-machine-reference 0 (ScalarVariadicInvoke "receiver56" (Just va56-home-c) [] [] [])
+    | [] = True
+    | _ = False
+
+va56-gp-cursor-encoding-law : Bool
+va56-gp-cursor-encoding-law =
+  byte-vector=? variadic-word-arg
+    [139,8,129,249,48,0,0,0,115,13,72,139,80,16,72,1,202,131,193,8,137,8,
+     235,12,72,139,80,8,72,141,74,8,72,137,72,8,72,139,2]
+
+va56-fp-cursor-encoding-law : Bool
+va56-fp-cursor-encoding-law =
+  byte-vector=? variadic-double-arg
+    [139,72,4,129,249,176,0,0,0,115,14,72,139,80,16,72,1,202,131,193,16,137,72,4,
+     235,12,72,139,80,8,72,141,74,8,72,137,72,8,242,15,16,2]
+
+va56-reader : ScalarFunction
+va56-reader = ScalarVariadicDefinition "receiver56" [ScalarI64]
+  [ScalarVAStart [ScalarI64],ScalarVAArg ScalarF64 (FPLocal 0),ScalarVAArg ScalarI64 (FPLocal 0)]
+  ScalarI64 (FPLocal 2)
+
+va56-main : ScalarFunction
+va56-main = ScalarDefinition "main" []
+  [ScalarBits ScalarI64 0,ScalarBits ScalarF32 1065353216,ScalarBits ScalarI64 73,
+   ScalarVariadicCall "receiver56" Nothing [ScalarI64] [ScalarF32,ScalarI64] [FPLocal 0,FPLocal 1,FPLocal 2]]
+   ScalarI64 (FPLocal 3)
+
+va56-start-scope-law : Bool
+va56-start-scope-law =
+  scalar-check-function [] (ScalarDefinition "fixed" [] [ScalarVAStart []] ScalarPtr (FPLocal 0))
+    | Left _ = True
+    | Right _ = False
+
+va56-start-witness-law : Bool
+va56-start-witness-law =
+  scalar-check-function [] (ScalarVariadicDefinition "wrong" [ScalarI64] [ScalarVAStart []] ScalarPtr (FPLocal 0))
+    | Left _ = True
+    | Right _ = False
+
+va56-reader-audit? : List ScalarMachine → Bool
+va56-reader-audit? machine =
+  audit-scalar-machine [va56-contract] va56-reader machine
+    | Right _ = True
+    | Left _ = False
+
+va56-drop-save : List ScalarMachine → List ScalarMachine
+va56-drop-save (ScalarEnterFrame bytes ∷ ScalarVASave _ ∷ rest) = ScalarEnterFrame bytes ∷ rest
+va56-drop-save machine = machine
+
+va56-replace-start : List ScalarMachine → List ScalarMachine
+va56-replace-start [] = []
+va56-replace-start (ScalarVAInit frame _ ∷ rest) = ScalarVAInit frame [] ∷ rest
+va56-replace-start (head ∷ rest) = head ∷ va56-replace-start rest
+
+va56-reader-audit-law : Bool
+va56-reader-audit-law =
+  scalar-check-function [va56-contract] va56-reader
+    | Left _ = False
+    | Right checked =
+        scalar-lower-function [va56-contract] checked
+          | Left _ = False
+          | Right machine = va56-reader-audit? machine and
+              not (va56-reader-audit? (va56-drop-save machine)) and
+              not (va56-reader-audit? (va56-replace-start machine))
+
+va56-caller : ScalarFunction
+va56-caller = ScalarDefinition "caller56" [ScalarI64,ScalarF32,ScalarF32,ScalarPtr] [va56-call] ScalarI64 (FPLocal 0)
+
+va56-replace-call : List ScalarMachine → List ScalarMachine
+va56-replace-call [] = []
+va56-replace-call (ScalarVariadicInvoke name target named tail _ ∷ rest) =
+  ScalarVariadicInvoke name target named tail [va56-home-a,va56-home-c] ∷ rest
+va56-replace-call (head ∷ rest) = head ∷ va56-replace-call rest
+
+va56-caller-audit? : List ScalarMachine → Bool
+va56-caller-audit? machine =
+  audit-scalar-machine [va56-contract] va56-caller machine
+    | Right _ = True
+    | Left _ = False
+
+va56-exact-origin-law : Bool
+va56-exact-origin-law =
+  scalar-check-function [va56-contract] va56-caller
+    | Left _ = False
+    | Right checked =
+        scalar-lower-function [va56-contract] checked
+          | Left _ = False
+          | Right machine = va56-caller-audit? machine and
+              not (va56-caller-audit? (va56-replace-call machine))
+
+va56-scalar-image-law : Bool
+va56-scalar-image-law =
+  compile-scalar-executable LegacySSE2 "main" [va56-main,va56-reader]
+    | Right _ = True
+    | Left _ = False
+
+va56-cfg-image-law : Bool
+va56-cfg-image-law =
+  compile-cfg-executable LegacySSE2 "main" [cfg-from-scalar va56-main,cfg-from-scalar va56-reader]
+    | Right _ = True
+    | Left _ = False
+
+va56-extern-object-law : Bool
+va56-extern-object-law =
+  compile-declared-scalar-objects LegacySSE2 [va56-contract] [va56-main]
+    | Right [object] =
+        static-input-references object
+          | [ReferenceAt _ name PLTRelative32 (negsuc 3)] = primStringEquality name "receiver56"
+          | _ = False
+    | _ = False
+
+| Arguments inside an opaque variadic envelope must remain in their
+| canonical homes even though the generic rewrite cannot see its loads.
+va56-allocation-barrier-law : Bool
+va56-allocation-barrier-law =
+  vector-access va56-direct-machine
+    | [VectorOpaque 7,VectorOpaque 15,VectorBarrier] = True
+    | _ = False
+
+va56-var-on-fixed-law : Bool
+va56-var-on-fixed-law =
+  scalar-infer [ScalarContract "receiver56" [ScalarI64] ScalarI64] va56-context va56-call
+    | Left _ = True
+    | Right _ = False
+
+va56-indirect-effect-law : Bool
+va56-indirect-effect-law =
+  not (external-effects=?
+    [ExternalVariadicEffect "receiver56" Nothing [ScalarI64] [ScalarF32] [va56-home-a,va56-home-b]]
+    [ExternalVariadicEffect "receiver56" (Just va56-home-c) [ScalarI64] [ScalarF32] [va56-home-a,va56-home-b]])

@@ -1,0 +1,368 @@
+;;; Cycle 59 native obligations: raw storage, BSS object and ELF mapping.
+;;; The separately executed Python/C oracle cannot discharge these laws.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.IR.Operation
+import Compiler.IR.PointerMemory
+import Compiler.IR.Vector128
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Executable
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Driver.Globals
+import Compiler.Driver.Symbols
+
+module Compiler.Test.X64.GlobalStorage where
+
+storage59-bss : GlobalDefinition
+storage59-bss = GlobalStorage "bss59" 8193 4096 True GlobalZeroFill
+
+storage59-typed : GlobalDefinition
+storage59-typed = GlobalObject "typed59" ScalarI64 True GlobalZeroFill
+
+storage59-blob : GlobalDefinition
+storage59-blob = GlobalStorage "blob59" 24 64 False
+  (GlobalByteImage ([1,2,3,4,5,6,7,8] ++ zero-bytes 16)
+    [GlobalDataField 8 "bss59" 8192,GlobalFunctionField 16 "callee59"])
+
+storage59-alias : GlobalDefinition
+storage59-alias = GlobalObject "alias59" ScalarPtr False (GlobalDataPointer "bss59" 8192)
+
+storage59-signatures : List ScalarSignature
+storage59-signatures =
+  ScalarContract "callee59" [ScalarI64] ScalarI64 ∷
+    global-signatures [storage59-bss,storage59-typed,storage59-blob,storage59-alias]
+
+storage59-context : ScalarContext
+storage59-context = ScalarTypes [ScalarPtr,ScalarI64] []
+
+storage59-extent-law : Bool
+storage59-extent-law =
+  nat-equal? (global-size storage59-bss) 8193 and
+    nat-equal? (global-alignment storage59-bss) 4096 and
+    nat-equal? (scalar-data-extent (global-signature storage59-bss)) 8193
+
+storage59-address-law : Bool
+storage59-address-law =
+  scalar-infer storage59-signatures storage59-context (ScalarGlobalAddress "bss59")
+    | Right ScalarPtr = True
+    | _ = False
+
+storage59-no-scalar-load-law : Bool
+storage59-no-scalar-load-law =
+  scalar-infer storage59-signatures storage59-context (ScalarGlobalLoad "bss59" ScalarPtr)
+    | Left (ScalarAddressOnlyGlobal _) = True
+    | _ = False
+
+storage59-no-scalar-store-law : Bool
+storage59-no-scalar-store-law =
+  scalar-infer storage59-signatures storage59-context (ScalarGlobalStore "bss59" ScalarI64 (FPParameter 1))
+    | Left (ScalarAddressOnlyGlobal _) = True
+    | _ = False
+
+storage59-no-function-law : Bool
+storage59-no-function-law =
+  scalar-find-signature "bss59" storage59-signatures
+    | Nothing = True
+    | _ = False
+
+storage59-typed-zero-law : Bool
+storage59-typed-zero-law =
+  scalar-infer storage59-signatures storage59-context (ScalarGlobalLoad "typed59" ScalarI64)
+    | Right ScalarI64 = True
+    | _ = False
+
+storage59-initializer-law : Bool
+storage59-initializer-law =
+  global-check-initializers storage59-signatures [storage59-bss,storage59-typed,storage59-blob,storage59-alias]
+    | Right _ = True
+    | _ = False
+
+storage59-never-materialize-law : Bool
+storage59-never-materialize-law =
+  global-initial-bytes (GlobalStorage "max59" 16777216 4096 True GlobalZeroFill)
+    | Right [] = True
+    | _ = False
+
+storage59-invalid-size-law : Bool
+storage59-invalid-size-law =
+  not (scalar-storage-shape? 0 1) and not (scalar-storage-shape? 16777217 1)
+
+storage59-invalid-alignment-law : Bool
+storage59-invalid-alignment-law =
+  not (scalar-storage-shape? 8 3) and not (scalar-storage-shape? 8 8192)
+
+storage59-invalid-declaration-law : Bool
+storage59-invalid-declaration-law =
+  symbol-check-contract LegacySSE2 (ScalarStorageContract "bad59" 16 3 True)
+    | Left (SymbolStorageRejected _) = True
+    | _ = False
+
+storage59-readonly-nobits-law : Bool
+storage59-readonly-nobits-law =
+  global-check-initializer storage59-signatures (GlobalStorage "bad59" 4 4 False GlobalZeroFill)
+    | Left (GlobalBadStorageInitializer _) = True
+    | _ = False
+
+storage59-typed-readonly-nobits-law : Bool
+storage59-typed-readonly-nobits-law =
+  global-check-initializer storage59-signatures (GlobalObject "bad59" ScalarI64 False GlobalZeroFill)
+    | Left (GlobalBadStorageInitializer _) = True
+    | _ = False
+
+storage59-extent-reject-law : Bool
+storage59-extent-reject-law =
+  global-check-initializer storage59-signatures (GlobalStorage "bad59" 8 8 True (GlobalByteImage [1] []))
+    | Left (GlobalBadStorageInitializer _) = True
+    | _ = False
+
+storage59-bad-addend-law : Bool
+storage59-bad-addend-law =
+  global-check-initializer storage59-signatures
+    (GlobalObject "bad59" ScalarPtr False (GlobalDataPointer "bss59" 8193))
+    | Left (GlobalOffsetOutOfRange _ _) = True
+    | _ = False
+
+storage59-overlap-law : Bool
+storage59-overlap-law =
+  global-check-initializer storage59-signatures
+    (GlobalStorage "bad59" 16 8 True (GlobalByteImage (zero-bytes 16)
+      [GlobalDataField 0 "bss59" 0,GlobalFunctionField 0 "callee59"]))
+    | Left (GlobalInvalidPointerField _ _) = True
+    | _ = False
+
+storage59-dirty-field-law : Bool
+storage59-dirty-field-law =
+  global-check-initializer storage59-signatures
+    (GlobalStorage "bad59" 8 8 True (GlobalByteImage (1 ∷ zero-bytes 7) [GlobalDataField 0 "bss59" 0]))
+    | Left (GlobalInvalidPointerField _ _) = True
+    | _ = False
+
+storage59-misaligned-field-law : Bool
+storage59-misaligned-field-law =
+  global-check-initializer storage59-signatures
+    (GlobalStorage "bad59" 9 8 True (GlobalByteImage (zero-bytes 9) [GlobalDataField 1 "bss59" 0]))
+    | Left (GlobalInvalidPointerField _ _) = True
+    | _ = False
+
+storage59-bad-pointer-role-law : Bool
+storage59-bad-pointer-role-law =
+  global-check-initializer storage59-signatures
+    (GlobalStorage "bad59" 8 8 True (GlobalByteImage (zero-bytes 8) [GlobalFunctionField 0 "bss59"]))
+    | Left (GlobalMissingFunction _ _) = True
+    | _ = False
+
+storage59-size-independent-law : Bool
+storage59-size-independent-law =
+  write-zero-data-object "large59" 4096 16777216
+    | Left _ = False
+    | Right object =
+        nat-equal? (data-object-size object) 16777216 and
+          nat-equal? (length (data-object-content object)) 0 and
+          nat-less? (length (data-object-file object)) 8192
+
+storage59-nobits-section-law : Bool
+storage59-nobits-section-law =
+  write-zero-data-object "zero59" 4096 8193
+    | Left _ = False
+    | Right object =
+        let file = data-object-file object in
+        elf-section-header-offset file
+          | Nothing = False
+          | Just at =
+              field-is (nat-add at 68) 4 8 file and field-is (nat-add at 72) 8 3 file and
+                field-is (nat-add at 88) 8 4096 file and field-is (nat-add at 96) 8 8193 file and
+                field-is (nat-add at 112) 8 4096 file and field-is (nat-add at 160) 8 0 file
+
+storage59-nobits-readback-law : Bool
+storage59-nobits-readback-law =
+  write-zero-data-object "zero59" 4096 8193
+    | Left _ = False
+    | Right object =
+        readback-data-object object
+          | Right (DataZeroRelocatable "zero59" 4096 8193 _) = True
+          | _ = False
+
+storage59-nobits-tamper-law : Bool
+storage59-nobits-tamper-law =
+  write-zero-data-object "zero59" 4096 8193
+    | Right (DataZeroRelocatable name alignment size file) =
+        patch-range 64 [1] file
+          | Left _ = False
+          | Right changed =
+              readback-data-object (DataZeroRelocatable name alignment size changed)
+                | Left _ = True
+                | _ = False
+    | _ = False
+
+storage59-nobits-symbol-tamper-law : Bool
+storage59-nobits-symbol-tamper-law =
+  write-zero-data-object "zero59" 4096 8193
+    | Right (DataZeroRelocatable name alignment size file) =
+        patch-range 4160 (constant-u64 8192) file
+          | Left _ = False
+          | Right changed =
+              readback-data-object (DataZeroRelocatable name alignment size changed)
+                | Left _ = True
+                | _ = False
+    | _ = False
+
+storage59-aligned-init-law : Bool
+storage59-aligned-init-law =
+  write-data-object "aligned59" True 4096 [1,2,3] []
+    | Left _ = False
+    | Right object =
+        let file = data-object-file object in
+        elf-section-header-offset file
+          | Nothing = False
+          | Just at = field-is (nat-add at 88) 8 4096 file and byte-vector=? (take-octets 3 (drop-octets 4096 file)) [1,2,3]
+
+storage59-plan-law : Bool
+storage59-plan-law =
+  global-segment-memory-plan 1 1 13 8193
+    | Right plan = nat-equal? (global-rw-size plan) 13 and
+        nat-equal? (global-rw-memory-size plan) 8193 and
+        nat-equal? (global-file-size plan) (nat-add (global-rw-offset plan) 13)
+    | _ = False
+
+storage59-oversized-file-law : Bool
+storage59-oversized-file-law =
+  global-segment-memory-plan 1 1 9 8
+    | Left GlobalImageBounds = True
+    | _ = False
+
+storage59-zero-only-segment-law : Bool
+storage59-zero-only-segment-law =
+  write-global-memory-image [195] [0] [] 16777216
+    | Left _ = False
+    | Right file =
+        field-is 208 8 0 file and field-is 216 8 16777216 file and
+          readback59-zero? file
+
+readback59-zero? : ByteVector → Bool
+readback59-zero? file =
+  read-global-memory-image 1 1 0 16777216 file
+    | Right (GlobalPayload [195] [0] []) = True
+    | _ = False
+
+storage59-memory-tamper-law : Bool
+storage59-memory-tamper-law =
+  write-global-memory-image [195] [0] [1] 4097
+    | Left _ = False
+    | Right file =
+        patch-range 216 (constant-u64 1) file
+          | Left _ = False
+          | Right changed =
+              read-global-memory-image 1 1 1 4097 changed
+                | Left _ = True
+                | _ = False
+
+storage59-lane-law : Bool
+storage59-lane-law =
+  write-data-object "data59" True 1 [7] []
+    | Left _ = False
+    | Right initialized =
+        write-zero-data-object "zero59" 4096 5
+          | Left _ = False
+          | Right zero =
+              global-place-data [initialized] []
+                | Left _ = False
+                | Right lane =
+                    global-append-zero lane [zero]
+                      | Left _ = False
+                      | Right actual =
+                          global-lane-audit? True actual and
+                            nat-equal? (global-lane-memory-size actual) 4101 and
+                            byte-vector=? (global-lane-original actual) [7] and
+                            not (global-lane-audit? True
+                              (GlobalLane [GlobalDataAt initialized 0,GlobalDataAt zero 1] [7] 6))
+
+storage59-lane-file-tamper-law : Bool
+storage59-lane-file-tamper-law =
+  write-zero-data-object "zero59" 1 5
+    | Left _ = False
+    | Right zero =
+        not (global-lane-audit? True (GlobalLane [GlobalDataAt zero 0] [0] 5)) and
+          global-lane-audit? True (GlobalLane [GlobalDataAt zero 0] [] 5) and
+          not (global-lane-audit? True (GlobalLane [GlobalDataAt zero 0] [] 6))
+
+storage59-global-relocation-law : Bool
+storage59-global-relocation-law =
+  compile-global-definition storage59-signatures storage59-blob
+    | Left _ = False
+    | Right object =
+        data-object-references object
+          | [ReferenceAt 8 "bss59" Absolute64 (pos 8192),ReferenceAt 16 "callee59" Absolute64 (pos 0)] = True
+          | _ = False
+
+storage59-callee : ScalarFunction
+storage59-callee = ScalarDefinition "callee59" [ScalarI64]
+  [ScalarBits ScalarI64 17,ScalarWordBinary Add (FPParameter 0) (FPLocal 0)] ScalarI64 (FPLocal 1)
+
+storage59-entry : ScalarFunction
+storage59-entry = ScalarDefinition "main" []
+  [ScalarGlobalAddress "bss59",ScalarBits ScalarI64 8192,
+   ScalarPointerOffset PointerScale1 (pos 0) (FPLocal 0) (FPLocal 1),ScalarBits ScalarI64 73,
+   ScalarPointerStoreSmall PointerByte (FPLocal 2) (FPLocal 3),
+   ScalarGlobalLoad "alias59" ScalarPtr,ScalarPointerLoadSmall PointerByte PointerZeroExtend (FPLocal 5)]
+  ScalarI64 (FPLocal 6)
+
+storage59-global-list : List GlobalDefinition
+storage59-global-list = [storage59-bss,storage59-blob,storage59-alias,storage59-typed]
+
+storage59-scalar-image-law : Bool
+storage59-scalar-image-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] storage59-global-list [storage59-entry,storage59-callee]
+    | Left _ = False
+    | Right image =
+        let plan = global-layout-segments (global-executable-layout image) in
+        nat-equal? (global-rw-size plan) 0 and nat-leq? 8201 (global-rw-memory-size plan)
+
+storage59-cfg-image-law : Bool
+storage59-cfg-image-law =
+  compile-global-cfg-executable LegacySSE2 "main" [] storage59-global-list
+    [cfg-from-scalar storage59-entry,cfg-from-scalar storage59-callee]
+    | Left _ = False
+    | Right image =
+        let plan = global-layout-segments (global-executable-layout image) in
+        nat-equal? (global-rw-size plan) 0 and nat-leq? 8201 (global-rw-memory-size plan)
+
+storage59-bss-symbol-law : Bool
+storage59-bss-symbol-law =
+  compile-global-scalar-executable LegacySSE2 "main" [] storage59-global-list [storage59-entry,storage59-callee]
+    | Left _ = False
+    | Right image =
+        let layout = global-executable-layout image in
+        global-find-symbol "bss59" layout
+          | Just (GlobalObjectAt address 8193) =
+              nat-equal? address (nat-add static-image-base (global-rw-offset (global-layout-segments layout))) and
+                storage59-bss-addend? address
+          | _ = False
+
+storage59-bss-addend? : Nat → Bool
+storage59-bss-addend? address =
+  global-absolute-addend "bss59" 8192 (GlobalObjectAt address 8193)
+    | Right last = nat-equal? last (nat-add address 8192) and
+        storage59-reject-one-past? address
+    | _ = False
+
+storage59-reject-one-past? : Nat → Bool
+storage59-reject-one-past? address =
+  global-absolute-addend "bss59" 8193 (GlobalObjectAt address 8193)
+    | Left (GlobalBadAbsoluteTarget _ _) = True
+    | _ = False

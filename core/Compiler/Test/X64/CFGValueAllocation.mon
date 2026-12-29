@@ -1,0 +1,199 @@
+;;; Cycle 65 -- typed nominal SSA liveness and checked spill-home colors.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Operands
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.ValueLiveness
+import Compiler.Pass.TypedCFG.HomeColor
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Analysis.Dataflow.ProgramPoint
+import Compiler.Support.NatSet
+import Compiler.Test.X64.TypedCFG
+
+module Compiler.Test.X64.CFGValueAllocation where
+
+cfg65-chain : TypedCFGFunction
+cfg65-chain = CFGDefinition "main" [] []
+  [CFGBlock []
+    [CFGValue (ScalarBits ScalarI64 1),CFGValue (ScalarBits ScalarI64 2),
+     CFGValue (ScalarWordBinary Add (FPLocal 0) (FPLocal 1)),
+     CFGValue (ScalarBits ScalarI64 3),
+     CFGValue (ScalarWordBinary Add (FPLocal 2) (FPLocal 3))]
+    (CFGJump (CFGEdge 1 [FPLocal 4])),
+   CFGBlock [ScalarI64]
+    [CFGValue (ScalarBits ScalarI64 4),
+     CFGValue (ScalarWordBinary Add (FPParameter 0) (FPLocal 0))]
+    (CFGReturn (FPLocal 1))]
+  ScalarI64
+
+cfg65-chain-check : Either CFGCheckError CheckedCFGFunction
+cfg65-chain-check = cfg-check-function LegacySSE2 [cfg-signature cfg65-chain] cfg65-chain
+
+cfg65-color-law : Bool
+cfg65-color-law =
+  cfg65-chain-check
+    | Left _ = False
+    | Right checked =
+        cfg-frame-placements (cfg-build-frame checked)
+          | [CFGColoredBlock [] [0,1,2,0,1] 3 [] _,
+             CFGColoredBlock [0] [1,2] 3 _ _] = True
+          | _ = False
+
+cfg65-frame-law : Bool
+cfg65-frame-law =
+  cfg65-chain-check
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame checked in
+        cfg-audit-frame? checked frame and nat-equal? (cfg-frame-bytes frame) 32 and
+        nat-equal? (cfg-frame-bytes (cfg-build-frame-prefix checked)) 48
+
+cfg65-mixed : TypedCFGFunction
+cfg65-mixed = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 9),CFGValue (ScalarBits ScalarF32 0)]
+    (CFGJump (CFGEdge 1 [])),
+   CFGBlock [] [CFGValue (ScalarBits ScalarF32 0),CFGValue (ScalarBits ScalarI64 29)]
+    (CFGReturn (FPLocal 1))]
+  ScalarI64
+
+cfg65-mixed-law : Bool
+cfg65-mixed-law =
+  cfg-check-function LegacySSE2 [cfg-signature cfg65-mixed] cfg65-mixed
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame checked in
+        cfg-frame-placements frame
+          | [CFGColoredBlock [] [0,1] _ [] _,CFGColoredBlock [] [1,0] _ [] _] =
+              cfg-audit-frame? checked frame and nat-equal? (length (cfg-frame-homes frame)) 2
+          | _ = False
+
+cfg65-global : TypedCFGFunction
+cfg65-global = CFGDefinition "global_value" [ScalarI64] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 3)] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarI64] [CFGValue (ScalarWordBinary Add (FPParameter 0) (FPParameter 1))]
+    (CFGReturn (FPLocal 0))]
+  ScalarI64
+
+cfg65-global-check : Either CFGCheckError CheckedCFGFunction
+cfg65-global-check = cfg-check-function LegacySSE2 [cfg-signature cfg65-global] cfg65-global
+
+cfg65-set? : Maybe (List Nat) → List Nat → Bool
+cfg65-set? Nothing _ = False
+cfg65-set? (Just actual) expected = set=? actual expected
+
+cfg65-edge-liveness-law : Bool
+cfg65-edge-liveness-law =
+  cfg65-global-check
+    | Left _ = False
+    | Right checked =
+        cfg-value-liveness (cfg-value-inventory checked)
+          | Nothing = False
+          | Just live =
+              cfg65-set? (verified-in 0 live) [0] and
+              cfg65-set? (verified-out 0 live) [0,1] and
+              cfg65-set? (verified-in 1 live) [0] and
+              cfg65-set? (verified-out 1 live) []
+
+cfg65-point-law : Bool
+cfg65-point-law =
+  cfg65-global-check
+    | Left _ = False
+    | Right checked =
+        cfg-value-points (cfg-value-inventory checked)
+          | Nothing = False
+          | Just points =
+              verified-point 1 0 points
+                | Nothing = False
+                | Just point = set=? (point-before point) [0,2] and set=? (point-after point) [3]
+
+cfg65-edge-union-law : Bool
+cfg65-edge-union-law =
+  cfg-target-uses 1 (CFGBranch (FPParameter 0)
+    (CFGEdge 1 [FPLocal 0]) (CFGEdge 1 [FPLocal 1]))
+    | [FPLocal 0,FPLocal 1] = True
+    | _ = False
+
+cfg65-overwrite-mutant-law : Bool
+cfg65-overwrite-mutant-law =
+  cfg65-chain-check
+    | Left _ = False
+    | Right checked =
+        cfg-build-frame checked
+          | CFGFrame ps cs homes physical [CFGColoredBlock [] _ stage [] locals,last] =
+              not (cfg-audit-frame? checked (CFGFrame ps cs homes physical
+                [CFGColoredBlock [] [0,1,2,2,1] stage [] locals,last]))
+          | _ = False
+
+cfg65-read-write-mutant-law : Bool
+cfg65-read-write-mutant-law =
+  cfg65-chain-check
+    | Left _ = False
+    | Right checked =
+        cfg-build-frame checked
+          | CFGFrame ps cs homes physical [CFGColoredBlock [] _ stage [] locals,last] =
+              not (cfg-audit-frame? checked (CFGFrame ps cs homes physical
+                [CFGColoredBlock [] [0,1,0,1,2] stage [] locals,last]))
+          | _ = False
+
+cfg65-stage-mutant-law : Bool
+cfg65-stage-mutant-law =
+  cfg65-chain-check
+    | Left _ = False
+    | Right checked =
+        cfg-build-frame checked
+          | CFGFrame ps cs homes physical [first,CFGColoredBlock pm lm _ params locals] =
+              not (cfg-audit-frame? checked (CFGFrame ps cs homes physical
+                [first,CFGColoredBlock pm lm 1 params locals]))
+          | _ = False
+
+cfg65-indexed-law : Bool
+cfg65-indexed-law =
+  let plan = ScalarIndexedHomes 3 8 7 1 [4,2,6,4] in
+  nat-equal? (scalar-plan-ordinal plan 0) 0 and
+  nat-equal? (scalar-plan-ordinal plan 1) 4 and
+  nat-equal? (scalar-plan-ordinal plan 3) 6 and
+  nat-equal? (scalar-plan-ordinal plan 4) 4 and
+  nat-equal? (scalar-plan-ordinal plan 5) 7
+
+cfg65-operand-law : Bool
+cfg65-operand-law =
+  scalar-expression-operands (ScalarIndirectCall "f" (FPLocal 0) [FPParameter 0,FPLocal 1])
+    | [FPLocal 0,FPParameter 0,FPLocal 1] = True
+    | _ = False
+
+cfg65-call-live-law : Bool
+cfg65-call-live-law =
+  let leaf = cfg-from-scalar (ScalarDefinition "leaf" [ScalarI64] [] ScalarI64 (FPParameter 0)) in
+  let caller = CFGDefinition "caller" [ScalarI64] []
+    [CFGBlock [] [CFGValue (ScalarCopy (FPParameter 0)),
+      CFGValue (ScalarCall "leaf" [FPParameter 0]),
+      CFGValue (ScalarWordBinary Add (FPLocal 0) (FPLocal 1))] (CFGReturn (FPLocal 2))] ScalarI64 in
+  cfg-check-function LegacySSE2 [cfg-signature caller,cfg-signature leaf] caller
+    | Left _ = False
+    | Right checked =
+        cfg-value-points (cfg-value-inventory checked)
+          | Nothing = False
+          | Just points =
+              verified-point 0 1 points
+                | Nothing = False
+                | Just point = set=? (point-live-across point) [1]
+
+cfg65-image-law : Bool
+cfg65-image-law = cfg47-image? LegacySSE2 [cfg65-chain]
+
+cfg65-swap-image-law : Bool
+cfg65-swap-image-law = cfg47-image? LegacySSE2 [cfg47-swap]

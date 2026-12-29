@@ -11,6 +11,14 @@ static void live_evaluator_test_sigint_handler(int signal_number) {
 }
 #endif
 
+/* A Lisp variable may come to hold any type, so its cell is a boxed value even
+ * if the first one is an integer. */
+static int64_t cell_integer(const void *address) {
+  RuntimeValue *const *cell = address;
+  assert(*cell && (*cell)->type == RT_INT);
+  return (*cell)->data.int_val;
+}
+
 int main(void) {
 #ifndef _WIN32
   struct sigaction host_sigint = {0};
@@ -42,8 +50,8 @@ int main(void) {
       evaluator, "documented", &documented_address, &documented_size,
       &documented_kind));
   assert(documented_address && documented_size >= sizeof(int64_t));
-  assert(documented_kind == MONAD_LIVE_SCALAR_SIGNED);
-  assert(*(const int64_t *)documented_address == 42);
+  assert(documented_kind == MONAD_LIVE_SCALAR_BOXED);
+  assert(cell_integer(documented_address) == 42);
 
   MonadControlBinding *records = calloc(2048, sizeof(*records));
   assert(records);
@@ -168,15 +176,15 @@ int main(void) {
   rt_value_free(updated);
   assert(monad_live_evaluator_run_quiet(evaluator,
                                         "(if (= current-match 77) 1 0)"));
-  assert(*(const int64_t *)documented_address == 42);
+  assert(cell_integer(documented_address) == 42);
   RuntimeValue *documented_replacement = rt_value_int(99);
   assert(monad_live_evaluator_binding_set(evaluator, "documented",
                                           documented_replacement));
-  assert(*(const int64_t *)documented_address == 99);
+  assert(cell_integer(documented_address) == 99);
   assert(
       monad_live_evaluator_run_quiet(evaluator, "(if (= documented 99) 1 0)"));
   assert(monad_live_evaluator_run_quiet(evaluator, "(set! documented 55)"));
-  assert(*(const int64_t *)documented_address == 55);
+  assert(cell_integer(documented_address) == 55);
 
   /* Loading a saved image redefines existing values.  Reuse their raw
    * storage/getter so previously compiled readers observe the new value
@@ -193,7 +201,7 @@ int main(void) {
   assert(redefined_address == documented_address);
   assert(redefined_size == documented_size);
   assert(redefined_kind == documented_kind);
-  assert(*(const int64_t *)documented_address == 88);
+  assert(cell_integer(documented_address) == 88);
   assert(monad_live_evaluator_run_quiet(
       evaluator, "(define redefined-reader-value (read-documented))"));
   RuntimeValue *redefined = NULL;

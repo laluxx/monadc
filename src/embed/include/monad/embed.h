@@ -339,6 +339,10 @@ MONAD_API monad_status_t monad_object_space_destroy(monad_object_space_t *space,
 MONAD_API monad_value_kind_t monad_value_kind(const monad_value_t *value);
 MONAD_API void monad_value_retain(monad_value_t *value);
 MONAD_API void monad_value_release(monad_value_t *value);
+/* Have HOOK called with the bytes of each heap value that is made, as for a
+ * profiler; NULL ends that. It is not to make values itself. */
+typedef void (*monad_allocation_hook_t)(size_t bytes);
+MONAD_API void monad_value_set_allocation_hook(monad_allocation_hook_t hook);
 MONAD_API monad_value_t *monad_value_nil(monad_object_space_t *space);
 MONAD_API monad_value_t *monad_value_bool(monad_object_space_t *space,
                                           int truth);
@@ -351,6 +355,8 @@ MONAD_API monad_status_t monad_value_make_f64(monad_object_space_t *space,
                                               double number,
                                               monad_value_t **value,
                                               monad_error_t *error);
+/* Called, if set, before the bytes of a string are freed. */
+extern MONAD_API void (*monad_string_released)(const char *bytes);
 MONAD_API monad_status_t monad_value_make_string(monad_object_space_t *space,
                                                  const char *bytes,
                                                  size_t byte_count,
@@ -382,6 +388,11 @@ MONAD_API monad_status_t monad_value_procedure_info(const monad_value_t *value,
                                                     size_t *minimum_arity,
                                                     size_t *maximum_arity,
                                                     monad_error_t *error);
+/* The native function a procedure calls and the context it passes, which
+ * together say whether two procedure values stand for the same function. */
+MONAD_API monad_status_t monad_value_procedure_target(
+    const monad_value_t *value, monad_dynamic_native_fn *function,
+    void **context, monad_error_t *error);
 
 MONAD_API monad_status_t monad_value_as_i64(const monad_value_t *value,
                                             int64_t *number,

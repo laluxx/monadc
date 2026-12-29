@@ -28,6 +28,7 @@
 
 ;;; Code:
 
+import Compiler.Reader.Kind
 import Builtin.Nat
 import Data.Nat
 import Builtin.Bool
@@ -41,19 +42,6 @@ module Compiler.Reader.Scan where
 
 ;;; I. Lexemes
 
-data LexemeKind :: Set
-  Blank : LexemeKind
-  Newline : LexemeKind
-  Comment : LexemeKind
-  Header : LexemeKind
-  Opening : LexemeKind
-  Closing : LexemeKind
-  Mark : LexemeKind
-  Name : LexemeKind
-  Text : LexemeKind
-  Character : LexemeKind
-  Broken : LexemeKind
-
 | A kind and the exact characters it covers.
 data Lexeme :: Set
   Lex : LexemeKind → String → Lexeme
@@ -63,14 +51,6 @@ lexeme-kind (Lex kind _) = kind
 
 lexeme-text : Lexeme → String
 lexeme-text (Lex _ text) = text
-
-| Trivia separates lexemes without being part of the program.
-trivia-kind? : LexemeKind → Bool
-trivia-kind? Blank = True
-trivia-kind? Newline = True
-trivia-kind? Comment = True
-trivia-kind? Header = True
-trivia-kind? _ = False
 
 render : List Lexeme → List Char
 render lexemes = render-onto (reverse-bootstrap-list lexemes) []

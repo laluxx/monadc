@@ -1,0 +1,170 @@
+;;; Cycle 53 independent raw external-effect authorization canaries.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.PointerMemory
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Vector256
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.PointerMemory
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Audit
+
+module Compiler.Test.X64.ExternalEffects where
+
+external53-a : EffectiveAddress
+external53-a = BaseAddress RBP (negsuc 7)
+
+external53-b : EffectiveAddress
+external53-b = BaseAddress RBP (negsuc 15)
+
+external53-c : EffectiveAddress
+external53-c = BaseAddress RBP (negsuc 23)
+
+external53-read : ExternalEffect
+external53-read = ExternalMemoryEffect (PointerRead ScalarI64 external53-a)
+
+external53-write : ExternalEffect
+external53-write = ExternalMemoryEffect (PointerWrite ScalarI64 external53-a external53-b)
+
+external53-call : ExternalEffect
+external53-call = ExternalCallEffect "callee"
+
+external53-order-law : Bool
+external53-order-law =
+  external-effects=? [external53-read,external53-call,external53-write]
+    [external53-read,external53-call,external53-write] and
+  not (external-effects=? [external53-read,external53-call,external53-write]
+    [external53-read,external53-write,external53-call])
+
+external53-duplicate-law : Bool
+external53-duplicate-law =
+  not (external-effects=? [external53-read] [external53-read,external53-read])
+
+external53-omission-law : Bool
+external53-omission-law =
+  not (external-effects=? [external53-read,external53-write] [external53-write])
+
+external53-other-home-law : Bool
+external53-other-home-law =
+  not (external-pointer=? (PointerRead ScalarI64 external53-a) (PointerRead ScalarI64 external53-b))
+
+external53-other-representation-law : Bool
+external53-other-representation-law =
+  not (external-pointer=? (PointerRead ScalarI64 external53-a) (PointerRead ScalarPtr external53-a))
+
+external53-other-policy-law : Bool
+external53-other-policy-law =
+  not (external-pointer=? (PointerGatherQWords GatherAuto external53-a external53-b)
+    (PointerGatherQWords GatherScalarized external53-a external53-b))
+
+external53-other-extension-law : Bool
+external53-other-extension-law =
+  not (external-pointer=? (PointerReadSmall PointerByte PointerZeroExtend external53-a)
+    (PointerReadSmall PointerByte PointerSignExtend external53-a))
+
+external53-other-width-law : Bool
+external53-other-width-law =
+  not (external-pointer=? (PointerWriteSmall PointerByte external53-a external53-b)
+    (PointerWriteSmall PointerHalf external53-a external53-b))
+
+external53-other-offset-law : Bool
+external53-other-offset-law =
+  not (external-pointer=? (PointerAddressOf PointerScale8 (pos 1) external53-a external53-b)
+    (PointerAddressOf PointerScale4 (pos 1) external53-a external53-b)) and
+  not (external-pointer=? (PointerAddressOf PointerScale8 (pos 1) external53-a external53-b)
+    (PointerAddressOf PointerScale8 (negsuc 0) external53-a external53-b))
+
+external53-fn : ScalarFunction
+external53-fn = ScalarDefinition "read_pointer" [ScalarPtr]
+  [ScalarPointerLoad ScalarI64 (FPParameter 0)] ScalarI64 (FPLocal 0)
+
+external53-source-law : Bool
+external53-source-law =
+  external-effects=? (external-source-effects (scalar-home-plan [ScalarPtr] [ScalarI64])
+    (scalar-expressions external53-fn)) [external53-read]
+
+external53-actual-law : Bool
+external53-actual-law =
+  external-effects=? (external-machine-effects [ScalarEnterFrame 16,
+    ScalarExternalMemory (PointerRead ScalarI64 external53-a),ScalarWordBits 99,
+    ScalarDirectCall "callee",ScalarExternalMemory (PointerWrite ScalarI64 external53-a external53-b),
+    ScalarLeaveFrame]) [external53-read,external53-call,external53-write]
+
+external53-machine : List ScalarMachine
+external53-machine = [ScalarEnterFrame 16,ScalarStoreWord external53-a RDI,
+  ScalarExternalMemory (PointerRead ScalarI64 external53-a),ScalarStoreWord external53-b RAX,
+  ScalarLoadWord RAX external53-b,ScalarLeaveFrame]
+
+external53-machine-accepted-law : Bool
+external53-machine-accepted-law =
+  audit-scalar-machine [scalar-signature external53-fn] external53-fn external53-machine
+    | Right _ = True
+    | Left _ = False
+
+external53-duplicate-machine-law : Bool
+external53-duplicate-machine-law =
+  audit-scalar-machine [scalar-signature external53-fn] external53-fn
+    [ScalarEnterFrame 16,ScalarStoreWord external53-a RDI,
+     ScalarExternalMemory (PointerRead ScalarI64 external53-a),
+     ScalarExternalMemory (PointerRead ScalarI64 external53-a),
+     ScalarStoreWord external53-b RAX,ScalarLoadWord RAX external53-b,ScalarLeaveFrame]
+    | Left ScalarAuditExternalSchedule = True
+    | _ = False
+
+external53-injected-source : ScalarFunction
+external53-injected-source = ScalarDefinition "ptr_identity" [ScalarPtr] [] ScalarPtr (FPParameter 0)
+
+external53-injected-machine-law : Bool
+external53-injected-machine-law =
+  audit-scalar-machine [scalar-signature external53-injected-source] external53-injected-source
+    [ScalarEnterFrame 16,ScalarStoreWord external53-a RDI,
+     ScalarExternalMemory (PointerRead ScalarI64 external53-a),
+     ScalarLoadWord RAX external53-a,ScalarLeaveFrame]
+    | Left ScalarAuditExternalSchedule = True
+    | _ = False
+
+external53-other-width-machine-law : Bool
+external53-other-width-machine-law =
+  audit-scalar-machine [scalar-signature external53-fn] external53-fn
+    [ScalarEnterFrame 16,ScalarStoreWord external53-a RDI,
+     ScalarExternalMemory (PointerRead ScalarPtr external53-a),
+     ScalarStoreWord external53-b RAX,ScalarLoadWord RAX external53-b,ScalarLeaveFrame]
+    | Left ScalarAuditExternalSchedule = True
+    | _ = False
+
+external53-no-ordinary-pointer-load-law : Bool
+external53-no-ordinary-pointer-load-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarPtr] 8 []) ScalarIdle
+    (ScalarLoadWord RAX (BaseAddress RAX (pos 0))))
+
+external53-no-ordinary-pointer-store-law : Bool
+external53-no-ordinary-pointer-store-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarPtr] 8 []) ScalarIdle
+    (ScalarStoreWord (BaseAddress RAX (pos 0)) RDX))
+
+external53-cfg-effects-law : Bool
+external53-cfg-effects-law =
+  external-effects=? (external-cfg-effects (scalar-home-plan [ScalarPtr] [ScalarI64])
+    [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 0)),CFGWriteCell 0 (FPLocal 0),
+     CFGReadCell 0,CFGValue (ScalarCall "callee" [])]) [external53-read,external53-call]
+
+external53-cfg-prologue-injected-law : Bool
+external53-cfg-prologue-injected-law =
+  cfg-audit-prologue [] (CFGFrame [ScalarPtr] [] [ScalarPtr] (ScalarHomes 1 8 1) [])
+    [ScalarEnterFrame 16,ScalarStoreWord external53-a RDI,
+     ScalarExternalMemory (PointerRead ScalarI64 external53-a)]
+    | Left CFGAuditPrologue = True
+    | _ = False

@@ -34,6 +34,7 @@ import Compiler.IR.RuntimeHIR
 import Compiler.Support.Bytes
 import Compiler.Bootstrap.Text.Syntax
 import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Returns
 
 module Compiler.Bootstrap.Text.Lower where
 
@@ -298,6 +299,17 @@ lower-expression caller declarations state
     | Right (Built tested _ atom) =
         lower-branches caller declarations tested atom
           (emission-block tested) consequent alternative
+lower-expression caller declarations state (InlineLet name value body span) =
+  lower-expression caller declarations state value
+    | Left err = Left err
+    | Right bound = lower-let-body caller declarations name bound body
+lower-expression _ _ _ (WordProducer _ span) = Left (MismatchedRuntimeType span)
+lower-expression _ _ _ (ResultWords _ _ _ span) = Left (MismatchedRuntimeType span)
+lower-expression _ _ _ (BindWords _ _ _ _ span) = Left (MismatchedRuntimeType span)
+lower-expression caller declarations state (SlotLet name typ value body span) =
+  lower-typed caller declarations state typ value
+    | Left err = Left err
+    | Right bound = lower-let-body caller declarations name bound body
 lower-expression caller declarations state (LetExpression name value body _) =
   check-let-name caller state name
     | Left err = Left err
@@ -306,6 +318,22 @@ lower-expression caller declarations state (LetExpression name value body _) =
           | Left err = Left err
           | Right bound = lower-let-body caller declarations name bound body
 
+| Wrappers travel as Signed64. Normalize a Boolean field to zero or one
+| at construction and recover a typed predicate when binding the field.
+| A signed field already has the correct representation.
+lower-expression caller declarations state (WrapperExpression "Boolean64" typ value span) =
+  lower-expression caller declarations state
+    (WrapperExpression "Signed64" typ
+      (ConditionalExpression value (NumberExpression (pos 1) span) (NumberExpression (pos 0) span) span) span)
+lower-expression caller declarations state (WrapperExpression typ "Boolean64" value span) =
+  lower-typed caller declarations state typ value
+    | Left err = Left err
+    | Right (Built ready _ atom) =
+        Right (emit-primitive ready "Boolean64" Equal [atom, LiteralAtom (pos 1)])
+lower-expression caller declarations state (WrapperExpression fromType toType value span) =
+  lower-typed caller declarations state fromType value
+    | Left err = Left err
+    | Right (Built ready _ atom) = Right (Built ready toType atom)
 lower-expression caller declarations state (ConstructorExpression typ value _) =
   Right (Built state typ (LiteralAtom value))
 lower-expression caller declarations state (TestExpression name value span) =
@@ -502,11 +530,35 @@ lower-all declarations (first ∷ rest) =
           | Left err = Left err
           | Right functions = Right (functionValue ∷ functions)
 
+lower-specialized : List TextDefinition → List TextDefinition → Either TextFrontendError (List RuntimeFunction)
+lower-specialized _ [] = Right []
+lower-specialized defs (first ∷ rest) =
+  checked-body defs first
+    | Left err = Left err
+    | Right body =
+        lower-definition defs (with-body first body)
+          | Left err = Left err
+          | Right functionValue =
+              lower-specialized defs rest
+                | Left err = Left err
+                | Right later = publish-scalar (definition-body first) functionValue later
+
+with-body : TextDefinition → TextExpression → TextDefinition
+with-body (Definition name params chain _ span) body = Definition name params chain body span
+
+publish-scalar : TextExpression → RuntimeFunction → List RuntimeFunction → Either TextFrontendError (List RuntimeFunction)
+publish-scalar (WordProducer _ _) _ later = Right later
+publish-scalar _ functionValue later = Right (functionValue ∷ later)
+
+lower-program : List TextDefinition → Either TextFrontendError (List RuntimeFunction)
+lower-program defs =
+  if has-producers? defs then lower-specialized defs defs else lower-all defs defs
+
 lower-text-module : ResolvedTextModule →
                     Either TextFrontendError LoweredTextModule
 lower-text-module source =
   let declarations = module-definitions (resolved-text source) in
-  lower-all declarations declarations
+  lower-program declarations
     | Left err = Left err
     | Right functions = Right (TextModuleLowered source functions)
 

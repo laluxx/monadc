@@ -1,3 +1,4 @@
+#include "debug_flag.h"
 #include "wisp.h"
 #include "compat.h"
 #include "compiler_diagnostic.h"
@@ -63,6 +64,27 @@ static bool wisp_debug_env_enabled(const char *environment_variable) {
 static bool wisp_debug_enabled(void) {
   return wisp_debug_env_enabled("MONAD_WISP_DEBUG");
 }
+
+/* Whether the apostrophe at P opens a character literal.  It is also the
+ * quote prefix and may end a name; what follows it then is ordinary text. */
+static bool wisp_char_literal_opens(const char *p) {
+  if (*p != '\'' || !p[1] || p[1] == '\n')
+    return false;
+  if (p[1] == '\\') {
+    if (!p[2])
+      return false;
+    const char *end = p + 3;
+    while (isxdigit((unsigned char)*end))
+      end++;
+    return *end == '\'';
+  }
+  const char *end = p + 2;
+  while (((unsigned char)*end & 0xC0) == 0x80)
+    end++;
+  return *end == '\'';
+}
+
+static const char *wisp_quoted_list_end(const char *p);
 
 /// Global FFI arity registry
 
@@ -163,7 +185,14 @@ void wisp_register_arity(const char *name, int arity) {
     memset(&g_ffi_arities, 0, sizeof(g_ffi_arities));
     g_ffi_arities_init = true;
   }
+  /* Parses borrow this table, so it must already hold the numbered aliases
+   * (`name2`, `name/2`) that they may look up.  A live image registers every
+   * binding again before each form; most of them have not changed. */
+  const ArityEntry *known = arity_get_entry(&g_ffi_arities, name);
+  if (known && known->arity == arity)
+    return;
   arity_set(&g_ffi_arities, name, arity);
+  arity_set_name_aliases(&g_ffi_arities, name, arity);
 }
 
 int wisp_get_arity(const char *name) {
@@ -1567,12 +1596,9 @@ static void arity_prescan(ArityTable *t, const char *source) {
           } else if (found_arrow) {
             arity_set_with_kinds(t, fname, arity, kinds);
             /* store per-param fn arities */
-            size_t h = arity_index(t, fname);
-            for (ArityEntry *e = arity_bucket_at(t, h); e; e = e->next)
-              if (strcmp(e->name, fname) == 0) {
-                memcpy(e->param_fn_arities, fn_arities, sizeof(fn_arities));
-                break;
-              }
+            ArityEntry *entry = arity_get_entry(t, fname);
+            if (entry)
+              memcpy(entry->param_fn_arities, fn_arities, sizeof(fn_arities));
           } else {
             /* define name :: ?  — hole type, treat as arity -1 (unknown) */
             Lexer _peek = lex;
@@ -1592,12 +1618,9 @@ static void arity_prescan(ArityTable *t, const char *source) {
           int registered_arity = arity_get(t, fname);
           if (method_alias && registered_arity != -2) {
             arity_set_with_kinds(t, method_alias, registered_arity, kinds);
-            size_t alias_hash = arity_index(t, method_alias);
-            for (ArityEntry *e = arity_bucket_at(t, alias_hash); e; e = e->next)
-              if (strcmp(e->name, method_alias) == 0) {
-                memcpy(e->param_fn_arities, fn_arities, sizeof(fn_arities));
-                break;
-              }
+            ArityEntry *entry = arity_get_entry(t, method_alias);
+            if (entry)
+              memcpy(entry->param_fn_arities, fn_arities, sizeof(fn_arities));
           }
           /* no arrow, no hole = variable definition, not a function, skip */
         } else if (tok.type == TOK_ARROW || tok.type == TOK_EFFECT_ARROW ||
@@ -2232,7 +2255,7 @@ static const char *wisp_postfix_index_close(const char *open) {
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -2276,7 +2299,7 @@ static int wisp_append_postfix_index_arguments(SB *out, const char *start,
         in_string = true;
         continue;
       }
-      if (c == '\'') {
+      if (wisp_char_literal_opens(p)) {
         in_char = true;
         continue;
       }
@@ -2340,7 +2363,7 @@ static bool wisp_contains_lambda_form(const char *text) {
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -3078,7 +3101,7 @@ static const char *wisp_find_top_level_arrow(const char *s) {
       in_str = true;
       continue;
     }
-    if (*q == '\'') {
+    if (wisp_char_literal_opens(q)) {
       in_char = true;
       continue;
     }
@@ -3498,7 +3521,7 @@ static bool wisp_has_top_level_dotdot(const char *s) {
       in_str = true;
       continue;
     }
-    if (*q == '\'') {
+    if (wisp_char_literal_opens(q)) {
       in_char = true;
       continue;
     }
@@ -4270,7 +4293,7 @@ static char *wisp_expand_nested_guard_value(ArityTable *at, const char *value,
   if (!source)
     return NULL;
   char *expanded = wisp_expand_case_layout(at, source);
-  if (getenv("MONAD_WISP_STAGE_DEBUG") && strstr(value, "rigid-level"))
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && strstr(value, "rigid-level"))
     fprintf(stderr, "[nested-guard-case] source=[%s] expanded=%s\n", source,
             expanded ? "yes" : "no");
   free(source);
@@ -4305,7 +4328,7 @@ static char *wisp_lower_guard_block(ArityTable *at, const char *source,
       continue;
     }
     const int guard_indent = measure_indent(scan);
-    if (getenv("MONAD_WISP_STAGE_DEBUG"))
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG"))
       fprintf(stderr,
               "[guard-block] indent=%d eq=%d last=%d branch=%s text=%.*s\n",
               guard_indent, equation_indent, last_guard_indent,
@@ -4317,7 +4340,7 @@ static char *wisp_lower_guard_block(ArityTable *at, const char *source,
       const char *after_nested = NULL;
       char *nested = wisp_expand_nested_guard_value(
           at, *last_branch_value, scan, &after_nested, last_guard_indent);
-      if (getenv("MONAD_WISP_STAGE_DEBUG"))
+      if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG"))
         fprintf(stderr, "[guard-block] nested=%s\n", nested ? "yes" : "no");
       if (nested) {
         free(*last_branch_value);
@@ -4397,7 +4420,7 @@ static char *wisp_lower_guard_block(ArityTable *at, const char *source,
     valid = false;
 
   char *body = valid ? wisp_expand_expr_snippet(at, fallback) : NULL;
-  if (getenv("MONAD_WISP_STAGE_DEBUG"))
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG"))
     fprintf(stderr, "[guard-block] expanded fallback=%s valid=%d\n",
             body ? body : "<null>", valid);
   if (body && strcmp(body, "false") == 0) {
@@ -4412,7 +4435,7 @@ static char *wisp_lower_guard_block(ArityTable *at, const char *source,
   for (int i = condition_count - 1; valid && i >= 0; i--) {
     char *condition = wisp_expand_condition_snippet(at, conditions[i]);
     char *value = wisp_expand_expr_snippet(at, values[i]);
-    if (getenv("MONAD_WISP_STAGE_DEBUG"))
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG"))
       fprintf(stderr, "[guard-block] condition=%s value=%s\n",
               condition ? condition : "<null>", value ? value : "<null>");
     if (value && strcmp(value, "false") == 0) {
@@ -4528,7 +4551,7 @@ static bool wisp_promote_compound_guarded_signature(ArityTable *at,
     name_end++;
   while (name_end < equation_end && isspace((unsigned char)*name_end))
     name_end++;
-  if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
       strcmp(name, "decide-level-constraint") == 0)
     fprintf(stderr, "[compound-promotion] equation=%.*s head=%.*s args=%.*s\n",
             (int)(equation_end - text), text, (int)(name_end - text), text,
@@ -4626,7 +4649,7 @@ static bool wisp_promote_compound_guarded_signature(ArityTable *at,
       char *raw_body = sb_take(&body_source);
       char *dedented_body =
           raw_body ? wisp_dedent_layout_block(raw_body) : NULL;
-      if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+      if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
           strcmp(name, "rigid-level≤?") == 0)
         fprintf(stderr, "[compound-body-debug] raw=[%s] dedented=[%s]\n",
                 raw_body ? raw_body : "<null>",
@@ -4641,7 +4664,7 @@ static bool wisp_promote_compound_guarded_signature(ArityTable *at,
       body =
           wisp_lower_guard_block(at, after_body, equation_indent, &block_end);
     }
-    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
         strcmp(name, "decide-level-constraint") == 0)
       fprintf(stderr, "[compound-promotion] guard body %s, first=%.*s\n",
               body ? "ok" : "failed", (int)(line_end - text), text);
@@ -6405,7 +6428,7 @@ static char *wisp_rewrite_postfix_indices(const char *src) {
       sb_putc(&out, *p++);
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       sb_putc(&out, *p++);
       continue;
@@ -6558,7 +6581,7 @@ static bool wisp_parenthesized_group_has_infix(const char *start,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -6591,11 +6614,17 @@ static char *wisp_expand_parenthesized_infix_groups(ArityTable *at,
   sb_init(&out);
   const char *p = source;
   while (*p) {
-    if (*p != '"' && *p != '\'' && *p != '(') {
+    const char *quoted = wisp_quoted_list_end(p);
+    if (quoted) {
+      wisp_sb_putn(&out, p, (size_t)(quoted - p));
+      p = quoted;
+      continue;
+    }
+    if (*p != '"' && *p != '(' && !wisp_char_literal_opens(p)) {
       sb_putc(&out, *p++);
       continue;
     }
-    if (*p == '"' || *p == '\'') {
+    if (*p != '(') {
       char quote = *p;
       sb_putc(&out, *p++);
       bool escaped = false;
@@ -6634,7 +6663,7 @@ static char *wisp_expand_parenthesized_infix_groups(ArityTable *at,
         in_string = true;
         continue;
       }
-      if (*q == '\'') {
+      if (wisp_char_literal_opens(q)) {
         in_char = true;
         continue;
       }
@@ -6719,7 +6748,7 @@ static char *wisp_protect_multiline_brackets(ArityTable *at, const char *source,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -6844,7 +6873,7 @@ static char *wisp_protect_multiline_parenthesized_matches(
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -7158,7 +7187,7 @@ static char *wisp_expand_parenthesized_lambda_literal_body(ArityTable *at,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -7188,7 +7217,7 @@ static char *wisp_expand_parenthesized_lambda_literal_body(ArityTable *at,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -7287,7 +7316,7 @@ static char *wisp_expand_nested_lambda_body(ArityTable *at, const char *source,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -7338,7 +7367,7 @@ static char *wisp_expand_nested_lambda_body(ArityTable *at, const char *source,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -7441,6 +7470,31 @@ static bool wisp_is_binary_operator_section(const char *start,
   return false;
 }
 
+/* End of the quoted list opening at P, a quote mark or a (quote ...) form;
+ * NULL when none does.  Quoted text is data, whatever it looks like. */
+static const char *wisp_quoted_list_end(const char *p) {
+  const char *at = p;
+  if (*p == '\'' && p[1] == '(' && p[2] != '\'')
+    at = p + 1;
+  else if (strncmp(p, "(quote ", 7) != 0)
+    return NULL;
+  size_t depth = 0;
+  for (; *at; at++) {
+    if (*at == '"') {
+      for (at++; *at && *at != '"'; at++)
+        if (*at == '\\' && at[1])
+          at++;
+      if (!*at)
+        return NULL;
+    } else if (*at == '(') {
+      depth++;
+    } else if (*at == ')' && --depth == 0) {
+      return at + 1;
+    }
+  }
+  return NULL;
+}
+
 static char *wisp_expand_operator_sections(const char *source) {
   SB output;
   sb_init(&output);
@@ -7462,6 +7516,12 @@ static char *wisp_expand_operator_sections(const char *source) {
     if (*p == '"') {
       in_string = true;
       sb_putc(&output, *p++);
+      continue;
+    }
+    const char *quoted_end = wisp_quoted_list_end(p);
+    if (quoted_end) {
+      while (p < quoted_end)
+        sb_putc(&output, *p++);
       continue;
     }
     if (*p == '(') {
@@ -8249,7 +8309,7 @@ static char *wisp_strip_local_binding_surplus_close(const char *source) {
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -10579,6 +10639,38 @@ static bool wisp_compact_arithmetic_mixfix_name(const char *position,
   return true;
 }
 
+/* The end of the classic Lisp definition at SOURCE, or NULL.  A name may start
+ * with a dash there: `-map' is a function, not the negation of `map'. */
+static const char *wisp_classic_definition_end(const char *source) {
+  if (strncmp(source, "(defun ", 7) != 0 &&
+      strncmp(source, "(defun\n", 7) != 0)
+    return NULL;
+  int depth = 0;
+  for (const char *p = source; *p; p++) {
+    if (*p == ';') {
+      while (p[1] && p[1] != '\n')
+        p++;
+    } else if (*p == '"') {
+      for (p++; *p && *p != '"'; p++)
+        if (*p == '\\' && p[1])
+          p++;
+      if (!*p)
+        return NULL;
+    } else if (wisp_char_literal_opens(p)) {
+      for (p++; *p && *p != '\''; p++)
+        if (*p == '\\' && p[1])
+          p++;
+      if (!*p)
+        return NULL;
+    } else if (*p == '(') {
+      depth++;
+    } else if (*p == ')' && --depth == 0) {
+      return p + 1;
+    }
+  }
+  return NULL;
+}
+
 static char *wisp_expand_compact_arithmetic(const char *source) {
   if (!source)
     return NULL;
@@ -10607,9 +10699,15 @@ static char *wisp_expand_compact_arithmetic(const char *source) {
       sb_putc(&output, *p++);
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       sb_putc(&output, *p++);
+      continue;
+    }
+    const char *classic_end = wisp_classic_definition_end(p);
+    if (classic_end) {
+      wisp_sb_putn(&output, p, (size_t)(classic_end - p));
+      p = classic_end;
       continue;
     }
     if (*p == ';') {
@@ -10759,7 +10857,7 @@ static char *wisp_join_layout_expression_lines(const char *source) {
       sb_putc(&joined, *p);
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       sb_putc(&joined, *p);
       continue;
@@ -11355,7 +11453,7 @@ static const char *wisp_find_of_subject_start(const char *source,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -11620,28 +11718,6 @@ static char *wisp_expand_case_layouts_in_snippet(ArityTable *at,
   return current;
 }
 
-static bool wisp_clone_arity_table(ArityTable *destination,
-                                   const ArityTable *source) {
-  memset(destination, 0, sizeof(*destination));
-  for (size_t i = 0; i < arity_bucket_count(source); i++) {
-    for (ArityEntry *entry = arity_bucket_at(source, i); entry;
-         entry = entry->next) {
-      arity_set_with_kinds(destination, entry->name, entry->arity,
-                           entry->param_kinds);
-      ArityEntry *copy = arity_get_entry(destination, entry->name);
-      if (!copy || destination->failed) {
-        arity_free(destination);
-        return false;
-      }
-      copy->nullary_function = entry->nullary_function;
-      copy->constructor = entry->constructor;
-      memcpy(copy->param_fn_arities, entry->param_fn_arities,
-             sizeof(copy->param_fn_arities));
-    }
-  }
-  return !destination->failed;
-}
-
 static bool wisp_group_follows_local_definition(const char *source,
                                                 const char *group) {
   const char *name_end = group;
@@ -11690,7 +11766,7 @@ static char *wisp_expand_parenthesized_guard_lambda(ArityTable *at,
       in_string = true;
       continue;
     }
-    if (*group == '\'') {
+    if (wisp_char_literal_opens(group)) {
       in_char = true;
       continue;
     }
@@ -11875,7 +11951,7 @@ wisp_expand_parenthesized_type_ascription_group(ArityTable *at,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -11943,7 +12019,13 @@ static char *wisp_expand_parenthesized_type_ascription(ArityTable *at,
   bool changed = false;
   const char *p = source;
   while (*p) {
-    if (*p == '"' || *p == '\'') {
+    const char *quoted = wisp_quoted_list_end(p);
+    if (quoted) {
+      wisp_sb_putn(&rewritten, p, (size_t)(quoted - p));
+      p = quoted;
+      continue;
+    }
+    if (*p == '"' || wisp_char_literal_opens(p)) {
       char quote = *p;
       sb_putc(&rewritten, *p++);
       bool escaped = false;
@@ -11984,7 +12066,7 @@ static char *wisp_expand_parenthesized_type_ascription(ArityTable *at,
         in_string = true;
         continue;
       }
-      if (*q == '\'') {
+      if (wisp_char_literal_opens(q)) {
         in_char = true;
         continue;
       }
@@ -12076,7 +12158,7 @@ static const char *wisp_find_pattern_clause_arrow(const char *line,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -12130,7 +12212,7 @@ wisp_find_scrutinee_clause_separator(const char *line, const char *line_end,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -12196,7 +12278,7 @@ static char *wisp_expand_result_pattern_match(ArityTable *at,
                                               const char *source) {
   if (!at || !source)
     return NULL;
-  if (getenv("MONAD_WISP_STAGE_DEBUG") && strstr(source, "normalize-rigid? ℓ"))
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && strstr(source, "normalize-rigid? ℓ"))
     fprintf(stderr, "[result-match-input] %s\n", source);
 
   const char *first = source;
@@ -12382,7 +12464,7 @@ static char *wisp_expand_result_pattern_match(ArityTable *at,
                              ? strdup(dedented_body)
                              : desugar_scrutinee_clauses(at, dedented_body))
                       : NULL;
-    if (getenv("MONAD_WISP_STAGE_DEBUG") && body_raw &&
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && body_raw &&
         strstr(body_raw, "expand-level fuel [] env κ"))
       fprintf(stderr,
               "[wisp-result-body] raw=[%s] dedented=[%s] clauses=[%s]\n",
@@ -12627,7 +12709,7 @@ static char *wisp_desugar_result_pattern_matches(ArityTable *at,
 
     char *block = strndup(scan, (size_t)(block_end - scan));
     char *match = block ? wisp_expand_result_pattern_match(at, block) : NULL;
-    if (getenv("MONAD_WISP_STAGE_DEBUG") && block &&
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && block &&
         strstr(block, "normalize-rigid? ℓ"))
       fprintf(stderr, "[result-pattern-debug] block=[%s] result=[%s]\n", block,
               match ? match : "<null>");
@@ -14810,7 +14892,7 @@ static const char *wisp_find_top_level_fat_arrow_range(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -14878,7 +14960,7 @@ static const char *wisp_find_top_level_condition_equal(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -15143,7 +15225,7 @@ static char *wisp_lower_record_field(const char *line) {
       in_string = true;
       continue;
     }
-    if (*cursor == '\'') {
+    if (wisp_char_literal_opens(cursor)) {
       in_char = true;
       continue;
     }
@@ -15222,7 +15304,7 @@ static const char *wisp_find_top_level_boolean_operator(const char *start,
       in_str = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -15706,7 +15788,7 @@ static bool wisp_line_ends_with_infix_operator(const char *line,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -15753,7 +15835,7 @@ static const char *wisp_find_top_level_pipe_range(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -15822,7 +15904,7 @@ static const char *wisp_find_top_level_binary_guard_op(const char *start,
       in_str = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -18516,7 +18598,7 @@ static const char *wisp_find_top_level_assignment_range(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -18708,7 +18790,7 @@ static const char *wisp_find_next_grid_assignment_start(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -18881,7 +18963,7 @@ static const char *wisp_find_next_inline_def_start(const char *start,
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -19943,7 +20025,7 @@ static const char *get_logical_line_end(const char *start) {
     } else {
       if (*p == '"')
         in_str = true;
-      else if (*p == '\'')
+      else if (wisp_char_literal_opens(p))
         in_char = true;
       else if (strncmp(p, "⌜", strlen("⌜")) == 0) {
         in_corner_quote = true;
@@ -20014,7 +20096,7 @@ static const char *wisp_find_top_level_left_arrow_before(const char *start,
       continue;
     }
 
-    if (*q == '\'') {
+    if (wisp_char_literal_opens(q)) {
       in_char = true;
       continue;
     }
@@ -20945,7 +21027,7 @@ static char *wisp_value_type_constructor(const char *expr) {
       has_term = true;
       continue;
     }
-    if (*q == '\'') {
+    if (wisp_char_literal_opens(q)) {
       in_char = true;
       has_term = true;
       continue;
@@ -21260,7 +21342,7 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
       arrow_in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       arrow_in_char = true;
       continue;
     }
@@ -21352,7 +21434,7 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
         item_start = p;
       continue;
     }
-    if (c == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       if (!item_start)
         item_start = p;
@@ -23426,13 +23508,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               }
             }
             if (found_def) {
-              size_t _h = arity_index(at, def_name);
-              ArityEntry *_de = NULL;
-              for (ArityEntry *_e = arity_bucket_at(at, _h); _e; _e = _e->next)
-                if (strcmp(_e->name, def_name) == 0) {
-                  _de = _e;
-                  break;
-                }
+              ArityEntry *_de = arity_get_entry(at, def_name);
               if (_de) {
                 /* Walk pattern tokens and assign arities */
                 const char *_ps = lscan;
@@ -33855,6 +33931,37 @@ static void ignore_import_arity_diagnostic(void *context,
   (void)diagnostic;
 }
 
+bool wisp_has_word_entry(char *source) {
+  if (!strstr(source, "Signed64") && !strstr(source, "Boolean64"))
+    return false;
+  strip_commentary_sections_in_place(source);
+  char *code = strip_comments(source);
+  if (!code) return false;
+  bool found = false;
+  for (const char *line = code; *line; ) {
+    const char *end = line + strcspn(line, "\r\n");
+    if (strncmp(line, "main", 4) == 0) {
+      const char *p = line + 4;
+      p += strspn(p, " \t");
+      if (*p == ':') {
+        p++;
+        if (*p == ':') p++;
+        p += strspn(p, " \t");
+        size_t n = strcspn(p, " \t\r\n");
+        if (((n == 8 && !strncmp(p, "Signed64", n)) ||
+             (n == 9 && !strncmp(p, "Boolean64", n))) &&
+            p + n + strspn(p + n, " \t") == end) {
+          found = true;
+          break;
+        }
+      }
+    }
+    line = end + strspn(end, "\r\n");
+  }
+  free(code);
+  return found;
+}
+
 void wisp_register_arities_from_source(const char *source) {
   if (!source)
     return;
@@ -34175,7 +34282,7 @@ static bool wisp_pipe_line_has_documentation_label(const char *line_start,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -34220,7 +34327,7 @@ static bool wisp_line_has_top_level_assignment(const char *line_start,
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -34494,7 +34601,7 @@ static char *strip_comments(const char *source) {
       continue;
     }
 
-    if (c == '\'') {
+    if (wisp_char_literal_opens(out + i)) {
       in_char = true;
       continue;
     }
@@ -35065,7 +35172,7 @@ static bool wisp_fraction_operand_needs_group(const char *s) {
       continue;
     }
 
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -35138,7 +35245,7 @@ static bool line_contains_code_glyph(const char *line, const char *glyph) {
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -36223,7 +36330,7 @@ static char *wisp_lower_legacy_guard_clauses(ArityTable *at,
       converted_source ? wisp_dedent_layout_block(converted_source) : NULL;
   char *result =
       dedented ? wisp_expand_guarded_layout_sequence_mode(at, dedented, true) : NULL;
-  if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
       (strstr(source, "valid-universe-name?") ||
        strstr(source, "unicode-before?")))
     fprintf(stderr,
@@ -36594,14 +36701,8 @@ static bool wisp_initialize_source_arities(ArityTable *arities,
                                            const char *source) {
   if (!arities || !source)
     return false;
-  if (g_ffi_arities_init) {
-    for (size_t i = 0; i < arity_bucket_count(&g_ffi_arities); i++) {
-      for (ArityEntry *entry = arity_bucket_at(&g_ffi_arities, i); entry;
-           entry = entry->next)
-        arity_set_with_kinds(arities, entry->name, entry->arity,
-                             entry->param_kinds);
-    }
-  }
+  if (g_ffi_arities_init)
+    arity_borrow(arities, &g_ffi_arities, false);
   arity_set(arities, "if", 3);
   arity_set(arities, "not", 1);
   arity_set(arities, "!", 1);
@@ -37283,7 +37384,7 @@ static char *wisp_desugar_colon_definitions(const char *source) {
             bool guard_head = !multiline_equation &&
                               wisp_legacy_equation_head(cursor, cursor_end,
                                                         name, &guard_pattern);
-            if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+            if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
                 (strcmp(name, "normalize-rigid?") == 0 ||
                  strcmp(name, "add-offset") == 0))
               fprintf(stderr,
@@ -37322,7 +37423,7 @@ static char *wisp_desugar_colon_definitions(const char *source) {
                           (*guard_text == '|' || *guard_text == '_')
                       ? wisp_find_top_level_arrow(guard_text)
                       : NULL;
-              if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+              if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
                   (strcmp(name, "normalize-rigid?") == 0 ||
                    strcmp(name, "add-offset") == 0))
                 fprintf(
@@ -37892,7 +37993,7 @@ static void wisp_append_constructor_glyph_aliases(SB *out,
       sb_putc(out, *p++);
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       sb_putc(out, *p++);
       continue;
@@ -38055,7 +38156,7 @@ static bool wisp_is_tuple_pattern(const char *pattern) {
       in_string = true;
       continue;
     }
-    if (*p == '\'') {
+    if (wisp_char_literal_opens(p)) {
       in_char = true;
       continue;
     }
@@ -38076,7 +38177,7 @@ static bool wisp_is_tuple_pattern(const char *pattern) {
 
 static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
   const char *trimmed_source = source;
-  if (getenv("MONAD_WISP_STAGE_DEBUG") && source &&
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && source &&
       strstr(source, "normalize-rigid? ℓ")) {
     const char *focus = strstr(source, "normalize-rigid? ℓ");
     const char *start = focus - source > 100 ? focus - 100 : source;
@@ -38216,7 +38317,7 @@ static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
               continue;
             }
             int candidate_indent = measure_indent(candidate_start);
-            if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+            if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
                 strstr(content, "normalize-rigid? ℓ"))
               fprintf(
                   stderr, "[scrutinee-candidate-start] indent=%d line=%.*s\n",
@@ -38392,7 +38493,7 @@ static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
           function_clause_indent >= 0 && indent <= function_clause_indent) &&
         clause_content < clause_end && *clause_content == '|' &&
         clause_content[1] != '>' && clause_indent > indent;
-    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
         (strstr(content, "normalize-rigid? ℓ") ||
          strstr(content, "normalize-rigid? κ") ||
          strstr(content, "expand-level fuel [] env κ")))
@@ -38463,7 +38564,7 @@ static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
       free(raw_subject);
     }
 
-    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+    if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
         strstr(source, "normalize-rigid? ℓ"))
       fprintf(stderr, "[scrutinee-clauses-start] indent=%d start=%.*s\n",
               clause_indent, (int)(clause_end - clause_start), clause_start);
@@ -38542,7 +38643,7 @@ static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
       }
       bool has_continuation =
           *body_first && measure_indent(body_first) > clause_indent;
-      if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+      if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") &&
           strstr(source, "normalize-rigid? ℓ"))
         fprintf(stderr,
                 "[scrutinee-clause-debug] clause=%.*s pattern=%s "
@@ -38636,7 +38737,7 @@ static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
       }
       char *body_raw = sb_take(&body_source);
       char *body_clauses = desugar_scrutinee_clauses(at, body_raw);
-      if (getenv("MONAD_WISP_STAGE_DEBUG") && body_raw &&
+      if (MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") && body_raw &&
           (strstr(body_raw, "expand-level fuel [] env κ") ||
            strstr(body_raw, "normalize-rigid? κ")))
         fprintf(stderr, "[wisp-nested-match] raw=[%s] clauses=[%s]\n", body_raw,
@@ -39177,7 +39278,7 @@ static const char *wisp_matching_parenthesis(const char *open,
     }
     if (*cursor == '"') {
       in_string = true;
-    } else if (*cursor == '\'') {
+    } else if (wisp_char_literal_opens(cursor)) {
       in_char = true;
     } else if (*cursor == '(') {
       depth++;
@@ -39231,7 +39332,7 @@ static char *wisp_unwrap_typed_clause_definitions(const char *source) {
       in_string = true;
       continue;
     }
-    if (*cursor == '\'') {
+    if (wisp_char_literal_opens(cursor)) {
       in_char = true;
       continue;
     }
@@ -39587,7 +39688,7 @@ static char *wisp_desugar_data_layout_blocks(char *source) {
 static void wisp_debug_level_constraint_stage(const char *filename,
                                               const char *stage,
                                               const char *source) {
-  if (!getenv("MONAD_WISP_STAGE_DEBUG") || !filename || !source ||
+  if (!MONAD_DEBUG_FLAG("MONAD_WISP_STAGE_DEBUG") || !filename || !source ||
       !strstr(filename, "LevelConstraints.mon"))
     return;
   const char *start = strstr(source, "add-offset :: String");
@@ -39628,6 +39729,52 @@ static char *wisp_strip_test_metadata(const char *source) {
     p = line_end ? line_end + 1 : p + len;
   }
   return sb_take(&out);
+}
+
+/* Whether the parenthesis at OPEN begins the parameters of a definition or
+ * function: (define (f . rest), (def (f . rest) or (lambda (a . rest). */
+static bool wisp_opens_parameters(const char *source, const char *open) {
+  static const char *const heads[] = {"(define", "(def", "(lambda", NULL};
+  const char *end = open;
+  while (end > source && (end[-1] == ' ' || end[-1] == '\n'))
+    end--;
+  for (size_t i = 0; end < open && heads[i]; i++) {
+    size_t length = strlen(heads[i]);
+    if ((size_t)(end - source) >= length &&
+        strncmp(end - length, heads[i], length) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* The dot before a rest parameter looks like the composition operator.  This
+ * character stands for it while infix expressions are expanded. */
+enum { WISP_REST_MARK = '\x01' };
+
+static void wisp_mark_rest_parameters(char *source) {
+  bool in_string = false;
+  for (char *p = source; *p; p++) {
+    if (in_string) {
+      if (*p == '\\' && p[1])
+        p++;
+      else
+        in_string = *p != '"';
+    } else if (*p == '"')
+      in_string = true;
+    else if (*p == '(' && wisp_opens_parameters(source, p)) {
+      int depth = 0;
+      for (char *q = p; *q && *q != '"'; q++) {
+        if (*q == '(' || *q == '[' || *q == '{')
+          depth++;
+        else if (*q == ')' || *q == ']' || *q == '}') {
+          if (--depth == 0)
+            break;
+        } else if (depth == 1 && *q == '.' && q[1] == ' ' &&
+                   (q[-1] == ' ' || q[-1] == '('))
+          *q = WISP_REST_MARK;
+      }
+    }
+  }
 }
 
 ASTList wisp_parse_all_with_arity_lookup(const char *source,
@@ -39866,9 +40013,11 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   }
   if (!has_wisp) {
     g_is_known_function = pure_is_known_function;
-    parser_set_context(filename, stripped);
     char *inline_generator = wisp_expand_inline_generate_arrow(stripped);
-    ASTList result = parse_all(inline_generator ? inline_generator : stripped);
+    const char *parsed = inline_generator ? inline_generator : stripped;
+    /* The lexer recognizes its source file by the context's buffer. */
+    parser_set_context(filename, parsed);
+    ASTList result = parse_all(parsed);
     free(inline_generator);
     result = macro_expand_all(result.exprs, result.count);
     scope.owned[1] = NULL;
@@ -39880,9 +40029,7 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   /* Build arity table */
   ArityTable *t = &scope.arities;
   if (g_ffi_arities_init)
-    for (size_t i = 0; i < arity_bucket_count(&g_ffi_arities); i++)
-      for (ArityEntry *e = arity_bucket_at(&g_ffi_arities, i); e; e = e->next)
-        arity_set_with_kinds(t, e->name, e->arity, e->param_kinds);
+    arity_borrow(t, &g_ffi_arities, false);
 
   arity_set(t, "match", -1);
   arity_set(t, "doc", -1);
@@ -40078,9 +40225,7 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   char *layout_cases;
   while (true) {
     ArityTable case_arities;
-    if (!wisp_clone_arity_table(&case_arities, t))
-      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
-                      "out of memory preparing case-layout arities");
+    arity_borrow(&case_arities, t, true);
     layout_cases =
         wisp_expand_nested_case_layout(&case_arities, stripped, false);
     arity_free(&case_arities);
@@ -40112,6 +40257,7 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
             "=== end transformed %s source ===\n",
             filename, stripped, filename);
   /* Build flat token stream */
+  wisp_mark_rest_parameters(stripped);
   scope.stream = build_token_stream(stripped, t);
   if (scope.stream.failed)
     READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
@@ -40140,6 +40286,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   char *transformed = sb_take(out);
   scope.builder_active = false;
   scope.owned[2] = transformed;
+  for (char *c = transformed; c && (c = strchr(c, WISP_REST_MARK));)
+    *c = '.';
 
   if (scope.protected_matches) {
     char *restored = wisp_restore_multiline_brackets(
@@ -40159,7 +40307,7 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
     scope.protected_match_count = 0;
   }
 
-  if (getenv("MONAD_WISP_EXPANDED_DEBUG") && filename &&
+  if (MONAD_DEBUG_FLAG("MONAD_WISP_EXPANDED_DEBUG") && filename &&
       (strstr(filename, "LevelConstraints.mon") ||
        strstr(filename, "wisp_unicode_context.mon")))
     fprintf(stderr, "\n=== focused Wisp source ===\n%s\n=== end ===\n",
@@ -40238,7 +40386,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   }
   for (size_t i = 0; i < arity_bucket_count(t); i++)
     for (ArityEntry *e = arity_bucket_at(t, i); e; e = e->next)
-      arity_set_with_kinds(&g_ffi_arities, e->name, e->arity, e->param_kinds);
+      if (!e->removed)
+        arity_set_with_kinds(&g_ffi_arities, e->name, e->arity, e->param_kinds);
 
   arity_free(t);
   wisp_recovery_scope_finish(&scope);

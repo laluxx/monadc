@@ -1,0 +1,290 @@
+;;; AggregateABI.mon --- SysV natural-record eightbyte classification.
+;;; No SSEUP or X87: fields are the represented scalar types. An INTEGER
+;;; field dominates SSE in a shared eightbyte. The >16-byte MEMORY rule,
+;;; atomic register rollback and hidden result pointer are explicit.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.ScalarFP
+import Compiler.IR.Aggregates
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.AggregateABI where
+
+data EightbyteClass :: Set
+  EightInteger : EightbyteClass
+  EightSSE : EightbyteClass
+
+aggregate-chunks : AggregateValue → Nat
+aggregate-chunks value =
+  divide-positive (aggregate-align (aggregate-size value) 8) 8
+    | Divided n _ = n
+
+aggregate-class : ScalarType → EightbyteClass
+aggregate-class ScalarF32 = EightSSE
+aggregate-class ScalarF64 = EightSSE
+aggregate-class _ = EightInteger
+
+aggregate-field-in? : Nat → AggregateField → Bool
+aggregate-field-in? index (AggregateFieldAt _ offset) =
+  nat-leq? (nat-mul 8 index) offset and nat-less? offset (nat-mul 8 (S index))
+
+aggregate-field-integer? : AggregateField → Bool
+aggregate-field-integer? (AggregateFieldAt type _) =
+  not (scalar-type=? type ScalarF32 or scalar-type=? type ScalarF64)
+
+aggregate-eightbyte : Nat → List AggregateField → EightbyteClass
+aggregate-eightbyte _ [] = EightSSE
+aggregate-eightbyte index (field ∷ rest)
+  | aggregate-field-in? index field and aggregate-field-integer? field -> EightInteger
+  | otherwise -> aggregate-eightbyte index rest
+
+aggregate-classify-chunks : Nat → Nat → List AggregateField → List EightbyteClass
+aggregate-classify-chunks Z _ _ = []
+aggregate-classify-chunks (S count) index fields =
+  aggregate-eightbyte index fields ∷ aggregate-classify-chunks count (S index) fields
+
+data AggregateClass :: Set
+  AggregateRegisters : List EightbyteClass → AggregateClass
+  AggregateMemory : Nat → AggregateClass
+
+aggregate-classify : AggregateValue → AggregateClass
+aggregate-classify (AggregateScalar type) = AggregateRegisters [aggregate-class type]
+aggregate-classify (AggregateRecord fields)
+  | nat-less? 16 (aggregate-size (AggregateRecord fields)) -> AggregateMemory (aggregate-chunks (AggregateRecord fields))
+  | otherwise -> AggregateRegisters (aggregate-classify-chunks (aggregate-chunks (AggregateRecord fields)) 0
+      (aggregate-layout-fields (aggregate-layout fields)))
+
+aggregate-gp-count : List EightbyteClass → Nat
+aggregate-gp-count [] = 0
+aggregate-gp-count (EightInteger ∷ rest) = S (aggregate-gp-count rest)
+aggregate-gp-count (EightSSE ∷ rest) = aggregate-gp-count rest
+
+aggregate-sse-count : List EightbyteClass → Nat
+aggregate-sse-count [] = 0
+aggregate-sse-count (EightSSE ∷ rest) = S (aggregate-sse-count rest)
+aggregate-sse-count (EightInteger ∷ rest) = aggregate-sse-count rest
+
+data AggregatePiece :: Set
+  AggregateGP : GPR → AggregatePiece
+  AggregateSSE : XMM → AggregatePiece
+
+data AggregateLocation :: Set
+  AggregateInRegisters : List AggregatePiece → AggregateLocation
+  AggregateOnStack : Nat → AggregateLocation
+
+aggregate-assign : List EightbyteClass → List GPR → List XMM → Nat → Nat → Maybe (List AggregatePiece)
+aggregate-assign [] _ _ _ _ = Just []
+aggregate-assign (EightInteger ∷ classes) gprs xmms gp fp =
+  scalar-at gp gprs
+    | Nothing = Nothing
+    | Just reg =
+        aggregate-assign classes gprs xmms (S gp) fp
+          | Nothing = Nothing
+          | Just rest = Just (AggregateGP reg ∷ rest)
+aggregate-assign (EightSSE ∷ classes) gprs xmms gp fp =
+  scalar-at fp xmms
+    | Nothing = Nothing
+    | Just reg =
+        aggregate-assign classes gprs xmms gp (S fp)
+          | Nothing = Nothing
+          | Just rest = Just (AggregateSSE reg ∷ rest)
+
+data AggregatePlan :: Set
+  AggregateArguments : List AggregateLocation → Nat → AggregatePlan
+
+aggregate-locations : AggregatePlan → List AggregateLocation
+aggregate-locations (AggregateArguments locations _) = locations
+
+aggregate-stack-slots : AggregatePlan → Nat
+aggregate-stack-slots (AggregateArguments _ stack) = stack
+
+aggregate-outgoing-bytes : AggregatePlan → Nat
+aggregate-outgoing-bytes plan = scalar-aligned-bytes (aggregate-stack-slots plan)
+
+aggregate-prepend : AggregateLocation → AggregatePlan → AggregatePlan
+aggregate-prepend location (AggregateArguments locations stack) = AggregateArguments (location ∷ locations) stack
+
+aggregate-plan-many : List AggregateValue → Nat → Nat → Nat → AggregatePlan
+aggregate-plan-many [] _ _ stack = AggregateArguments [] stack
+aggregate-plan-many (value ∷ rest) gp fp stack =
+  aggregate-classify value
+    | AggregateMemory slots =
+        aggregate-prepend (AggregateOnStack stack) (aggregate-plan-many rest gp fp (nat-add stack slots))
+    | AggregateRegisters classes =
+        aggregate-assign classes scalar-gpr-arguments scalar-xmm-arguments gp fp
+          | Nothing = aggregate-prepend (AggregateOnStack stack)
+              (aggregate-plan-many rest gp fp (nat-add stack (aggregate-chunks value)))
+          | Just pieces = aggregate-prepend (AggregateInRegisters pieces)
+              (aggregate-plan-many rest (nat-add gp (aggregate-gp-count classes))
+                (nat-add fp (aggregate-sse-count classes)) stack)
+
+aggregate-sret? : AggregateValue → Bool
+aggregate-sret? value =
+  aggregate-classify value
+    | AggregateMemory _ = True
+    | AggregateRegisters _ = False
+
+aggregate-plan : AggregateSignature → AggregatePlan
+aggregate-plan signature =
+  aggregate-plan-many (aggregate-params signature)
+    (if aggregate-sret? (aggregate-result signature) then 1 else 0) 0 0
+
+data AggregateReturn :: Set
+  AggregateReturnPieces : List AggregatePiece → AggregateReturn
+  AggregateReturnMemory : AggregateReturn
+  AggregateReturnInvalid : AggregateReturn
+
+aggregate-return : AggregateValue → AggregateReturn
+aggregate-return value =
+  aggregate-classify value
+    | AggregateMemory _ = AggregateReturnMemory
+    | AggregateRegisters classes =
+        aggregate-assign classes [RAX,RDX] [XMM0,XMM1] 0 0
+          | Nothing = AggregateReturnInvalid
+          | Just pieces = AggregateReturnPieces pieces
+
+| Exact bytes in each object chunk, not a potentially out-of-bounds qword.
+aggregate-chunk-width : AggregateValue → Nat → Nat
+aggregate-chunk-width value index =
+  let remaining = nat-sub (aggregate-size value) (nat-mul 8 index) in
+  if nat-less? remaining 8 then remaining else 8
+
+;;; Independent placement replay. Check capacity before consuming pieces;
+;;; the candidate cannot skip a feasible register or partially allocate a
+;;; spilled record. Stack slots are contiguous and never overlap.
+aggregate-replay-pieces? : List EightbyteClass → List AggregatePiece → Nat → Nat → Bool
+aggregate-replay-pieces? [] [] _ _ = True
+aggregate-replay-pieces? (EightInteger ∷ classes) (AggregateGP reg ∷ pieces) gp fp =
+  scalar-at gp scalar-gpr-arguments
+    | Nothing = False
+    | Just expected = register=? reg expected and aggregate-replay-pieces? classes pieces (S gp) fp
+aggregate-replay-pieces? (EightSSE ∷ classes) (AggregateSSE reg ∷ pieces) gp fp =
+  scalar-at fp scalar-xmm-arguments
+    | Nothing = False
+    | Just expected = xmm-equal? reg expected and aggregate-replay-pieces? classes pieces gp (S fp)
+aggregate-replay-pieces? _ _ _ _ = False
+
+aggregate-fit? : Nat → Nat → List EightbyteClass → Bool
+aggregate-fit? gp fp classes =
+  nat-leq? (nat-add gp (aggregate-gp-count classes)) 6 and
+  nat-leq? (nat-add fp (aggregate-sse-count classes)) 8
+
+aggregate-replay? : List AggregateValue → List AggregateLocation → Nat → Nat → Nat → Nat → Bool
+aggregate-replay? [] [] _ _ stack final = nat-equal? stack final
+aggregate-replay? (value ∷ values) (AggregateOnStack offset ∷ locations) gp fp stack final
+  | not (nat-equal? offset stack) -> False
+  | otherwise ->
+      aggregate-classify value
+        | AggregateMemory slots = aggregate-replay? values locations gp fp (nat-add stack slots) final
+        | AggregateRegisters classes = not (aggregate-fit? gp fp classes) and
+            aggregate-replay? values locations gp fp (nat-add stack (aggregate-chunks value)) final
+aggregate-replay? (value ∷ values) (AggregateInRegisters pieces ∷ locations) gp fp stack final =
+  aggregate-classify value
+    | AggregateMemory _ = False
+    | AggregateRegisters classes =
+        aggregate-fit? gp fp classes and aggregate-replay-pieces? classes pieces gp fp and
+        aggregate-replay? values locations (nat-add gp (aggregate-gp-count classes))
+          (nat-add fp (aggregate-sse-count classes)) stack final
+aggregate-replay? _ _ _ _ _ _ = False
+
+aggregate-plan-audit? : AggregateSignature → AggregatePlan → Bool
+aggregate-plan-audit? signature (AggregateArguments locations stack) =
+  aggregate-signature-valid? signature and
+    aggregate-replay? (aggregate-params signature) locations
+      (if aggregate-sret? (aggregate-result signature) then 1 else 0) 0 0 stack
+
+| Count only physical registers that the audited placement actually
+| consumed. A spilled record does not consume any bank slots.
+aggregate-piece-gp : List AggregatePiece → Nat
+aggregate-piece-gp [] = 0
+aggregate-piece-gp (AggregateGP _ ∷ rest) = S (aggregate-piece-gp rest)
+aggregate-piece-gp (_ ∷ rest) = aggregate-piece-gp rest
+
+aggregate-piece-sse : List AggregatePiece → Nat
+aggregate-piece-sse [] = 0
+aggregate-piece-sse (AggregateSSE _ ∷ rest) = S (aggregate-piece-sse rest)
+aggregate-piece-sse (_ ∷ rest) = aggregate-piece-sse rest
+
+aggregate-used-gp : List AggregateLocation → Nat
+aggregate-used-gp [] = 0
+aggregate-used-gp (AggregateOnStack _ ∷ rest) = aggregate-used-gp rest
+aggregate-used-gp (AggregateInRegisters pieces ∷ rest) =
+  nat-add (aggregate-piece-gp pieces) (aggregate-used-gp rest)
+
+aggregate-used-sse : List AggregateLocation → Nat
+aggregate-used-sse [] = 0
+aggregate-used-sse (AggregateOnStack _ ∷ rest) = aggregate-used-sse rest
+aggregate-used-sse (AggregateInRegisters pieces ∷ rest) =
+  nat-add (aggregate-piece-sse pieces) (aggregate-used-sse rest)
+
+;;; Reference transition in raw Monad for auditing the cursor macro.
+;;; Offsets are relative to the register-save area and to an arbitrary
+;;; eightbyte-aligned overflow base. A caller-valid cursor uses only
+;;; aligned bank offsets within the ABI ranges.
+data AggregateCursorState :: Set
+  AggregateCursorOffsets : Nat → Nat → Nat → AggregateCursorState
+
+data AggregateCursorPiece :: Set
+  CursorSavePiece : Nat → Nat → AggregateCursorPiece
+  CursorOverflowPiece : Nat → Nat → AggregateCursorPiece
+
+data AggregateCursorTransition :: Set
+  AggregateCursorStep : List AggregateCursorPiece → AggregateCursorState → AggregateCursorTransition
+
+aggregate-cursor-state-valid? : AggregateCursorState → Bool
+aggregate-cursor-state-valid? (AggregateCursorOffsets gp fp stack) =
+  nat-leq? gp 48 and nat-leq? 48 fp and nat-leq? fp 176 and
+    nat-equal? gp (aggregate-align gp 8) and nat-equal? fp (aggregate-align fp 16) and
+    nat-equal? stack (aggregate-align stack 8)
+
+aggregate-cursor-fits? : Nat → Nat → List EightbyteClass → Bool
+aggregate-cursor-fits? gp fp classes =
+  nat-leq? (nat-add gp (nat-mul 8 (aggregate-gp-count classes))) 48 and
+    nat-leq? (nat-add fp (nat-mul 16 (aggregate-sse-count classes))) 176
+
+aggregate-cursor-bank-pieces : AggregateValue → Nat → Nat → Nat → List EightbyteClass → List AggregateCursorPiece
+aggregate-cursor-bank-pieces _ _ _ _ [] = []
+aggregate-cursor-bank-pieces value index gp fp (EightInteger ∷ rest) =
+  CursorSavePiece gp (aggregate-chunk-width value index) ∷
+    aggregate-cursor-bank-pieces value (S index) (nat-add gp 8) fp rest
+aggregate-cursor-bank-pieces value index gp fp (EightSSE ∷ rest) =
+  CursorSavePiece fp (aggregate-chunk-width value index) ∷
+    aggregate-cursor-bank-pieces value (S index) gp (nat-add fp 16) rest
+
+aggregate-cursor-stack-pieces : AggregateValue → Nat → Nat → Nat → List AggregateCursorPiece
+aggregate-cursor-stack-pieces _ _ _ Z = []
+aggregate-cursor-stack-pieces value index stack (S remaining) =
+  CursorOverflowPiece stack (aggregate-chunk-width value index) ∷
+    aggregate-cursor-stack-pieces value (S index) (nat-add stack 8) remaining
+
+aggregate-cursor-stack-step : AggregateValue → AggregateCursorState → AggregateCursorTransition
+aggregate-cursor-stack-step value (AggregateCursorOffsets gp fp stack) =
+  let chunks = aggregate-chunks value in
+  AggregateCursorStep (aggregate-cursor-stack-pieces value 0 stack chunks)
+    (AggregateCursorOffsets gp fp (nat-add stack (nat-mul 8 chunks)))
+
+aggregate-cursor-register-step : AggregateValue → AggregateCursorState → List EightbyteClass → AggregateCursorTransition
+aggregate-cursor-register-step value (AggregateCursorOffsets gp fp stack) classes =
+  AggregateCursorStep (aggregate-cursor-bank-pieces value 0 gp fp classes)
+    (AggregateCursorOffsets (nat-add gp (nat-mul 8 (aggregate-gp-count classes)))
+      (nat-add fp (nat-mul 16 (aggregate-sse-count classes))) stack)
+
+aggregate-cursor-transition : AggregateValue → AggregateCursorState → Maybe AggregateCursorTransition
+aggregate-cursor-transition value state
+  | not (aggregate-valid? value and aggregate-record? value and aggregate-cursor-state-valid? state) -> Nothing
+  | otherwise ->
+      aggregate-classify value
+        | AggregateMemory _ = Just (aggregate-cursor-stack-step value state)
+        | AggregateRegisters classes = aggregate-cursor-class-step value state classes
+
+aggregate-cursor-class-step : AggregateValue → AggregateCursorState → List EightbyteClass → Maybe AggregateCursorTransition
+aggregate-cursor-class-step value (AggregateCursorOffsets gp fp stack) classes
+  | aggregate-cursor-fits? gp fp classes ->
+      Just (aggregate-cursor-register-step value (AggregateCursorOffsets gp fp stack) classes)
+  | otherwise -> Just (aggregate-cursor-stack-step value (AggregateCursorOffsets gp fp stack))

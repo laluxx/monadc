@@ -15,6 +15,26 @@
 #include <stdlib.h>
 #endif
 
+/* Optional header-only acceleration. The driver cache is private to the
+ * compiler binary, so builds without xxHash can use the portable hash. */
+#if defined(__linux__) && defined(__x86_64__) && defined(__has_include)
+#if __has_include(<xxhash.h>)
+/* Even debug builds scan the compiler, archive and every Core file on
+ * each launch. Optimize only the third-party SIMD implementation. */
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)
+#define MONAD_RESTORE_HASH_OPTIONS
+#pragma GCC push_options
+#pragma GCC optimize ("O3")
+#endif
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#ifdef MONAD_RESTORE_HASH_OPTIONS
+#pragma GCC pop_options
+#undef MONAD_RESTORE_HASH_OPTIONS
+#endif
+#endif
+#endif
+
 #include "buildsystem.h"
 #include "bytecode.h"
 #include "cli.h"
@@ -1248,6 +1268,21 @@ static void registry_free_all(bool retain_core) {
     m = next;
   }
   g_compiled = retained;
+}
+
+const char **repl_get_compiled_source_paths(void) {
+  size_t n = 0;
+  for (CompiledModule *m = g_compiled; m; m = m->next)
+    n++;
+  const char **paths = malloc(sizeof(char *) * (n + 1));
+  if (!paths)
+    return NULL;
+  size_t i = 0;
+  for (CompiledModule *m = g_compiled; m; m = m->next)
+    if (m->source_identity)
+      paths[i++] = m->source_identity;
+  paths[i] = NULL;
+  return paths;
 }
 
 const char **repl_get_compiled_obj_paths(void) {
@@ -7267,6 +7302,87 @@ void cmd_eval(CompilerFlags *flags) {
   exit(ok ? 0 : 1);
 }
 
+/* A top-level word entry selects the owned dialect. Keep ordinary programs,
+ * compiler services and explicit LLVM requests on their existing path. */
+static bool owned_word_entry(const CompilerFlags *flags) {
+#if defined(__linux__) && defined(__x86_64__)
+  if (flags->backend_explicit || !flags->input_file ||
+      (flags->mode != CMD_COMPILE && flags->mode != CMD_RUN) ||
+      flags->emit_ir || flags->emit_bc || flags->emit_asm || flags->emit_obj ||
+      flags->emit_json || flags->emit_typst || flags->emit_bytecode ||
+      flags->test_mode || flags->jit || flags->start_repl)
+    return false;
+  struct stat st;
+  if (stat(flags->input_file, &st) || !S_ISREG(st.st_mode))
+    return false;
+  char *source = read_file(flags->input_file);
+  bool found = source && wisp_has_word_entry(source);
+  free(source);
+  return found;
+#else
+  (void)flags;
+  return false;
+#endif
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static uint64_t owned_file_fingerprint(const char *path) {
+#if defined(XXH_VERSION_NUMBER) && XXH_VERSION_NUMBER >= 800
+  FILE *file = fopen(path, "rb");
+  if (!file) return 0;
+  XXH3_state_t state;
+  XXH3_INITSTATE(&state);
+  XXH3_64bits_reset(&state);
+  unsigned char buffer[32768];
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0)
+    XXH3_64bits_update(&state, buffer, count);
+  uint64_t hash = XXH3_64bits_digest(&state);
+  bool valid = !ferror(file);
+  fclose(file);
+  return valid ? (hash ? hash : 1) : 0;
+#else
+  return file_content_fingerprint(path);
+#endif
+}
+
+/* The executable is already cached by the entire Core inventory. Never
+ * link it against objects produced for a different constructor layout.
+ * The bootstrap's flat object directory is private to this process. */
+static bool build_owned_driver(CompilerFlags *bootstrap, const char *cache) {
+  const char *previous = getenv("MONAD_CORE_CACHE");
+  char *saved = previous ? strdup(previous) : NULL;
+  if (previous && !saved) return false;
+  char *objects = path_join_dup(cache, "bootstrap-XXXXXX");
+  if (!objects || !mkdtemp(objects)) {
+    free(objects);
+    free(saved);
+    return false;
+  }
+  bool built = false;
+  if (monad_setenv("MONAD_CORE_CACHE", objects) == 0) {
+    built = compile(bootstrap);
+    if (saved) monad_setenv("MONAD_CORE_CACHE", saved);
+    else monad_unsetenv("MONAD_CORE_CACHE");
+  }
+  free(saved);
+  DIR *directory = opendir(objects);
+  if (directory) {
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+      if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+      char *file = path_join_dup(objects, entry->d_name);
+      if (file) unlink(file);
+      free(file);
+    }
+    closedir(directory);
+  }
+  rmdir(objects);
+  free(objects);
+  return built;
+}
+#endif
+
 /* Bootstrap the source-owned backend once per exact compiler/runtime/Core
  * input set. The resulting process compiles user source without LLVM or a
  * host assembler/linker. Every failed stage is returned to the caller. */
@@ -7279,19 +7395,27 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
 #else
   if (!flags->input_file ||
       (flags->mode != CMD_COMPILE && flags->mode != CMD_RUN) ||
-      flags->emit_ir || flags->emit_bc || flags->emit_asm || flags->emit_obj ||
+      flags->emit_ir || flags->emit_bc || flags->emit_asm ||
+      (flags->emit_obj && (flags->mode != CMD_COMPILE || flags->run_after_compile)) ||
       flags->emit_json || flags->emit_typst || flags->emit_bytecode ||
       flags->test_mode || flags->jit || flags->start_repl) {
     emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
                       flags->input_file, NULL,
                       "--backend=x86-64 accepts SOURCE.mon [-o EXECUTABLE] "
-                      "or run SOURCE.mon; emit/test/interactive modes are unsupported");
+                      "or run SOURCE.mon or --emit-obj SOURCE.mon [-o FILE.o]");
     return 1;
   }
   char *core = monad_core_dir();
   char *entry = core ? path_join_dup(core, "Compiler/Driver/NativeCli.mon") : NULL;
   char *output = flags->output_name ? strdup(flags->output_name)
                                    : get_default_executable_path(flags->input_file);
+  if (output && flags->emit_obj && !flags->output_name) {
+    size_t size = strlen(output) + 3;
+    char *object = malloc(size);
+    if (object) snprintf(object, size, "%s.o", output);
+    free(output);
+    output = object;
+  }
   struct stat source_info, output_info;
   if (!output || (stat(flags->input_file, &source_info) == 0 &&
       stat(output, &output_info) == 0 && source_info.st_dev == output_info.st_dev &&
@@ -7314,13 +7438,21 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
   char self[4096] = {0};
   ssize_t self_length = readlink("/proc/self/exe", self, sizeof(self) - 1);
   if (self_length > 0) self[self_length] = '\0';
-  uint64_t fingerprint = file_content_fingerprint(self[0] ? self : g_program_path);
+  uint64_t fingerprint = owned_file_fingerprint(self[0] ? self : g_program_path);
   char *runtime = runtime_archive_path();
-  fingerprint ^= file_content_fingerprint(runtime);
+  uint64_t runtime_hash = runtime ? owned_file_fingerprint(runtime) : 0;
+  if (!fingerprint || !runtime_hash) inventoried = false;
+  fingerprint ^= runtime_hash;
   free(runtime);
-  for (size_t i = 0; i < sources.count; i++) {
-    fingerprint ^= file_content_fingerprint(sources.items[i]);
-    fingerprint *= UINT64_C(1099511628211);
+  for (size_t i = 0; inventoried && i < sources.count; i++) {
+    /* Include relative paths: a rename can change import resolution even
+     * when all file bytes and their sort order remain identical. */
+    const char *relative = sources.items[i] + strlen(core);
+    for (const unsigned char *p = (const unsigned char *)relative; *p; p++)
+      fingerprint = (fingerprint ^ *p) * UINT64_C(1099511628211);
+    uint64_t content = owned_file_fingerprint(sources.items[i]);
+    if (!content) inventoried = false;
+    fingerprint = (fingerprint ^ content) * UINT64_C(1099511628211);
   }
   header_paths_free(&sources);
   char *parent = dirname_dup(core);
@@ -7378,7 +7510,7 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     bootstrap.output_name = temporary;
     bootstrap.optimization_level = 2;
     bootstrap.diagnostic_policy = flags->diagnostic_policy;
-    bool built = compile(&bootstrap);
+    bool built = build_owned_driver(&bootstrap, cache);
     monad_setenv("CPATH", saved_includes ? saved_includes : "");
     free(saved_includes); free(includes);
     if (!built || !file_exists(temporary) || monad_replace_file(temporary, compiler) != 0) {
@@ -7389,7 +7521,8 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     free(temporary);
   }
   {
-    char *arguments[] = {compiler, flags->input_file, "-o", output, core, NULL};
+    char *arguments[] = {compiler, flags->input_file, flags->emit_obj ? "-c" : "-o",
+                         output, core, NULL};
     status = host_process_run(compiler, arguments);
     if (status < 0) {
       emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
@@ -7455,7 +7588,7 @@ int main(int argc, char **argv) {
   reader_syntax_set_diagnostic_policy(&flags.diagnostic_policy);
   env_require_explicit_effect_arrows(!flags.allow_implicit_effects);
   g_active_build_flags = &flags;
-  if (flags.native_x86_64)
+  if (flags.native_x86_64 || owned_word_entry(&flags))
     return compile_owned_x86_64(&flags);
   switch (flags.mode) {
   case CMD_REPL:

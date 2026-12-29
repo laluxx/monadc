@@ -1,0 +1,310 @@
+;;; WideABI.mon --- Cycle 49 named SysV V256 contracts.
+;;; These are native Boolean canaries, not assertions that Python has
+;;; typechecked Monad. The independent C oracle lives in optimize_cycle49.py.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Test.X64.WideVector
+
+module Compiler.Test.X64.WideABI where
+
+abi49-i : ScalarType
+abi49-i = ScalarVector256 I64x4
+
+abi49-f : ScalarType
+abi49-f = ScalarVector256 F64x4
+
+abi49-v : ScalarType
+abi49-v = ScalarVector128 I64x2
+
+abi49-avx : FPFeature
+abi49-avx = ObservedVectorTarget wide48-avx-state
+
+abi49-avx2 : FPFeature
+abi49-avx2 = ObservedVectorTarget wide48-state
+
+abi49-nine : List ScalarType
+abi49-nine = [abi49-i,abi49-i,abi49-i,abi49-i,abi49-i,abi49-i,abi49-i,abi49-i,abi49-i]
+
+abi49-mixed : List ScalarType
+abi49-mixed = [ScalarI64,abi49-i,ScalarF64,abi49-f,ScalarF32,abi49-v,abi49-i,ScalarI64,abi49-f,ScalarF64,
+               ScalarF32,abi49-i,abi49-v,abi49-f,ScalarF64]
+
+abi49-shared-bank-law : Bool
+abi49-shared-bank-law =
+  scalar-argument-locations (scalar-classify abi49-mixed)
+    | [ScalarGPR RDI,ScalarYMM XMM0,ScalarXMM XMM1,ScalarYMM XMM2,ScalarXMM XMM3,ScalarXMM XMM4,
+       ScalarYMM XMM5,ScalarGPR RSI,ScalarYMM XMM6,ScalarXMM XMM7,
+       ScalarStack 0,ScalarStack 4,ScalarStack 8,ScalarStack 12,ScalarStack 16] = True
+    | _ = False
+
+abi49-wide-stack-size-law : Bool
+abi49-wide-stack-size-law =
+  let plan = scalar-classify abi49-mixed in
+  scalar-wide-stack? plan and nat-equal? (scalar-stack-count plan) 17 and
+  nat-equal? (scalar-outgoing-size plan) 160
+
+abi49-ninth-argument-law : Bool
+abi49-ninth-argument-law =
+  let plan = scalar-classify abi49-nine in
+  scalar-wide-stack? plan and nat-equal? (scalar-stack-count plan) 4 and
+  nat-equal? (scalar-outgoing-size plan) 32
+
+abi49-register-only-law : Bool
+abi49-register-only-law =
+  let plan = scalar-classify [abi49-i,ScalarF64,abi49-f,abi49-v] in
+  not (scalar-wide-stack? plan) and nat-equal? (scalar-outgoing-size plan) 0
+
+abi49-old-padding-law : Bool
+abi49-old-padding-law =
+  let plan = scalar-classify [ScalarF32,ScalarF64,ScalarF64,ScalarF64,ScalarF64,ScalarF64,ScalarF64,ScalarF64,ScalarF32] in
+  not (scalar-wide-stack? plan) and nat-equal? (scalar-outgoing-size plan) 16
+
+abi49-register-return-law : Bool
+abi49-register-return-law =
+  scalar-return-location abi49-f
+    | ScalarYMM XMM0 = True
+    | _ = False
+
+abi49-align-round-law : Bool
+abi49-align-round-law =
+  nat-equal? (scalar-align-wide-slot 0) 0 and
+  nat-equal? (scalar-align-wide-slot 1) 4 and
+  nat-equal? (scalar-align-wide-slot 2) 4 and
+  nat-equal? (scalar-align-wide-slot 3) 4 and
+  nat-equal? (scalar-align-wide-slot 4) 4 and
+  nat-equal? (scalar-align-wide-slot 5) 8
+
+abi49-reserve-law : Bool
+abi49-reserve-law =
+  scalar-encode-aligned-reserve 64
+    | Right [73,137,227,72,131,236,80,72,131,228,224,76,137,92,36,64] = True
+    | _ = False
+
+abi49-release-law : Bool
+abi49-release-law =
+  scalar-encode-aligned-release 64
+    | Right [72,139,100,36,64] = True
+    | _ = False
+
+abi49-invalid-reserve-law : Bool
+abi49-invalid-reserve-law =
+  not (scalar-valid-wide-reserve? 0) and not (scalar-valid-wide-reserve? 48) and
+  not (scalar-valid-wide-reserve? 1048576) and scalar-valid-wide-reserve? 32
+
+abi49-home : EffectiveAddress
+abi49-home = BaseAddress RBP (negsuc 31)
+
+abi49-feature-gated-load-law : Bool
+abi49-feature-gated-load-law =
+  scalar-encode-machine-for LegacySSE2Packed (ScalarYMMRead XMM0 abi49-home)
+    | Left _ = True
+    | _ = False
+
+abi49-feature-gated-cleanup-law : Bool
+abi49-feature-gated-cleanup-law =
+  scalar-encode-machine-for (ObservedVectorTarget (VectorObservation 7 469762048 32 2)) ScalarClearUpper
+    | Left _ = True
+    | _ = False
+
+abi49-encode-load-law : Bool
+abi49-encode-load-law =
+  scalar-encode-machine-for abi49-avx (ScalarYMMRead XMM0 abi49-home)
+    | Right [197,254,111,69,224] = True
+    | _ = False
+
+abi49-encode-store-law : Bool
+abi49-encode-store-law =
+  scalar-encode-machine-for abi49-avx (ScalarYMMWrite abi49-home XMM0)
+    | Right [197,254,127,69,224] = True
+    | _ = False
+
+abi49-snapshot-law : Bool
+abi49-snapshot-law =
+  scalar-snapshot abi49-i abi49-home (ScalarYMM XMM7)
+    | Right [ScalarYMMWrite _ XMM7] = True
+    | _ = False
+
+abi49-stack-snapshot-law : Bool
+abi49-stack-snapshot-law =
+  scalar-snapshot abi49-i abi49-home (ScalarStack 4)
+    | Right [ScalarYMMRead XMM15 (BaseAddress RBP (pos 48)),ScalarYMMWrite _ XMM15] = True
+    | _ = False
+
+abi49-stack-send-law : Bool
+abi49-stack-send-law =
+  scalar-send abi49-f abi49-home (ScalarStack 4)
+    | Right [ScalarYMMRead XMM15 _,ScalarYMMWrite (BaseAddress RSP (pos 32)) XMM15] = True
+    | _ = False
+
+abi49-snapshot-cleanup-law : Bool
+abi49-snapshot-cleanup-law =
+  scalar-snapshot-cleanup abi49-nine
+    | [ScalarClearUpper] = True
+    | _ = False
+
+abi49-return-no-cleanup-law : Bool
+abi49-return-no-cleanup-law =
+  scalar-abi-return abi49-i abi49-home
+    | [ScalarYMMRead XMM0 _] = True
+    | _ = False
+
+abi49-call-result-law : Bool
+abi49-call-result-law =
+  scalar-call-result abi49-i
+    | [ScalarYMMToPair] = True
+    | _ = False
+
+abi49-capture-law : Bool
+abi49-capture-law =
+  scalar-capture-result abi49-i abi49-home [ScalarDirectCall "callee49",ScalarYMMToPair]
+    | [ScalarDirectCall _,ScalarYMMCaptureHome _] = True
+    | _ = False
+
+abi49-capture-bytes-law : Bool
+abi49-capture-bytes-law =
+  scalar-encode-machine-for abi49-avx (ScalarYMMCaptureHome abi49-home)
+    | Right [197,254,127,69,224,197,248,119] = True
+    | _ = False
+
+abi49-staging-safe-law : Bool
+abi49-staging-safe-law =
+  scalar-staging-operation? (ScalarYMMRead XMM7 abi49-home) and
+  not (scalar-staging-operation? ScalarClearUpper) and
+  not (scalar-staging-operation? ScalarYMMToPair) and
+  not (scalar-staging-operation? (ScalarWide (WideLoad abi49-home)))
+
+abi49-audit-slots-law : Bool
+abi49-audit-slots-law =
+  let state = ScalarAlignedStaging 64 [ScalarSlot 0 8,ScalarSlot 4 32] in
+  scalar-outgoing-slot? state 32 32 and
+  not (scalar-outgoing-slot? state 32 8) and
+  not (scalar-outgoing-slot? state 16 32) and
+  not (scalar-outgoing-slot? state 8 64)
+
+abi49-audit-transition? : List ScalarMachine → Bool
+abi49-audit-transition? machine =
+  scalar-audit-machine-tail [ScalarContract "callee49" abi49-nine abi49-i]
+    (ScalarBounds [abi49-i] 32 []) 0 ScalarIdle ["callee49"] machine
+    | Left _ = False
+    | Right _ = True
+
+abi49-staged : List ScalarMachine
+abi49-staged =
+  [ScalarYMMRead XMM0 abi49-home,ScalarYMMRead XMM1 abi49-home,
+   ScalarYMMRead XMM2 abi49-home,ScalarYMMRead XMM3 abi49-home,
+   ScalarYMMRead XMM4 abi49-home,ScalarYMMRead XMM5 abi49-home,
+   ScalarYMMRead XMM6 abi49-home,ScalarYMMRead XMM7 abi49-home,
+   ScalarYMMRead XMM15 abi49-home,ScalarYMMWrite (BaseAddress RSP (pos 0)) XMM15]
+
+abi49-audit-aligned-law : Bool
+abi49-audit-aligned-law = abi49-audit-transition?
+  ([ScalarReserveAlignedStack 32] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseAlignedStack 32,ScalarYMMToPair,ScalarLeaveFrame])
+
+abi49-audit-capture-law : Bool
+abi49-audit-capture-law = abi49-audit-transition?
+  ([ScalarReserveAlignedStack 32] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseAlignedStack 32,ScalarYMMCaptureHome abi49-home,ScalarLeaveFrame])
+
+abi49-audit-wrong-alignment-law : Bool
+abi49-audit-wrong-alignment-law = not (abi49-audit-transition?
+  ([ScalarReserveStack 32] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseStack 32,ScalarYMMToPair,ScalarLeaveFrame]))
+
+abi49-audit-no-result-law : Bool
+abi49-audit-no-result-law = not (abi49-audit-transition?
+  ([ScalarReserveAlignedStack 32] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseAlignedStack 32,ScalarLeaveFrame]))
+
+abi49-audit-clear-before-capture-law : Bool
+abi49-audit-clear-before-capture-law = not (abi49-audit-transition?
+  ([ScalarReserveAlignedStack 32] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseAlignedStack 32,ScalarClearUpper,ScalarYMMToPair,ScalarLeaveFrame]))
+
+abi49-audit-clear-during-staging-law : Bool
+abi49-audit-clear-during-staging-law = not (abi49-audit-transition?
+  ([ScalarReserveAlignedStack 32,ScalarClearUpper] ++ abi49-staged ++ [ScalarDirectCall "callee49",
+    ScalarReleaseAlignedStack 32,ScalarYMMToPair,ScalarLeaveFrame]))
+
+abi49-audit-missing-arguments-law : Bool
+abi49-audit-missing-arguments-law = not (abi49-audit-transition?
+  [ScalarReserveAlignedStack 32,ScalarDirectCall "callee49",
+   ScalarReleaseAlignedStack 32,ScalarYMMToPair,ScalarLeaveFrame])
+
+abi49-audit-wrong-register-law : Bool
+abi49-audit-wrong-register-law = not (scalar-stage-match? (StageVectorRead 32 XMM0)
+  (ScalarYMMRead XMM1 abi49-home))
+
+abi49-audit-wrong-width-law : Bool
+abi49-audit-wrong-width-law = not (scalar-stage-match? (StageVectorRead 32 XMM0)
+  (ScalarPacked (PackedLoad XMM0 abi49-home)))
+
+abi49-audit-wrong-slot-law : Bool
+abi49-audit-wrong-slot-law = not (scalar-stage-match? (StageVectorStore 32 0)
+  (ScalarYMMWrite (BaseAddress RSP (pos 32)) XMM15))
+
+abi49-callee : ScalarFunction
+abi49-callee = ScalarDefinition "callee49" abi49-nine
+  [WideBinary I64x4 PackedAdd (FPParameter 0) (FPParameter 8)] abi49-i (FPLocal 0)
+
+abi49-main : ScalarFunction
+abi49-main = ScalarDefinition "main" []
+  [ScalarBits abi49-i 20,ScalarBits abi49-i 22,
+   ScalarCall "callee49" [FPLocal 0,FPLocal 1,FPLocal 1,FPLocal 1,FPLocal 1,FPLocal 1,FPLocal 1,FPLocal 1,FPLocal 1],
+   WideExtract64 I64x4 (FPLocal 2) 0] ScalarI64 (FPLocal 3)
+
+abi49-source-gated-law : Bool
+abi49-source-gated-law =
+  scalar-check-module LegacySSE2Packed [abi49-callee,abi49-main]
+    | Left WideABIUnavailable = True
+    | _ = False
+
+abi49-image? : FPFeature → Bool
+abi49-image? feature =
+  compile-scalar-executable feature "main" [abi49-callee,abi49-main]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable feature "main" [abi49-callee,abi49-main] (static-executable-bytes image)
+          | Right _ = True
+          | _ = False
+
+abi49-avx-image-law : Bool
+abi49-avx-image-law = abi49-image? abi49-avx
+
+abi49-avx2-image-law : Bool
+abi49-avx2-image-law = abi49-image? abi49-avx2
+
+abi49-cfg-image-law : Bool
+abi49-cfg-image-law =
+  compile-cfg-executable abi49-avx "main" [cfg-from-scalar abi49-callee,cfg-from-scalar abi49-main]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable abi49-avx "main" [cfg-from-scalar abi49-callee,cfg-from-scalar abi49-main]
+          (static-executable-bytes image)
+          | Right _ = True
+          | _ = False

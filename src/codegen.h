@@ -74,6 +74,10 @@ typedef struct CodegenContext {
   int current_closure_param_count;
   bool tail_profile_closed;
   bool repl_host_globals;
+  /* Editor dialect.  A bare reference to a procedure without parameters is
+   * the procedure itself and only (f) calls it; `when' and `unless' return
+   * their last body value. */
+  bool lisp_semantics;
   bool live_debug;
   int optimization_level;
   MonDiagnosticPolicy diagnostic_policy;
@@ -181,5 +185,8 @@ void mono_cache_insert(MonoCache *cache, const char *fn_name, Type **type_args,
                        int type_arg_count, LLVMValueRef fn,
                        const char *specialized_name);
 void mono_cache_free(MonoCache *cache);
+
+/* For `reader_set_error_recovery'; CONTEXT is a CodegenContext. */
+void codegen_recover_reader_error(void *context, const char *message);
 
 #endif // CODEGEN_H

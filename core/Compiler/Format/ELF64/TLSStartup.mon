@@ -1,0 +1,95 @@
+;;; Checked fixed AMD64 Linux initial-thread startup, no host C runtime.
+;;; movabs template,RSI ; movabs block,RDI ; mov ECX,filesz ; CLD ; REP MOVSB
+;;; movabs TP,RSI ; mov [RSI],RSI ; ARCH_SET_FS via arch_prctl ; test result
+;;; jne explicit exit(127) ; ordinary 16-byte call/exit/UD2 tail.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.TLSImage
+
+module Compiler.Format.ELF64.TLSStartup where
+
+tls-startup-prefix : ByteVector
+tls-startup-prefix =
+  [72,190] ++ zero-bytes 8 ++ [72,191] ++ zero-bytes 8 ++
+  [185] ++ zero-bytes 4 ++ [252,243,164] ++ [72,190] ++ zero-bytes 8 ++
+  [72,137,54,184,158,0,0,0,191,2,16,0,0,15,5,72,133,192,117,16]
+
+tls-startup-fail : ByteVector
+tls-startup-fail = [191,127,0,0,0,184,60,0,0,0,15,5,15,11]
+
+tls-startup-skeleton : ByteVector
+tls-startup-skeleton = tls-startup-prefix ++ static-startup ++ tls-startup-fail
+
+tls-startup-entry-field : Nat
+tls-startup-entry-field = 59
+
+tls-startup-size : Nat
+tls-startup-size = 88
+
+data TLSStartupError :: Set
+  TLSStartupByteFailure : ByteError → TLSStartupError
+  TLSStartupShape : TLSStartupError
+  TLSStartupEntryMismatch : TLSStartupError
+  TLSStartupFieldMismatch : Nat → TLSStartupError
+
+data TLSStartupField :: Set
+  TLSStartupAt : Nat → Nat → Nat → TLSStartupField
+
+tls-startup-fields : TLSImagePlan → List TLSStartupField
+tls-startup-fields image =
+  [TLSStartupAt 2 8 (tls-image-template-address image),
+   TLSStartupAt 12 8 (tls-image-block-address image),
+   TLSStartupAt 21 4 (tls-image-template-file image),
+   TLSStartupAt 30 8 (tls-image-thread-pointer image)]
+
+tls-startup-patch-fields : List TLSStartupField → ByteVector → Either TLSStartupError ByteVector
+tls-startup-patch-fields [] bytes = Right bytes
+tls-startup-patch-fields (TLSStartupAt at width value ∷ rest) bytes
+  | not (slice-zero? at width bytes) -> Left TLSStartupShape
+  | otherwise ->
+      write-unsigned width value
+        | Left err = Left (TLSStartupByteFailure err)
+        | Right field =
+            patch-range at field bytes
+              | Left err = Left (TLSStartupByteFailure err)
+              | Right patched = tls-startup-patch-fields rest patched
+
+tls-startup-bytes : TLSImagePlan → Either TLSStartupError ByteVector
+tls-startup-bytes image
+  | not (tls-image-geometry? image and nat-equal? (length tls-startup-skeleton) tls-startup-size and
+         nat-equal? (length tls-startup-prefix) 58) -> Left TLSStartupShape
+  | otherwise -> tls-startup-patch-fields (tls-startup-fields image) tls-startup-skeleton
+
+| The checker masks only the four admitted immediates after independently
+| reading their unsigned values. The relative entry field is checked by
+| reconstructing its destination; all opcodes, the failure branch,
+| syscall numbers, architectural register operands and exit tail must
+| match the fixed skeleton. It never trusts a candidate startup extent.
+tls-startup-check-mask : List TLSStartupField → ByteVector → Either TLSStartupError ByteVector
+tls-startup-check-mask [] bytes = Right bytes
+tls-startup-check-mask (TLSStartupAt at width value ∷ rest) bytes
+  | not (field-is at width value bytes) -> Left (TLSStartupFieldMismatch at)
+  | otherwise ->
+      patch-range at (zero-bytes width) bytes
+        | Left err = Left (TLSStartupByteFailure err)
+        | Right masked = tls-startup-check-mask rest masked
+
+tls-check-startup : TLSImagePlan → Nat → ByteVector → Either TLSStartupError ()
+tls-check-startup image entry text
+  | not (nat-leq? tls-startup-size (length text)) -> Left TLSStartupShape
+  | not (static-read-call? tls-startup-entry-field entry text) -> Left TLSStartupEntryMismatch
+  | otherwise ->
+      tls-startup-check-mask (tls-startup-fields image) (take-octets tls-startup-size text)
+        | Left err = Left err
+        | Right masked =
+            patch-range tls-startup-entry-field (zero-bytes 4) masked
+              | Left err = Left (TLSStartupByteFailure err)
+              | Right bytes =
+                  if byte-vector=? bytes tls-startup-skeleton then Right () else Left TLSStartupShape

@@ -1,0 +1,362 @@
+;;; Cycle 61 native obligations. Native monadc evaluation remains a
+;;; separate gate from the Linux execution of the Python reference.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalImage
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Format.ELF64.TLSLayout
+import Compiler.Format.ELF64.TLSImage
+import Compiler.Format.ELF64.TLSStartup
+import Compiler.Format.ELF64.TLSLink
+import Compiler.Driver.Globals
+
+module Compiler.Test.X64.TLSExecutable where
+
+tls61-small-plan : Either TLSImageError TLSImagePlan
+tls61-small-plan =
+  global-segment-memory-plan 133 1 1 1
+    | Left err = Left (TLSImageOrdinaryFailure err)
+    | Right ordinary = tls-image-plan ordinary 8 8 8 8
+
+tls61-small-plan-law : Bool
+tls61-small-plan-law =
+  tls61-small-plan
+    | Left _ = False
+    | Right image =
+        tls-image-geometry? image and
+        nat-equal? (tls-image-block-address image) 4206600 and
+        nat-equal? (tls-image-thread-pointer image) 4206608 and
+        nat-equal? (tls-image-template-at image) 16384 and
+        nat-equal? (tls-image-template-address image) 4210688 and
+        nat-equal? (global-rw-memory-size (tls-image-segments image)) 80
+
+tls61-low-alignment-law : Bool
+tls61-low-alignment-law =
+  global-segment-memory-plan 133 1 1 1
+    | Left _ = False
+    | Right ordinary =
+        tls-image-plan ordinary 0 7 1 7
+          | Left _ = False
+          | Right image =
+              tls-image-aligned? (tls-image-thread-pointer image) 16 and
+                nat-equal? (tls-image-block-size image) 7 and
+                nat-equal? (tls-image-template-file image) 0 and
+                nat-equal? (tls-image-template-physical image) 1
+
+tls61-invalid-rounded-law : Bool
+tls61-invalid-rounded-law =
+  global-segment-memory-plan 1 1 1 1
+    | Left _ = False
+    | Right ordinary =
+        tls-image-plan ordinary 0 9 8 9
+          | Left TLSImageBounds = True
+          | _ = False
+
+tls61-template-file-bound-law : Bool
+tls61-template-file-bound-law =
+  global-segment-memory-plan 1 1 1 1
+    | Left _ = False
+    | Right ordinary =
+        tls-image-plan ordinary 9 8 8 8
+          | Left TLSImageBounds = True
+          | _ = False
+
+tls61-large-plan-law : Bool
+tls61-large-plan-law =
+  global-segment-memory-plan 1 1 0 8193
+    | Left _ = False
+    | Right ordinary =
+        tls-image-plan ordinary 0 16777216 4096 16777216
+          | Left _ = False
+          | Right image =
+              tls-image-geometry? image and
+                nat-equal? (tls-image-template-at image) 16384 and
+                nat-equal? (tls-image-file-size image) 16385 and
+                nat-leq? 16777216 (global-rw-memory-size (tls-image-segments image)) and
+                nat-leq? (nat-add (tls-image-thread-pointer image) 64) (tls-image-template-address image)
+
+tls61-startup-size-law : Bool
+tls61-startup-size-law =
+  nat-equal? (length tls-startup-prefix) 58 and nat-equal? (length tls-startup-skeleton) 88 and
+    nat-equal? tls-startup-entry-field 59 and field-is 58 1 232 tls-startup-skeleton and
+    field-is 56 1 117 tls-startup-skeleton and field-is 57 1 16 tls-startup-skeleton and
+    field-is 74 1 191 tls-startup-skeleton and field-is 75 4 127 tls-startup-skeleton
+
+tls61-startup-bytes-law : Bool
+tls61-startup-bytes-law =
+  tls61-small-plan
+    | Left _ = False
+    | Right image =
+        tls-startup-bytes image
+          | Left _ = False
+          | Right bytes =
+              byte-vector=? bytes
+                [72,190,0,64,64,0,0,0,0,0,72,191,8,48,64,0,0,0,0,0,
+                 185,8,0,0,0,252,243,164,72,190,16,48,64,0,0,0,0,0,
+                 72,137,54,184,158,0,0,0,191,2,16,0,0,15,5,72,133,192,117,16,
+                 232,0,0,0,0,137,199,184,60,0,0,0,15,5,15,11,
+                 191,127,0,0,0,184,60,0,0,0,15,5,15,11]
+
+tls61-startup-envelope-law : Bool
+tls61-startup-envelope-law =
+  tls61-small-plan
+    | Left _ = False
+    | Right image =
+        tls-startup-bytes image
+          | Left _ = False
+          | Right bytes =
+              static-patch-call "main" tls-startup-entry-field 96 bytes
+                | Left _ = False
+                | Right linked =
+                    tls-check-startup image 96 linked
+                      | Right _ = True
+                      | _ = False
+
+tls61-copy-count-law : Bool
+tls61-copy-count-law =
+  tls61-small-plan
+    | Left _ = False
+    | Right image =
+        tls-startup-bytes image
+          | Left _ = False
+          | Right bytes =
+              static-patch-call "main" tls-startup-entry-field 96 bytes
+                | Left _ = False
+                | Right linked =
+                    patch-range 21 [9] linked
+                      | Left _ = False
+                      | Right changed =
+                          tls-check-startup image 96 changed
+                            | Left (TLSStartupFieldMismatch 21) = True
+                            | _ = False
+
+tls61-failure-branch-law : Bool
+tls61-failure-branch-law =
+  tls61-small-plan
+    | Left _ = False
+    | Right image =
+        tls-startup-bytes image
+          | Left _ = False
+          | Right bytes =
+              static-patch-call "main" tls-startup-entry-field 96 bytes
+                | Left _ = False
+                | Right linked =
+                    patch-range 57 [0] linked
+                      | Left _ = False
+                      | Right changed =
+                          tls-check-startup image 96 changed
+                            | Left TLSStartupShape = True
+                            | _ = False
+
+tls61-definitions : List GlobalDefinition
+tls61-definitions =
+  [GlobalTLSObject "counter61" ScalarI64 (GlobalBits 17),
+   GlobalTLSStorage "zero61" 8193 4096 GlobalZeroFill,
+   GlobalObject "normal61" ScalarI64 True (GlobalBits 19),
+   GlobalObject "alias61" ScalarPtr False (GlobalDataPointer "normal61" 0),
+   GlobalStorage "ordinary_bss61" 4097 4096 True GlobalZeroFill]
+
+tls61-functions : List ScalarFunction
+tls61-functions =
+  [ScalarDefinition "main" []
+    [ScalarTLSLoad "counter61" ScalarI64,
+     ScalarGlobalLoad "alias61" ScalarPtr,
+     ScalarPointerLoad ScalarI64 (FPLocal 1),
+     ScalarWordBinary Add (FPLocal 0) (FPLocal 2),
+     ScalarTLSStore "counter61" ScalarI64 (FPLocal 3),
+     ScalarCall "helper61" []] ScalarI64 (FPLocal 5),
+   ScalarDefinition "helper61" [] [ScalarTLSLoad "counter61" ScalarI64] ScalarI64 (FPLocal 0)]
+
+tls61-cfg-source : TypedCFGFunction
+tls61-cfg-source = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarTLSAddress "counter61")] (CFGJump (CFGEdge 1 [FPLocal 0])),
+   CFGBlock [ScalarPtr] [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 0))] (CFGReturn (FPLocal 0))]
+  ScalarI64
+
+tls61-compiled : Either GlobalCompileError GlobalExecutable
+tls61-compiled = compile-global-scalar-executable LegacySSE2 "main" [] tls61-definitions tls61-functions
+
+tls61-cfg-compiled : Either GlobalCompileError GlobalExecutable
+tls61-cfg-compiled = compile-global-cfg-executable LegacySSE2 "main" [] tls61-definitions [tls61-cfg-source]
+
+tls61-scalar-law : Bool
+tls61-scalar-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        global-tls-image-plan (global-executable-layout executable)
+          | Just _ = True
+          | _ = False
+
+tls61-cfg-law : Bool
+tls61-cfg-law =
+  tls61-cfg-compiled
+    | Left _ = False
+    | Right executable =
+        verify-global-cfg-executable LegacySSE2 "main" [] tls61-definitions [tls61-cfg-source]
+          (global-executable-bytes executable)
+          | Right _ = True
+          | _ = False
+
+tls61-verify-law : Bool
+tls61-verify-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        verify-global-scalar-executable LegacySSE2 "main" [] tls61-definitions tls61-functions
+          (global-executable-bytes executable)
+          | Right _ = True
+          | _ = False
+
+tls61-role-domain-law : Bool
+tls61-role-domain-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        let layout = global-executable-layout executable in
+        global-find-symbol "counter61" layout
+          | Nothing =
+              global-find-symbol "normal61" layout
+                | Just (GlobalObjectAt _ 8) = True
+                | _ = False
+          | _ = False
+
+tls61-header-law : Bool
+tls61-header-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        let file = global-executable-bytes executable in
+        global-tls-image-plan (global-executable-layout executable)
+          | Nothing = False
+          | Just image =
+              field-is 56 2 6 file and
+              field-is 232 4 1 file and field-is 236 4 4 file and
+              field-is 344 4 7 file and field-is 348 4 4 file and
+              field-is 352 8 (tls-image-template-at image) file and
+              field-is 360 8 (tls-image-template-address image) file and
+              field-is 376 8 8 file and field-is 384 8 12289 file and
+              field-is 392 8 4096 file
+
+tls61-tls-is-not-ordinary-image-law : Bool
+tls61-tls-is-not-ordinary-image-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable = not (global-file-header? (global-executable-bytes executable))
+
+tls61-compact-zero-only-law : Bool
+tls61-compact-zero-only-law =
+  compile-global-scalar-executable LegacySSE2 "main" []
+    [GlobalTLSStorage "large61" 16777216 4096 GlobalZeroFill]
+    [ScalarDefinition "main" [] [ScalarTLSAddress "large61",ScalarBits ScalarI64 0]
+      ScalarI64 (FPLocal 1)]
+    | Left _ = False
+    | Right executable =
+        let bytes = global-executable-bytes executable in
+        nat-less? (length bytes) 32768 and field-is 376 8 0 bytes and field-is 384 8 16777216 bytes
+
+tls61-reject-file-patch? : Nat → ByteVector → Bool
+tls61-reject-file-patch? at replacement =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        patch-range at replacement (global-executable-bytes executable)
+          | Left _ = False
+          | Right changed =
+              verify-global-scalar-executable LegacySSE2 "main" [] tls61-definitions tls61-functions changed
+                | Left _ = True
+                | _ = False
+
+tls61-header-tamper-law : Bool
+tls61-header-tamper-law = tls61-reject-file-patch? 56 [5]
+
+tls61-template-permission-law : Bool
+tls61-template-permission-law = tls61-reject-file-patch? 236 [6]
+
+tls61-tls-extent-tamper-law : Bool
+tls61-tls-extent-tamper-law = tls61-reject-file-patch? 376 [9]
+
+tls61-tls-type-tamper-law : Bool
+tls61-tls-type-tamper-law = tls61-reject-file-patch? 344 [1]
+
+tls61-padding-tamper-law : Bool
+tls61-padding-tamper-law = tls61-reject-file-patch? 400 [1]
+
+tls61-startup-opcode-tamper-law : Bool
+tls61-startup-opcode-tamper-law = tls61-reject-file-patch? 4096 [73]
+
+tls61-startup-count-tamper-law : Bool
+tls61-startup-count-tamper-law = tls61-reject-file-patch? 4117 [9]
+
+tls61-startup-branch-tamper-law : Bool
+tls61-startup-branch-tamper-law = tls61-reject-file-patch? 4153 [0]
+
+tls61-template-tamper-law : Bool
+tls61-template-tamper-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        global-tls-image-plan (global-executable-layout executable)
+          | Just image = tls61-reject-file-patch? (tls-image-template-at image) [18]
+          | _ = False
+
+tls61-first-local-reference : List ExternalRelocation → Maybe Nat
+tls61-first-local-reference [] = Nothing
+tls61-first-local-reference (ReferenceAt at _ TLSLocalOffset32 _ ∷ _) = Just at
+tls61-first-local-reference (_ ∷ rest) = tls61-first-local-reference rest
+
+tls61-tpoff-tamper-law : Bool
+tls61-tpoff-tamper-law =
+  tls61-compiled
+    | Left _ = False
+    | Right executable =
+        let code = global-code-layout (global-executable-layout executable) in
+        static-layout-units code
+          | unit ∷ _ =
+              tls61-first-local-reference (static-input-references (static-placement-input unit))
+                | Nothing = False
+                | Just at =
+                    tls61-reject-file-patch? (nat-add 4096 (nat-add (static-placement-offset unit) at)) [0,0,0,0]
+          | _ = False
+
+tls61-unresolved-tls-law : Bool
+tls61-unresolved-tls-law =
+  compile-global-scalar-executable LegacySSE2 "main" [ScalarTLSContract "foreign61" ScalarI64]
+    [GlobalObject "ordinary61" ScalarI64 True (GlobalBits 0)]
+    [ScalarDefinition "main" [] [ScalarTLSLoad "foreign61" ScalarI64] ScalarI64 (FPLocal 0)]
+    | Left (GlobalCompileTLSFailure _) = True
+    | _ = False
+
+tls61-raw-role-reject? : RelocationKind → ByteVector → Nat → Int → Bool
+tls61-raw-role-reject? kind bytes at addend =
+  write-elf64-call-object "main" bytes ["local61"] [ReferenceAt at "local61" kind addend]
+    | Left _ = False
+    | Right code =
+        write-tls-data-object "local61" 8 8 (zero-bytes 8)
+          | Left _ = False
+          | Right object =
+              link-tls-executable "main" [StaticObject 0 ["local61"] code] [object]
+                | Left (TLSLinkWrongRole _ _) = True
+                | _ = False
+
+tls61-call-role-law : Bool
+tls61-call-role-law = tls61-raw-role-reject? PLTRelative32 [232,0,0,0,0,195] 1 (negsuc 3)
+
+tls61-pc-role-law : Bool
+tls61-pc-role-law = tls61-raw-role-reject? PCRelative32 [72,141,5,0,0,0,0,195] 3 (negsuc 3)

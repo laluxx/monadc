@@ -1,0 +1,391 @@
+;;; Cycle 57 native obligations. These canaries require native checking
+;;; and evaluation; the independent C/CPU reference cannot discharge them.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.String
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Globals
+import Compiler.IR.Aggregates
+import Compiler.IR.Vector128
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.AggregateABI
+import Compiler.Target.X64.AggregateBridge
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Driver.Aggregates
+
+module Compiler.Test.X64.AggregateABI where
+
+agg57-i : AggregateValue
+agg57-i = AggregateScalar ScalarI64
+
+agg57-f : AggregateValue
+agg57-f = AggregateScalar ScalarF64
+
+agg57-ii : AggregateValue
+agg57-ii = AggregateRecord [ScalarI64,ScalarI64]
+
+agg57-dd : AggregateValue
+agg57-dd = AggregateRecord [ScalarF64,ScalarF64]
+
+agg57-id : AggregateValue
+agg57-id = AggregateRecord [ScalarI64,ScalarF64]
+
+agg57-di : AggregateValue
+agg57-di = AggregateRecord [ScalarF64,ScalarI64]
+
+agg57-f3 : AggregateValue
+agg57-f3 = AggregateRecord [ScalarF32,ScalarF32,ScalarF32]
+
+agg57-big : AggregateValue
+agg57-big = AggregateRecord [ScalarI64,ScalarF64,ScalarPtr]
+
+agg57-layout-law : Bool
+agg57-layout-law =
+  aggregate-layout [ScalarF32,ScalarI64,ScalarF32]
+    | NaturalRecord 24 8 [AggregateFieldAt ScalarF32 0,AggregateFieldAt ScalarI64 8,AggregateFieldAt ScalarF32 16] = True
+    | _ = False
+
+agg57-single-alignment-law : Bool
+agg57-single-alignment-law =
+  aggregate-layout [ScalarF32,ScalarF32,ScalarF32]
+    | NaturalRecord 12 4 [AggregateFieldAt ScalarF32 0,AggregateFieldAt ScalarF32 4,AggregateFieldAt ScalarF32 8] = True
+    | _ = False
+
+agg57-size-limit-law : Bool
+agg57-size-limit-law =
+  not (aggregate-valid? (AggregateRecord [ScalarI64,ScalarI64,ScalarI64,ScalarI64,ScalarI64,
+       ScalarI64,ScalarI64,ScalarI64,ScalarI64]))
+
+agg57-empty-law : Bool
+agg57-empty-law = not (aggregate-valid? (AggregateRecord []))
+
+agg57-no-vector-law : Bool
+agg57-no-vector-law = not (aggregate-valid? (AggregateRecord [ScalarVector128 I64x2]))
+
+agg57-integer-law : Bool
+agg57-integer-law =
+  aggregate-classify agg57-ii
+    | AggregateRegisters [EightInteger,EightInteger] = True
+    | _ = False
+
+agg57-sse-law : Bool
+agg57-sse-law =
+  aggregate-classify agg57-f3
+    | AggregateRegisters [EightSSE,EightSSE] = True
+    | _ = False
+
+agg57-mixed-law : Bool
+agg57-mixed-law =
+  aggregate-classify (AggregateRecord [ScalarF32,ScalarPtr])
+    | AggregateRegisters [EightSSE,EightInteger] = True
+    | _ = False
+
+agg57-memory-law : Bool
+agg57-memory-law =
+  aggregate-classify agg57-big
+    | AggregateMemory 3 = True
+    | _ = False
+
+agg57-gp-rollback : AggregateSignature
+agg57-gp-rollback = AggregatePrototype "gp" [agg57-i,agg57-i,agg57-i,agg57-i,agg57-i,agg57-ii,agg57-i] agg57-i
+
+agg57-gp-rollback-law : Bool
+agg57-gp-rollback-law =
+  aggregate-plan agg57-gp-rollback
+    | AggregateArguments [AggregateInRegisters [AggregateGP RDI],AggregateInRegisters [AggregateGP RSI],
+        AggregateInRegisters [AggregateGP RDX],AggregateInRegisters [AggregateGP RCX],
+        AggregateInRegisters [AggregateGP R8],AggregateOnStack 0,AggregateInRegisters [AggregateGP R9]] 2 = True
+    | _ = False
+
+agg57-fp-rollback : AggregateSignature
+agg57-fp-rollback = AggregatePrototype "fp" [agg57-f,agg57-f,agg57-f,agg57-f,agg57-f,agg57-f,agg57-f,agg57-dd,agg57-f] agg57-i
+
+agg57-fp-rollback-law : Bool
+agg57-fp-rollback-law =
+  aggregate-plan agg57-fp-rollback
+    | AggregateArguments [AggregateInRegisters [AggregateSSE XMM0],AggregateInRegisters [AggregateSSE XMM1],
+        AggregateInRegisters [AggregateSSE XMM2],AggregateInRegisters [AggregateSSE XMM3],
+        AggregateInRegisters [AggregateSSE XMM4],AggregateInRegisters [AggregateSSE XMM5],
+        AggregateInRegisters [AggregateSSE XMM6],AggregateOnStack 0,AggregateInRegisters [AggregateSSE XMM7]] 2 = True
+    | _ = False
+
+agg57-mixed-rollback-law : Bool
+agg57-mixed-rollback-law =
+  aggregate-plan (AggregatePrototype "mixed" [agg57-i,agg57-i,agg57-i,agg57-i,agg57-i,agg57-i,agg57-di,agg57-f] agg57-i)
+    | AggregateArguments [AggregateInRegisters [AggregateGP RDI],AggregateInRegisters [AggregateGP RSI],
+        AggregateInRegisters [AggregateGP RDX],AggregateInRegisters [AggregateGP RCX],AggregateInRegisters [AggregateGP R8],
+        AggregateInRegisters [AggregateGP R9],AggregateOnStack 0,AggregateInRegisters [AggregateSSE XMM0]] 2 = True
+    | _ = False
+
+agg57-sret-shift-law : Bool
+agg57-sret-shift-law =
+  aggregate-plan (AggregatePrototype "shift" [agg57-id] agg57-big)
+    | AggregateArguments [AggregateInRegisters [AggregateGP RSI,AggregateSSE XMM0]] 0 = True
+    | _ = False
+
+agg57-stack-order-law : Bool
+agg57-stack-order-law =
+  aggregate-plan (AggregatePrototype "stack" [agg57-big,agg57-f3,agg57-big,agg57-i] agg57-i)
+    | AggregateArguments [AggregateOnStack 0,AggregateInRegisters [AggregateSSE XMM0,AggregateSSE XMM1],
+        AggregateOnStack 3,AggregateInRegisters [AggregateGP RDI]] 6 = True
+    | _ = False
+
+agg57-return-id-law : Bool
+agg57-return-id-law =
+  aggregate-return agg57-id
+    | AggregateReturnPieces [AggregateGP RAX,AggregateSSE XMM0] = True
+    | _ = False
+
+agg57-return-di-law : Bool
+agg57-return-di-law =
+  aggregate-return agg57-di
+    | AggregateReturnPieces [AggregateSSE XMM0,AggregateGP RAX] = True
+    | _ = False
+
+agg57-return-memory-law : Bool
+agg57-return-memory-law =
+  aggregate-return agg57-big
+    | AggregateReturnMemory = True
+    | _ = False
+
+agg57-return-two-gp-law : Bool
+agg57-return-two-gp-law =
+  aggregate-return agg57-ii
+    | AggregateReturnPieces [AggregateGP RAX,AggregateGP RDX] = True
+    | _ = False
+
+agg57-return-two-sse-law : Bool
+agg57-return-two-sse-law =
+  aggregate-return agg57-dd
+    | AggregateReturnPieces [AggregateSSE XMM0,AggregateSSE XMM1] = True
+    | _ = False
+
+agg57-chunk-width-law : Bool
+agg57-chunk-width-law =
+  nat-equal? (aggregate-chunk-width agg57-f3 0) 8 and nat-equal? (aggregate-chunk-width agg57-f3 1) 4
+
+agg57-unpadded-tail-law : Bool
+agg57-unpadded-tail-law =
+  bridge-copy agg57-f3 BridgeBorrowed (BridgeOutgoing 0)
+    | Right bytes = byte-vector=? bytes [73,139,2,72,137,4,36,65,139,66,8,137,68,36,8]
+    | _ = False
+
+agg57-layout-audit-law : Bool
+agg57-layout-audit-law =
+  aggregate-plan-audit? agg57-gp-rollback (aggregate-plan agg57-gp-rollback) and
+  aggregate-plan-audit? agg57-fp-rollback (aggregate-plan agg57-fp-rollback)
+
+agg57-mixed-signature : AggregateSignature
+agg57-mixed-signature = AggregatePrototype "raw57" [agg57-id] agg57-di
+
+agg57-wrong-register-law : Bool
+agg57-wrong-register-law =
+  not (aggregate-plan-audit? agg57-mixed-signature
+    (AggregateArguments [AggregateInRegisters [AggregateGP RSI,AggregateSSE XMM0]] 0))
+
+agg57-partial-register-law : Bool
+agg57-partial-register-law =
+  not (aggregate-plan-audit? agg57-mixed-signature
+    (AggregateArguments [AggregateInRegisters [AggregateGP RDI]] 0))
+
+agg57-unnecessary-spill-law : Bool
+agg57-unnecessary-spill-law =
+  not (aggregate-plan-audit? agg57-mixed-signature (AggregateArguments [AggregateOnStack 0] 2))
+
+agg57-stack-gap-law : Bool
+agg57-stack-gap-law =
+  not (aggregate-plan-audit? (AggregatePrototype "raw" [agg57-big] agg57-i)
+    (AggregateArguments [AggregateOnStack 1] 4))
+
+agg57-wrong-plan-encode-law : Bool
+agg57-wrong-plan-encode-law =
+  bridge-encode-import-plan False agg57-mixed-signature (AggregateArguments [] 0)
+    | Left _ = True
+    | Right _ = False
+
+agg57-direct-relocation-law : Bool
+agg57-direct-relocation-law =
+  bridge-encode-import False agg57-mixed-signature
+    | Right (BridgeBytes bytes (Just offset)) =
+        symbol-relocation-invariants? bytes [ReferenceAt offset "raw57" PLTRelative32 (negsuc 3)]
+    | _ = False
+
+agg57-indirect-relocation-law : Bool
+agg57-indirect-relocation-law =
+  bridge-encode-import True agg57-mixed-signature
+    | Right (BridgeBytes _ Nothing) = True
+    | _ = False
+
+agg57-export-relocation-law : Bool
+agg57-export-relocation-law =
+  bridge-encode-export agg57-mixed-signature
+    | Right (BridgeBytes bytes (Just offset)) =
+        symbol-relocation-invariants? bytes [ReferenceAt offset "body57" PLTRelative32 (negsuc 3)]
+    | _ = False
+
+agg57-normalized-contract-law : Bool
+agg57-normalized-contract-law =
+  aggregate-normal-contract "indirect" True agg57-mixed-signature
+    | ScalarContract _ [ScalarPtr,ScalarPtr,ScalarPtr] ScalarPtr = True
+    | _ = False
+
+agg57-prototype : AggregateSignature
+agg57-prototype = AggregatePrototype "foreign57" [AggregateRecord [ScalarI64]] (AggregateRecord [ScalarI64])
+
+agg57-body : ScalarFunction
+agg57-body = ScalarDefinition "body57" [ScalarPtr,ScalarPtr]
+  [ScalarPointerLoad ScalarI64 (FPParameter 1),ScalarPointerStore ScalarI64 (FPParameter 0) (FPLocal 0)]
+  ScalarPtr (FPParameter 0)
+
+agg57-main : ScalarFunction
+agg57-main = ScalarDefinition "main" []
+  [ScalarGlobalAddress "out57",ScalarGlobalAddress "in57",
+   ScalarCall "adapt57" [FPLocal 0,FPLocal 1],ScalarPointerLoad ScalarI64 (FPLocal 2)]
+  ScalarI64 (FPLocal 3)
+
+agg57-globals : List GlobalDefinition
+agg57-globals = [GlobalObject "in57" ScalarI64 False (GlobalBits 73),GlobalObject "out57" ScalarI64 True (GlobalBits 0)]
+
+agg57-bridges : List AggregateBridge
+agg57-bridges = [AggregateExport "foreign57" "body57",AggregateImport "adapt57" "foreign57"]
+
+agg57-scalar-global-image-law : Bool
+agg57-scalar-global-image-law =
+  compile-aggregate-global-scalar-executable LegacySSE2 "main" [] agg57-globals [agg57-body,agg57-main]
+    [agg57-prototype] agg57-bridges
+    | Right _ = True
+    | Left _ = False
+
+agg57-cfg-global-image-law : Bool
+agg57-cfg-global-image-law =
+  compile-aggregate-global-cfg-executable LegacySSE2 "main" [] agg57-globals
+    [cfg-from-scalar agg57-body,cfg-from-scalar agg57-main] [agg57-prototype] agg57-bridges
+    | Right _ = True
+    | Left _ = False
+
+agg57-body-contract-law : Bool
+agg57-body-contract-law =
+  aggregate-admit [ScalarContract "bad" [ScalarPtr] ScalarPtr] [] [agg57-prototype] [AggregateExport "foreign57" "bad"]
+    | Left (AggregateWrongBody _) = True
+    | _ = False
+
+agg57-raw-shadow-law : Bool
+agg57-raw-shadow-law =
+  aggregate-admit [ScalarContract "foreign57" [] ScalarI64] [] [agg57-prototype] []
+    | Left (AggregateDuplicateSymbol _) = True
+    | _ = False
+
+agg57-duplicate-export-law : Bool
+agg57-duplicate-export-law =
+  aggregate-admit [scalar-signature agg57-body] [] [agg57-prototype]
+    [AggregateExport "foreign57" "body57",AggregateExport "foreign57" "body57"]
+    | Left (AggregateDuplicateSymbol _) = True
+    | _ = False
+
+agg57-source-namespace-law : Bool
+agg57-source-namespace-law =
+  aggregate-admit [scalar-signature agg57-body] [] [agg57-prototype] agg57-bridges
+    | Right [ScalarContract name [ScalarPtr,ScalarPtr] ScalarPtr] = primStringEquality name "adapt57"
+    | _ = False
+
+agg57-unknown-prototype-law : Bool
+agg57-unknown-prototype-law =
+  aggregate-admit [scalar-signature agg57-body] [] [] [AggregateImport "adapt57" "absent"]
+    | Left (AggregateUnknownPrototype _) = True
+    | _ = False
+
+agg57-frame-signature : AggregateSignature
+agg57-frame-signature = AggregatePrototype "regions" [agg57-f3,agg57-i,agg57-big] agg57-id
+
+agg57-private-regions-law : Bool
+agg57-private-regions-law =
+  bridge-region-audit? agg57-frame-signature 48 (BridgeRegionPlan [64,0,88] 88)
+
+agg57-overlap-region-law : Bool
+agg57-overlap-region-law =
+  not (bridge-region-audit? agg57-frame-signature 48 (BridgeRegionPlan [64,0,64] 88))
+
+agg57-return-overlap-law : Bool
+agg57-return-overlap-law =
+  not (bridge-region-audit? agg57-frame-signature 32 (BridgeRegionPlan [48,0,72] 72))
+
+agg57-truncated-frame-law : Bool
+agg57-truncated-frame-law =
+  not (bridge-region-audit? agg57-frame-signature 48 (BridgeRegionPlan [64,0,88] 80))
+
+agg57-region-encode-reject-law : Bool
+agg57-region-encode-reject-law =
+  bridge-encode-export-regions agg57-frame-signature (aggregate-plan agg57-frame-signature)
+    48 (BridgeRegionPlan [64,0,64] 88)
+    | Left _ = True
+    | Right _ = False
+
+agg57-address-relocation-law : Bool
+agg57-address-relocation-law =
+  bridge-encode-address
+    | Right (BridgeBytes bytes (Just 3)) =
+        byte-vector=? bytes [72,141,5,0,0,0,0,195] and
+        symbol-relocation-invariants? bytes [ReferenceAt 3 "foreign57" PCRelative32 (negsuc 3)]
+    | _ = False
+
+agg57-address-contract-law : Bool
+agg57-address-contract-law =
+  aggregate-normal-declarations [scalar-signature agg57-body] [agg57-prototype] [AggregateAddress "address57" "foreign57"]
+    | Right [ScalarContract "address57" [] ScalarPtr] = True
+    | _ = False
+
+agg57-indirect-main : ScalarFunction
+agg57-indirect-main = ScalarDefinition "main" []
+  [ScalarGlobalAddress "out57",ScalarGlobalAddress "in57",ScalarCall "address57" [],
+   ScalarCall "indirect57" [FPLocal 2,FPLocal 0,FPLocal 1],ScalarPointerLoad ScalarI64 (FPLocal 3)]
+  ScalarI64 (FPLocal 4)
+
+agg57-indirect-image-law : Bool
+agg57-indirect-image-law =
+  compile-aggregate-global-scalar-executable LegacySSE2 "main" [] agg57-globals [agg57-body,agg57-indirect-main]
+    [agg57-prototype] [AggregateExport "foreign57" "body57",AggregateAddress "address57" "foreign57",
+      AggregateIndirectImport "indirect57" "foreign57"]
+    | Right _ = True
+    | Left _ = False
+
+| An actual four-block normalized CFG body, not a straight-line lift.
+| Both branches transport the private by-value argument pointer through
+| a phi edge and publish the result through the provided destination.
+agg57-cfg-body : TypedCFGFunction
+agg57-cfg-body = CFGDefinition "cfgbody57" [ScalarPtr,ScalarPtr,ScalarI64] []
+  [CFGBlock [] [] (CFGBranch (FPParameter 2) (CFGEdge 1 [FPParameter 1]) (CFGEdge 2 [FPParameter 1])),
+   CFGBlock [ScalarPtr]
+     [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 3)),
+      CFGValue (ScalarPointerStore ScalarI64 (FPParameter 0) (FPLocal 0))]
+     (CFGJump (CFGEdge 3 [FPLocal 1])),
+   CFGBlock [ScalarPtr]
+     [CFGValue (ScalarPointerLoad ScalarI64 (FPParameter 3)),
+      CFGValue (ScalarPointerStore ScalarI64 (FPParameter 0) (FPLocal 0))]
+     (CFGJump (CFGEdge 3 [FPLocal 1])),
+   CFGBlock [ScalarPtr] [] (CFGReturn (FPParameter 3))] ScalarPtr
+
+agg57-cfg-main : TypedCFGFunction
+agg57-cfg-main = cfg-from-scalar (ScalarDefinition "main" []
+  [ScalarGlobalAddress "out57",ScalarGlobalAddress "in57",ScalarBits ScalarI64 1,
+   ScalarCall "cfgadapt57" [FPLocal 0,FPLocal 1,FPLocal 2],ScalarPointerLoad ScalarI64 (FPLocal 3)]
+  ScalarI64 (FPLocal 4))
+
+agg57-cfg-phi-image-law : Bool
+agg57-cfg-phi-image-law =
+  compile-aggregate-global-cfg-executable LegacySSE2 "main" [] agg57-globals [agg57-cfg-body,agg57-cfg-main]
+    [AggregatePrototype "cfgforeign57" [AggregateRecord [ScalarI64],agg57-i] (AggregateRecord [ScalarI64])]
+    [AggregateExport "cfgforeign57" "cfgbody57",AggregateImport "cfgadapt57" "cfgforeign57"]
+    | Right _ = True
+    | _ = False

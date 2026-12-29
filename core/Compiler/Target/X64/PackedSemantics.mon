@@ -1,0 +1,192 @@
+;;; PackedSemantics.mon --- independent lane-level integer and predicate model
+;;; This module never imports the opcode encoder or expansion sequence.
+;;; A Nat is an unsigned little-endian 128-bit register bit string.
+;;; Float arithmetic rounding is left to the architectural oracle; only
+;;; comparisons are defined in this pure bit model.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Vector128
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.FPClassify
+
+module Compiler.Target.X64.PackedSemantics where
+
+packed-modulus : PackedShape → Nat
+packed-modulus I8x16 = 256
+packed-modulus I16x8 = 65536
+packed-modulus I32x4 = 4294967296
+packed-modulus I64x2 = 18446744073709551616
+packed-modulus F32x4 = 4294967296
+packed-modulus F64x2 = 18446744073709551616
+
+packed-reduce-mod : Nat → Nat → Nat
+packed-reduce-mod modulus value = remainder-of (divide-positive value modulus)
+
+packed-split-many : Nat → Nat → Nat → List Nat
+packed-split-many Z _ _ = []
+packed-split-many (S lanes) modulus value =
+  divide-positive value modulus
+    | Divided high low = low ∷ packed-split-many lanes modulus high
+
+packed-split : PackedShape → Nat → List Nat
+packed-split shape value = packed-split-many (packed-lanes shape) (packed-modulus shape) value
+
+packed-join : Nat → List Nat → Nat
+packed-join _ [] = 0
+packed-join modulus (lane ∷ rest) =
+  nat-add (packed-reduce-mod modulus lane) (nat-mul modulus (packed-join modulus rest))
+
+packed-mask-value : Nat → Bool → Nat
+packed-mask-value modulus True = nat-sub modulus 1
+packed-mask-value _ False = 0
+
+packed-bool-bit : Bool → Nat
+packed-bool-bit True = 1
+packed-bool-bit False = 0
+
+packed-bit-value : PackedBinary → Bool → Bool → Nat
+packed-bit-value PackedAnd a b = packed-bool-bit (a and b)
+packed-bit-value PackedOr a b = packed-bool-bit (a or b)
+packed-bit-value PackedXor a b = packed-bool-bit ((a and not b) or (not a and b))
+packed-bit-value PackedAndNot a b = packed-bool-bit (not a and b)
+packed-bit-value _ _ _ = 0
+
+packed-low-bit? : Nat → Bool
+packed-low-bit? n = nat-equal? (remainder-of (divide-positive n 2)) 1
+
+packed-bitwise : Nat → PackedBinary → Nat → Nat → Nat
+packed-bitwise Z _ _ _ = 0
+packed-bitwise (S fuel) operation a b =
+  nat-add (packed-bit-value operation (packed-low-bit? a) (packed-low-bit? b))
+    (nat-mul 2 (packed-bitwise fuel operation (quotient-of (divide-positive a 2))
+      (quotient-of (divide-positive b 2))))
+
+packed-int-lane : PackedShape → PackedBinary → Nat → Nat → Nat
+packed-int-lane shape PackedAdd a b = packed-reduce-mod (packed-modulus shape) (nat-add a b)
+packed-int-lane shape PackedSub a b =
+  packed-reduce-mod (packed-modulus shape) (nat-sub (nat-add a (packed-modulus shape)) b)
+packed-int-lane shape PackedMul a b = packed-reduce-mod (packed-modulus shape) (nat-mul a b)
+packed-int-lane shape operation a b = packed-bitwise (packed-lane-bits shape) operation a b
+
+packed-lane-wise : PackedShape → PackedBinary → List Nat → List Nat → List Nat
+packed-lane-wise shape operation (a ∷ as) (b ∷ bs) =
+  packed-int-lane shape operation a b ∷ packed-lane-wise shape operation as bs
+packed-lane-wise _ _ _ _ = []
+
+packed-bit-operation? : PackedBinary → Bool
+packed-bit-operation? PackedAnd = True
+packed-bit-operation? PackedOr = True
+packed-bit-operation? PackedXor = True
+packed-bit-operation? PackedAndNot = True
+packed-bit-operation? _ = False
+
+model-packed-binary : PackedShape → PackedBinary → Nat → Nat → Maybe Nat
+model-packed-binary shape PackedDiv _ _ = Nothing
+model-packed-binary shape op a b
+  | not (packed-binary-admitted? shape op) -> Nothing
+  | packed-float? shape and not (packed-bit-operation? op) -> Nothing
+  | otherwise -> Just (packed-join (packed-modulus shape)
+      (packed-lane-wise shape op (packed-split shape a) (packed-split shape b)))
+
+packed-sign? : Nat → Nat → Bool
+packed-sign? modulus value = nat-leq? (quotient-of (divide-positive modulus 2)) value
+
+packed-signed-less-signs : Bool → Bool → Nat → Nat → Bool
+packed-signed-less-signs True False _ _ = True
+packed-signed-less-signs False True _ _ = False
+packed-signed-less-signs _ _ a b = nat-less? a b
+
+packed-signed-less? : Nat → Nat → Nat → Bool
+packed-signed-less? modulus a b =
+  packed-signed-less-signs (packed-sign? modulus a) (packed-sign? modulus b) a b
+
+packed-int-predicate? : Nat → PackedIntPredicate → Nat → Nat → Bool
+packed-int-predicate? _ PackedEqual a b = nat-equal? a b
+packed-int-predicate? _ PackedNotEqual a b = not (nat-equal? a b)
+packed-int-predicate? m PackedSignedLess a b = packed-signed-less? m a b
+packed-int-predicate? m PackedSignedLE a b = not (packed-signed-less? m b a)
+packed-int-predicate? m PackedSignedGreater a b = packed-signed-less? m b a
+packed-int-predicate? m PackedSignedGE a b = not (packed-signed-less? m a b)
+packed-int-predicate? _ PackedUnsignedLess a b = nat-less? a b
+packed-int-predicate? _ PackedUnsignedLE a b = nat-leq? a b
+packed-int-predicate? _ PackedUnsignedGreater a b = nat-less? b a
+packed-int-predicate? _ PackedUnsignedGE a b = nat-leq? b a
+
+packed-int-mask-lanes : Nat → PackedIntPredicate → List Nat → List Nat → List Nat
+packed-int-mask-lanes m pred (a ∷ as) (b ∷ bs) =
+  packed-mask-value m (packed-int-predicate? m pred a b) ∷ packed-int-mask-lanes m pred as bs
+packed-int-mask-lanes _ _ _ _ = []
+
+model-packed-int-compare : PackedShape → PackedIntPredicate → Nat → Nat → Maybe Nat
+model-packed-int-compare shape pred a b
+  | packed-float? shape -> Nothing
+  | otherwise ->
+      let m = packed-modulus shape in
+      Just (packed-join m (packed-int-mask-lanes m pred (packed-split shape a) (packed-split shape b)))
+
+packed-fp-mask-lanes : FPWidth → Nat → FPPredicate → List Nat → List Nat → Maybe (List Nat)
+packed-fp-mask-lanes _ _ _ [] [] = Just []
+packed-fp-mask-lanes width m pred (a ∷ as) (b ∷ bs) =
+  fp-bit-predicate width pred a b
+    | Nothing = Nothing
+    | Just flag =
+        packed-fp-mask-lanes width m pred as bs
+          | Nothing = Nothing
+          | Just rest = Just (packed-mask-value m flag ∷ rest)
+packed-fp-mask-lanes _ _ _ _ _ = Nothing
+
+model-packed-fp-width : PackedShape → FPWidth → FPPredicate → Nat → Nat → Maybe Nat
+model-packed-fp-width shape width pred a b =
+  packed-fp-mask-lanes width (packed-modulus shape) pred (packed-split shape a) (packed-split shape b)
+    | Nothing = Nothing
+    | Just lanes = Just (packed-join (packed-modulus shape) lanes)
+
+model-packed-fp-compare : PackedShape → FPPredicate → Nat → Nat → Maybe Nat
+model-packed-fp-compare F32x4 pred a b = model-packed-fp-width F32x4 Binary32 pred a b
+model-packed-fp-compare F64x2 pred a b = model-packed-fp-width F64x2 Binary64 pred a b
+model-packed-fp-compare _ _ _ _ = Nothing
+
+packed-power-two : Nat → Nat
+packed-power-two Z = 1
+packed-power-two (S n) = nat-mul 2 (packed-power-two n)
+
+packed-sar-fill : Nat → Nat → Nat → Bool → Nat
+packed-sar-fill _ _ shifted False = shifted
+packed-sar-fill modulus divisor shifted True = nat-add shifted (nat-sub modulus (quotient-of (divide-positive modulus divisor)))
+
+packed-shift-lane : PackedShape → PackedShift → Nat → Nat → Nat
+packed-shift-lane shape PackedLeft count a
+  | nat-leq? (packed-lane-bits shape) count -> 0
+  | otherwise -> packed-reduce-mod (packed-modulus shape) (nat-mul a (packed-power-two count))
+packed-shift-lane shape PackedLogicalRight count a
+  | nat-leq? (packed-lane-bits shape) count -> 0
+  | otherwise -> quotient-of (divide-positive a (packed-power-two count))
+packed-shift-lane shape PackedArithmeticRight count a
+  | nat-leq? (packed-lane-bits shape) count -> packed-mask-value (packed-modulus shape) (packed-sign? (packed-modulus shape) a)
+  | otherwise ->
+      let divisor = packed-power-two count in
+      packed-sar-fill (packed-modulus shape) divisor (quotient-of (divide-positive a divisor))
+        (packed-sign? (packed-modulus shape) a)
+
+packed-shift-lanes : PackedShape → PackedShift → Nat → List Nat → List Nat
+packed-shift-lanes _ _ _ [] = []
+packed-shift-lanes shape op count (a ∷ rest) =
+  packed-shift-lane shape op count a ∷ packed-shift-lanes shape op count rest
+
+model-packed-shift : PackedShape → PackedShift → Nat → Nat → Maybe Nat
+model-packed-shift shape op count value
+  | nat-less? 255 count -> Nothing
+  | not (packed-shift-admitted? shape op) -> Nothing
+  | otherwise -> Just (packed-join (packed-modulus shape)
+      (packed-shift-lanes shape op count (packed-split shape value)))
+
+model-packed-select : Nat → Nat → Nat → Nat
+model-packed-select mask yes no =
+  packed-bitwise 128 PackedOr (packed-bitwise 128 PackedAnd mask yes)
+    (packed-bitwise 128 PackedAndNot mask no)

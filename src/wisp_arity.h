@@ -12,12 +12,19 @@ typedef struct ArityEntry {
   int arity;
   bool nullary_function;
   bool constructor;
+  bool removed; /* hides a same-named entry of the base table */
   ParamKind param_kinds[WISP_MAX_PARAMS];
   int param_fn_arities[WISP_MAX_PARAMS];
   struct ArityEntry *next;
 } ArityEntry;
 
+/* A table may borrow the entries of a base table instead of copying them.
+ * Lookups that miss locally copy the one entry they touch, so a parse pays for
+ * the names it uses rather than for every binding in a live image.  Iterating
+ * a borrowing table yields only its local entries.  The base must outlive it. */
 typedef struct ArityTable {
+  struct ArityTable *base;
+  bool base_keeps_flags;
   ArityEntry *inline_buckets[ARITY_BUCKETS];
   ArityEntry **expanded_buckets;
   size_t bucket_count;
@@ -42,6 +49,9 @@ int arity_table_get(ArityTable *table, const char *name,
 size_t arity_index(const ArityTable *table, const char *name);
 size_t arity_bucket_count(const ArityTable *table);
 ArityEntry *arity_bucket_at(const ArityTable *table, size_t index);
+/* Borrow BASE.  KEEP_FLAGS also inherits the nullary/constructor markers and
+ * higher-order arities, which registration tables deliberately do not. */
+void arity_borrow(ArityTable *table, ArityTable *base, bool keep_flags);
 void arity_free(ArityTable *table);
 
 #endif

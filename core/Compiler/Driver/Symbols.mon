@@ -1,0 +1,144 @@
+;;; Symbols.mon --- explicit external function and data contract admission.
+;;; A declaration supplies types/permissions, never a provider or a fabricated ABI
+;;; proof about foreign code. The returned canonical ET_REL objects may
+;;; be linked by a host linker with compatible definitions. If a caller
+;;; asks the closed linker to resolve an absent provider it must fail.
+;;; The prototype can also type a pointer call without emitting a symbol.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+
+module Compiler.Driver.Symbols where
+
+data SymbolCompileError :: Set
+  SymbolInvalidName : String → SymbolCompileError
+  SymbolDuplicateName : String → SymbolCompileError
+  SymbolTooManyParameters : String → Nat → SymbolCompileError
+  SymbolTooManyContracts : Nat → SymbolCompileError
+  SymbolEmptyDefinitions : SymbolCompileError
+  SymbolFeatureRejected : String → SymbolCompileError
+  SymbolStorageRejected : String → SymbolCompileError
+  SymbolScalarFailure : ScalarCompileError → SymbolCompileError
+  SymbolCFGFailure : CFGCompileError → SymbolCompileError
+  SymbolLinkFailure : StaticLinkError → SymbolCompileError
+
+symbol-contract-names : List ScalarSignature → List String
+symbol-contract-names [] = []
+symbol-contract-names (signature ∷ rest) =
+  scalar-signature-name signature ∷ symbol-contract-names rest
+
+symbol-declaration-feature? : FPFeature → ScalarSignature → Bool
+symbol-declaration-feature? feature signature =
+  scalar-signature-feature? feature [signature] and
+  (packed-feature-enabled? feature or
+   not (scalar-vector-any? (scalar-signature-result signature ∷ scalar-signature-params signature)))
+
+symbol-check-contract : FPFeature → ScalarSignature → Either SymbolCompileError ()
+symbol-check-contract feature signature
+  | not (scalar-valid-storage-signature? signature) -> Left (SymbolStorageRejected (scalar-signature-name signature))
+  | not (scalar-valid-variadic-signature? signature) -> Left (SymbolFeatureRejected (scalar-signature-name signature))
+  | nat-less? scalar-max-params (length (scalar-signature-params signature)) ->
+      Left (SymbolTooManyParameters (scalar-signature-name signature) (length (scalar-signature-params signature)))
+  | not (symbol-declaration-feature? feature signature) ->
+      Left (SymbolFeatureRejected (scalar-signature-name signature))
+  | otherwise ->
+      encode-linker-name (scalar-signature-name signature)
+        | Left _ = Left (SymbolInvalidName (scalar-signature-name signature))
+        | Right _ = Right ()
+
+symbol-check-contracts : FPFeature → List ScalarSignature → Either SymbolCompileError ()
+symbol-check-contracts _ [] = Right ()
+symbol-check-contracts feature (signature ∷ rest) =
+  symbol-check-contract feature signature
+    | Left err = Left err
+    | Right _ = symbol-check-contracts feature rest
+
+| No external declaration may shadow a local definition. Even a
+| declaration identical to the local signature is a duplicate.
+symbol-admit-contracts : FPFeature → List ScalarSignature → List ScalarSignature →
+                         Either SymbolCompileError (List ScalarSignature)
+symbol-admit-contracts feature defined external
+  | not (scalar-feature-enabled? feature) -> Left (SymbolFeatureRejected "")
+  | nat-equal? (length defined) 0 -> Left SymbolEmptyDefinitions
+  | nat-less? scalar-max-functions (nat-add (length defined) (length external)) ->
+      Left (SymbolTooManyContracts (nat-add (length defined) (length external)))
+  | otherwise ->
+      let all = defined ++ external in
+      first-duplicate-string (symbol-contract-names all)
+        | Just name = Left (SymbolDuplicateName name)
+        | Nothing =
+            symbol-check-contracts feature all
+              | Left err = Left err
+              | Right _ = Right all
+
+compile-declared-scalar-objects : FPFeature → List ScalarSignature → List ScalarFunction →
+                                  Either SymbolCompileError (List StaticInput)
+compile-declared-scalar-objects feature declarations sources =
+  symbol-admit-contracts feature (scalar-signatures sources) declarations
+    | Left err = Left err
+    | Right signatures =
+        scalar-check-many signatures sources
+          | Left err = Left (SymbolScalarFailure (ScalarAdmissionFailure err))
+          | Right checked =
+              scalar-check-packed-feature feature checked
+                | Left err = Left (SymbolScalarFailure (ScalarAdmissionFailure err))
+                | Right admitted =
+                    scalar-compile-many-for feature signatures admitted
+                      | Left err = Left (SymbolScalarFailure err)
+                      | Right objects = Right objects
+
+compile-declared-cfg-objects : FPFeature → List ScalarSignature → List TypedCFGFunction →
+                               Either SymbolCompileError (List StaticInput)
+compile-declared-cfg-objects feature declarations sources =
+  symbol-admit-contracts feature (cfg-signatures sources) declarations
+    | Left err = Left err
+    | Right signatures =
+        cfg-check-many feature signatures sources
+          | Left err = Left (SymbolCFGFailure (CFGCompileAdmission err))
+          | Right checked =
+              cfg-compile-many feature signatures checked
+                | Left err = Left (SymbolCFGFailure err)
+                | Right objects = Right objects
+
+| A declaration alone can never be the entrypoint. A prototype-only
+| declaration may remain unused by the linker. The closed linker itself
+| checks every actual import against the object inventory.
+compile-declared-scalar-executable : FPFeature → String → List ScalarSignature → List ScalarFunction →
+                                     Either SymbolCompileError StaticExecutable
+compile-declared-scalar-executable feature entry declarations sources =
+  scalar-check-entry entry (scalar-signatures sources)
+    | Left err = Left (SymbolScalarFailure err)
+    | Right _ =
+        compile-declared-scalar-objects feature declarations sources
+          | Left err = Left err
+          | Right objects =
+              link-static-executable entry objects
+                | Left err = Left (SymbolLinkFailure err)
+                | Right image = Right image
+
+compile-declared-cfg-executable : FPFeature → String → List ScalarSignature → List TypedCFGFunction →
+                                  Either SymbolCompileError StaticExecutable
+compile-declared-cfg-executable feature entry declarations sources =
+  scalar-check-entry entry (cfg-signatures sources)
+    | Left err = Left (SymbolScalarFailure err)
+    | Right _ =
+        compile-declared-cfg-objects feature declarations sources
+          | Left err = Left err
+          | Right objects =
+              link-static-executable entry objects
+                | Left err = Left (SymbolLinkFailure err)
+                | Right image = Right image

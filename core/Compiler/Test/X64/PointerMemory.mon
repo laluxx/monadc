@@ -1,0 +1,405 @@
+;;; Cycle 53 native obligations: raw address arithmetic, subword access,
+;;; VSIB and pointer ABI. These require the real Monad checker/evaluator.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.PointerMemory
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.TypedCFG
+import Compiler.IR.Operation
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.PointerMemory
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.PointerMemory where
+
+pointer53-max : Nat
+pointer53-max = 18446744073709551615
+
+pointer53-wrap-law : Bool
+pointer53-wrap-law =
+  nat-equal? (pointer-address-model pointer53-max 1 PointerScale1 (pos 0)) 0 and
+  nat-equal? (pointer-address-model 0 0 PointerScale1 (negsuc 0)) pointer53-max
+
+pointer53-signed-index-law : Bool
+pointer53-signed-index-law =
+  nat-equal? (pointer-address-model 100 pointer53-max PointerScale8 (negsuc 2)) 89
+
+pointer53-scale-law : Bool
+pointer53-scale-law =
+  nat-equal? (pointer-address-model 100 8 PointerScale1 (pos 3)) 111 and
+  nat-equal? (pointer-address-model 100 8 PointerScale2 (pos 3)) 119 and
+  nat-equal? (pointer-address-model 100 8 PointerScale4 (pos 3)) 135 and
+  nat-equal? (pointer-address-model 100 8 PointerScale8 (pos 3)) 167
+
+pointer53-disp-limit-law : Bool
+pointer53-disp-limit-law =
+  pointer-displacement? (negsuc 2147483647) and pointer-displacement? (pos 2147483647) and
+  not (pointer-displacement? (negsuc 2147483648)) and not (pointer-displacement? (pos 2147483648))
+
+pointer53-zero-byte-law : Bool
+pointer53-zero-byte-law = nat-equal? (pointer-small-model PointerByte PointerZeroExtend 511) 255
+
+pointer53-sign-byte-law : Bool
+pointer53-sign-byte-law =
+  nat-equal? (pointer-small-model PointerByte PointerSignExtend 255) pointer53-max and
+  nat-equal? (pointer-small-model PointerByte PointerSignExtend 128) 18446744073709551488
+
+pointer53-sign-half-law : Bool
+pointer53-sign-half-law =
+  nat-equal? (pointer-small-model PointerHalf PointerSignExtend 32768) 18446744073709518848 and
+  nat-equal? (pointer-small-model PointerHalf PointerSignExtend 32767) 32767
+
+pointer53-sign-dword-law : Bool
+pointer53-sign-dword-law =
+  nat-equal? (pointer-small-model PointerDword PointerSignExtend 2147483648) 18446744071562067968 and
+  nat-equal? (pointer-small-model PointerDword PointerZeroExtend 4294967295) 4294967295
+
+pointer53-type-law : Bool
+pointer53-type-law =
+  scalar-type=? ScalarPtr ScalarPtr and not (scalar-type=? ScalarPtr ScalarI64) and
+  nat-equal? (scalar-type-bytes ScalarPtr) 8 and not (scalar-vector? ScalarPtr)
+
+pointer53-abi-law : Bool
+pointer53-abi-law =
+  scalar-argument-locations (scalar-classify [ScalarPtr,ScalarF32,ScalarI64,ScalarPtr,
+    ScalarPtr,ScalarPtr,ScalarPtr,ScalarPtr,ScalarF64])
+    | [ScalarGPR RDI,ScalarXMM XMM0,ScalarGPR RSI,ScalarGPR RDX,
+       ScalarGPR RCX,ScalarGPR R8,ScalarGPR R9,ScalarStack 0,ScalarXMM XMM1] = True
+    | _ = False
+
+pointer53-return-law : Bool
+pointer53-return-law =
+  scalar-return-location ScalarPtr
+    | ScalarGPR RAX = True
+    | _ = False
+
+pointer53-stack-stage-law : Bool
+pointer53-stack-stage-law =
+  scalar-expected-stage [ScalarPtr,ScalarPtr,ScalarPtr,ScalarPtr,ScalarPtr,ScalarPtr,ScalarPtr]
+    | [StageWordRead RDI,StageWordRead RSI,StageWordRead RDX,StageWordRead RCX,
+       StageWordRead R8,StageWordRead R9,StageWordRead RAX,StageWordStore 0] = True
+    | _ = False
+
+pointer53-byte-load-law : Bool
+pointer53-byte-load-law =
+  encode-pointer-small-load PointerByte PointerZeroExtend RAX (BaseAddress RAX (pos 0))
+    | Right code = byte-vector=? code [72,15,182,0]
+    | Left _ = False
+
+pointer53-indexed-byte-law : Bool
+pointer53-indexed-byte-law =
+  encode-pointer-small-load PointerByte PointerSignExtend R9 (BaseIndexAddress R13 R12 ScaleFour (negsuc 127))
+    | Right code = byte-vector=? code [79,15,190,76,165,128]
+    | Left _ = False
+
+pointer53-indexed-half-law : Bool
+pointer53-indexed-half-law =
+  encode-pointer-small-load PointerHalf PointerSignExtend R15 (BaseIndexAddress R12 R12 ScaleEight (negsuc 128))
+    | Right code = byte-vector=? code [79,15,191,188,228,127,255,255,255]
+    | Left _ = False
+
+pointer53-unsigned-dword-law : Bool
+pointer53-unsigned-dword-law =
+  encode-pointer-small-load PointerDword PointerZeroExtend R8 (BaseAddress R13 (pos 0))
+    | Right code = byte-vector=? code [69,139,69,0]
+    | Left _ = False
+
+pointer53-signed-dword-law : Bool
+pointer53-signed-dword-law =
+  encode-pointer-small-load PointerDword PointerSignExtend RAX (BaseAddress RAX (pos 0))
+    | Right code = byte-vector=? code [72,99,0]
+    | Left _ = False
+
+pointer53-low-byte-rex-law : Bool
+pointer53-low-byte-rex-law =
+  encode-pointer-small-store PointerByte (BaseAddress RAX (pos 0)) RSP
+    | Right code = byte-vector=? code [64,136,32]
+    | Left _ = False
+
+pointer53-half-store-law : Bool
+pointer53-half-store-law =
+  encode-pointer-small-store PointerHalf (BaseIndexAddress R13 R12 ScaleFour (pos 127)) R15
+    | Right code = byte-vector=? code [102,71,137,124,165,127]
+    | Left _ = False
+
+pointer53-invalid-gpr-index-law : Bool
+pointer53-invalid-gpr-index-law =
+  encode-pointer-small-store PointerByte (BaseIndexAddress RAX RSP ScaleOne (pos 0)) RAX
+    | Left FieldStackPointerIndex = True
+    | _ = False
+
+pointer53-vsib-default-law : Bool
+pointer53-vsib-default-law =
+  encode-vpgatherqq XMM0 RAX XMM13 ScaleOne (pos 0) XMM15
+    | Right code = byte-vector=? code [196,162,133,145,4,40]
+    | Left _ = False
+
+pointer53-vsib-index4-law : Bool
+pointer53-vsib-index4-law =
+  encode-vpgatherqq XMM0 RSP XMM4 ScaleOne (pos 0) XMM15
+    | Right code = byte-vector=? code [196,226,133,145,4,36]
+    | Left _ = False
+
+pointer53-vsib-high-disp-law : Bool
+pointer53-vsib-high-disp-law =
+  encode-vpgatherqq XMM9 R13 XMM4 ScaleEight (negsuc 128) XMM10
+    | Right code = byte-vector=? code [196,66,173,145,140,229,127,255,255,255]
+    | Left _ = False
+
+pointer53-vsib-overlap-law : Bool
+pointer53-vsib-overlap-law =
+  encode-vpgatherqq XMM0 RAX XMM0 ScaleOne (pos 0) XMM15
+    | Left _ = True
+    | Right _ = False
+
+pointer53-vsib-mask-overlap-law : Bool
+pointer53-vsib-mask-overlap-law =
+  encode-vpgatherqq XMM0 RAX XMM13 ScaleOne (pos 0) XMM13
+    | Left _ = True
+    | Right _ = False
+
+pointer53-vsib-disp-overflow-law : Bool
+pointer53-vsib-disp-overflow-law =
+  encode-vpgatherqq XMM0 RAX XMM13 ScaleOne (pos 2147483648) XMM15
+    | Left _ = True
+    | Right _ = False
+
+pointer53-home0 : EffectiveAddress
+pointer53-home0 = BaseAddress RBP (negsuc 31)
+
+pointer53-home1 : EffectiveAddress
+pointer53-home1 = BaseAddress RBP (negsuc 63)
+
+pointer53-home2 : EffectiveAddress
+pointer53-home2 = BaseAddress RBP (negsuc 95)
+
+pointer53-address-code-law : Bool
+pointer53-address-code-law =
+  encode-pointer-machine SplitSSE2 (PointerAddressOf PointerScale8 (negsuc 128) pointer53-home0 pointer53-home1)
+    | Right code = byte-vector=? code [72,139,69,224,72,139,77,192,72,141,132,200,127,255,255,255]
+    | Left _ = False
+
+pointer53-read-code-law : Bool
+pointer53-read-code-law =
+  encode-pointer-machine SplitSSE2 (PointerRead ScalarI64 pointer53-home0)
+    | Right code = byte-vector=? code [72,139,69,224,72,139,0]
+    | Left _ = False
+
+pointer53-write-code-law : Bool
+pointer53-write-code-law =
+  encode-pointer-machine SplitSSE2 (PointerWrite ScalarI64 pointer53-home0 pointer53-home1)
+    | Right code = byte-vector=? code [72,139,69,224,72,139,85,192,72,137,16]
+    | Left _ = False
+
+pointer53-native-gather-code-law : Bool
+pointer53-native-gather-code-law =
+  encode-pointer-machine NativeAVX2 (PointerGatherQWords GatherAuto pointer53-home0 pointer53-home1)
+    | Right code = byte-vector=? code
+        [72,139,69,224,197,126,111,109,192,196,65,5,118,255,196,162,133,145,4,40,196,195,125,25,194,1,197,248,119]
+    | Left _ = False
+
+pointer53-mode-equal? : VectorMode → GatherPolicy → Bool
+pointer53-mode-equal? mode policy =
+  encode-pointer-machine mode (PointerGatherQWords policy pointer53-home0 pointer53-home1)
+    | Left _ = False
+    | Right actual =
+        encode-pointer-machine SplitSSE2 (PointerGatherQWords GatherScalarized pointer53-home0 pointer53-home1)
+          | Left _ = False
+          | Right expected = byte-vector=? actual expected
+
+pointer53-gather-fallback-law : Bool
+pointer53-gather-fallback-law =
+  pointer53-mode-equal? SplitSSE2 GatherAuto and pointer53-mode-equal? NativeAVX GatherAuto and
+  pointer53-mode-equal? NativeAVX2 GatherScalarized
+
+pointer53-gather-no-frame-law : Bool
+pointer53-gather-no-frame-law =
+  encode-pointer-machine NativeAVX2
+    (PointerGatherQWords GatherAuto pointer53-home0 (BaseAddress RSP (pos 32)))
+    | Left _ = True
+    | Right _ = False
+
+pointer53-invalid-home-law : Bool
+pointer53-invalid-home-law =
+  encode-pointer-machine SplitSSE2 (PointerRead ScalarI64 (BaseAddress RAX (pos 0)))
+    | Left _ = True
+    | Right _ = False
+
+pointer53-fake-pointer-type-law : Bool
+pointer53-fake-pointer-type-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarI64] 32 []) ScalarIdle
+    (ScalarExternalMemory (PointerRead ScalarI64 pointer53-home0)))
+
+pointer53-real-pointer-type-law : Bool
+pointer53-real-pointer-type-law =
+  scalar-machine-owned? (ScalarBounds [ScalarPtr] 32 []) ScalarIdle
+    (ScalarExternalMemory (PointerRead ScalarI64 pointer53-home0))
+
+pointer53-gather-offset-type-law : Bool
+pointer53-gather-offset-type-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarPtr,ScalarVector256 F64x4] 32 []) ScalarIdle
+    (ScalarExternalMemory (PointerGatherQWords GatherAuto pointer53-home0 pointer53-home1))) and
+  scalar-machine-owned? (ScalarBounds [ScalarPtr,ScalarVector256 I64x4] 32 []) ScalarIdle
+    (ScalarExternalMemory (PointerGatherQWords GatherAuto pointer53-home0 pointer53-home1))
+
+pointer53-call-stage-excluded-law : Bool
+pointer53-call-stage-excluded-law =
+  not (scalar-machine-owned? (ScalarBounds [ScalarPtr] 32 []) (ScalarStaging 16 [])
+    (ScalarExternalMemory (PointerRead ScalarI64 pointer53-home0)))
+
+pointer53-integer-base-reject-law : Bool
+pointer53-integer-base-reject-law =
+  scalar-infer [] (ScalarTypes [ScalarI64] []) (ScalarPointerLoad ScalarI64 (FPParameter 0))
+    | Left (ScalarOperandType ScalarPtr ScalarI64) = True
+    | _ = False
+
+pointer53-explicit-cast-law : Bool
+pointer53-explicit-cast-law =
+  scalar-infer [] (ScalarTypes [ScalarI64] []) (ScalarPointerFromWord (FPParameter 0))
+    | Right ScalarPtr = True
+    | _ = False
+
+pointer53-null-literal-law : Bool
+pointer53-null-literal-law =
+  scalar-infer [] (ScalarTypes [] []) (ScalarBits ScalarPtr 0)
+    | Right ScalarPtr = True
+    | _ = False
+
+pointer53-raw-literal-rejected-law : Bool
+pointer53-raw-literal-rejected-law =
+  scalar-infer [] (ScalarTypes [] []) (ScalarBits ScalarPtr 42)
+    | Left _ = True
+    | Right _ = False
+
+pointer53-offset-operand-law : Bool
+pointer53-offset-operand-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarI64] [])
+    (ScalarPointerOffset PointerScale4 (pos 127) (FPParameter 0) (FPParameter 1))
+    | Right ScalarPtr = True
+    | _ = False
+
+pointer53-offset-displacement-law : Bool
+pointer53-offset-displacement-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarI64] [])
+    (ScalarPointerOffset PointerScale4 (pos 2147483648) (FPParameter 0) (FPParameter 1))
+    | Left PointerDisplacementRejected = True
+    | _ = False
+
+pointer53-store-result-law : Bool
+pointer53-store-result-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarF64] [])
+    (ScalarPointerStore ScalarF64 (FPParameter 0) (FPParameter 1))
+    | Right ScalarPtr = True
+    | _ = False
+
+pointer53-store-wrong-type-law : Bool
+pointer53-store-wrong-type-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarI64] [])
+    (ScalarPointerStore ScalarF64 (FPParameter 0) (FPParameter 1))
+    | Left _ = True
+    | Right _ = False
+
+pointer53-gather-type-law : Bool
+pointer53-gather-type-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarVector256 I64x4] [])
+    (ScalarPointerGather GatherAuto (FPParameter 0) (FPParameter 1))
+    | Right (ScalarVector256 I64x4) = True
+    | _ = False
+
+pointer53-pointer-arithmetic-rejected-law : Bool
+pointer53-pointer-arithmetic-rejected-law =
+  scalar-infer [] (ScalarTypes [ScalarPtr,ScalarPtr] [])
+    (ScalarWordBinary Add (FPParameter 0) (FPParameter 1))
+    | Left _ = True
+    | Right _ = False
+
+| Pure entry exercises casts and scaled pointer arithmetic, but does not
+| dereference its synthetic pointer. External helper functions compile as
+| ordinary callable objects and are not invoked by this closed image.
+pointer53-main : ScalarFunction
+pointer53-main = ScalarDefinition "main" []
+  [ScalarBits ScalarI64 100,ScalarPointerFromWord (FPLocal 0),ScalarBits ScalarI64 3,
+   ScalarPointerOffset PointerScale4 (negsuc 1) (FPLocal 1) (FPLocal 2),
+   ScalarPointerToWord (FPLocal 3)] ScalarI64 (FPLocal 4)
+
+pointer53-copy : ScalarFunction
+pointer53-copy = ScalarDefinition "memory_copy" [ScalarPtr,ScalarPtr]
+  [ScalarPointerLoad (ScalarVector256 I64x4) (FPParameter 0),
+   ScalarPointerStore (ScalarVector256 I64x4) (FPParameter 1) (FPLocal 0)] ScalarPtr (FPLocal 1)
+
+pointer53-gather-source : ScalarFunction
+pointer53-gather-source = ScalarDefinition "memory_gather" [ScalarPtr,ScalarPtr,ScalarPtr]
+  [ScalarPointerLoad (ScalarVector256 I64x4) (FPParameter 1),
+   ScalarPointerGather GatherAuto (FPParameter 0) (FPLocal 0),
+   ScalarPointerStore (ScalarVector256 I64x4) (FPParameter 2) (FPLocal 1)] ScalarPtr (FPLocal 2)
+
+pointer53-state : VectorState
+pointer53-state = VectorObservation 7 469762048 32 6
+
+pointer53-observed : FPFeature
+pointer53-observed = ObservedVectorTarget pointer53-state
+
+pointer53-sources : List ScalarFunction
+pointer53-sources = [pointer53-main,pointer53-copy,pointer53-gather-source]
+
+pointer53-image? : FPFeature → Bool
+pointer53-image? feature =
+  compile-scalar-executable feature "main" pointer53-sources
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable feature "main" pointer53-sources (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+pointer53-split-image-law : Bool
+pointer53-split-image-law = pointer53-image? LegacySSE2Packed
+
+pointer53-native-image-law : Bool
+pointer53-native-image-law = pointer53-image? pointer53-observed
+
+pointer53-gather-feature-law : Bool
+pointer53-gather-feature-law = vector-mode-avx2? (fp-vector-mode pointer53-observed)
+
+pointer53-cfg-source : TypedCFGFunction
+pointer53-cfg-source = CFGDefinition "memory_phi" [ScalarPtr,ScalarPtr,ScalarI64] [ScalarPtr]
+  [CFGBlock [] [CFGWriteCell 0 (FPParameter 0)]
+    (CFGJump (CFGEdge 1 [FPParameter 1])),
+   CFGBlock [ScalarPtr]
+     [CFGReadCell 0,
+      CFGValue (ScalarPointerOffset PointerScale1 (negsuc 0) (FPLocal 0) (FPParameter 2)),
+      CFGValue (ScalarPointerLoad ScalarI64 (FPLocal 1)),
+      CFGValue (ScalarPointerStore ScalarI64 (FPParameter 3) (FPLocal 2))]
+     (CFGReturn (FPLocal 3))] ScalarPtr
+
+pointer53-cfg-image-law : Bool
+pointer53-cfg-image-law =
+  let sources = [cfg-from-scalar pointer53-main,cfg-from-scalar pointer53-copy,
+      cfg-from-scalar pointer53-gather-source,pointer53-cfg-source] in
+  compile-cfg-executable pointer53-observed "main" sources
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable pointer53-observed "main" sources (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False

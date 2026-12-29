@@ -113,22 +113,37 @@ data TextExpression :: Set
   LetExpression : String → TextExpression → TextExpression → TextSpan →
                   TextExpression
   ConstructorExpression : String → Int → TextSpan → TextExpression
+  | Only the matcher may insert a checked change of nominal type.
+  WrapperExpression : String → String → TextExpression → TextSpan → TextExpression
   TestExpression : String → TextExpression → TextSpan → TextExpression
+  | Internal field binder carries the expected source type, even if unused.
+  SlotLet : String → String → TextExpression → TextExpression → TextSpan → TextExpression
+  WordProducer : TextExpression → TextSpan → TextExpression
+  ResultWords : String → List String → List TextExpression → TextSpan → TextExpression
+  BindWords : String → String → TextExpression → TextExpression → TextSpan → TextExpression
+  InlineLet : String → TextExpression → TextExpression → TextSpan → TextExpression
 
 expression-span : TextExpression → TextSpan
+expression-span (ResultWords _ _ _ span) = span
+expression-span (BindWords _ _ _ _ span) = span
+expression-span (InlineLet _ _ _ span) = span
+expression-span (WordProducer _ span) = span
 expression-span (NumberExpression _ span) = span
 expression-span (BooleanExpression _ span) = span
 expression-span (VariableExpression _ span) = span
 expression-span (PrimitiveExpression _ _ span) = span
 expression-span (ApplyExpression _ _ span) = span
 expression-span (ConditionalExpression _ _ _ span) = span
+expression-span (SlotLet _ _ _ _ span) = span
 expression-span (LetExpression _ _ _ span) = span
 expression-span (ConstructorExpression _ _ span) = span
+expression-span (WrapperExpression _ _ _ span) = span
 expression-span (TestExpression _ _ span) = span
 
 
 | Clauses exist only between the parser and the pattern matcher.
 data TextPattern :: Set
+  FieldPattern : String → List String → TextSpan → TextPattern
   WildcardPattern : TextSpan → TextPattern
   NamePattern : String → TextSpan → TextPattern
   NumberPattern : Int → TextSpan → TextPattern
@@ -141,14 +156,27 @@ data TextClause :: Set
 data TextFunction :: Set
   Function : String → List String → List TextClause → TextSpan → TextFunction
 
-| An enumeration and its constructors, in declaration order.
+| Source order determines the constructor tag and field order.
+data TextCase :: Set
+  CaseFields : String → List String → TextCase
+
+case-names : List TextCase → List String
+case-names [] = []
+case-names (CaseFields name _ ∷ rest) = name ∷ case-names rest
+
 data TextData :: Set
+  Variants : String → List TextCase → TextSpan → TextData
+  Wrapper : String → String → String → TextSpan → TextData
   Data : String → List String → TextSpan → TextData
 
 data-name : TextData → String
+data-name (Variants name _ _) = name
+data-name (Wrapper name _ _ _) = name
 data-name (Data name _ _) = name
 
 data-constructors : TextData → List String
+data-constructors (Variants _ cases _) = case-names cases
+data-constructors (Wrapper _ name _ _) = [name]
 data-constructors (Data _ constructors _) = constructors
 
 

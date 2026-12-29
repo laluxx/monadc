@@ -42,6 +42,7 @@ void declare_runtime_functions(CodegenContext *ctx) {
   DECL("rt_closure_calln", ptr, ptr, i32, ptr); // closure, n, args_array
   DECL("rt_closure_destroy_unique", void_t, ptr, i64);
   DECL("rt_closure_get_env", ptr, ptr);    // closure -> env ptr
+  DECL("rt_closure_tail_env", ptr, ptr);   // same, for a tail dispatch
   DECL("rt_closure_get_fn_ptr", ptr, ptr); // closure -> function ptr
 
   // --- Thunks ---
@@ -62,6 +63,12 @@ void declare_runtime_functions(CodegenContext *ctx) {
   DECL("rt_list_cdr", ptr, ptr);
   DECL("rt_list_cdr_value", ptr, ptr);
   DECL("rt_value_cons", ptr, ptr, ptr);
+  DECL("rt_lisp_string_ref", ptr, ptr, ptr, ptr);
+  DECL("rt_lisp_compare", i32, i32, ptr, i64, ptr, i64);
+  DECL("rt_lisp_string_length", ptr, ptr, ptr);
+  DECL("rt_lisp_character_string", ptr, i64);
+  DECL("rt_lisp_to_string", ptr, ptr);
+  DECL("rt_lisp_make_string", ptr, i64, i64);
   DECL("rt_list_nth", ptr, ptr, i64);
   DECL("rt_list_length", i64, ptr);
 
@@ -89,6 +96,7 @@ void declare_runtime_functions(CodegenContext *ctx) {
 
   // --- Equality ---
   DECL("rt_equal_p", i32, ptr, ptr);
+  DECL("rt_lisp_equal_p", i32, ptr, ptr);
 
   // --- Unboxing ---
   DECL("rt_unbox_int", i64, ptr);
@@ -187,6 +195,7 @@ void declare_runtime_functions(CodegenContext *ctx) {
   DECL("rt_coll_empty", ptr, ptr);
   DECL("rt_coll_concat", ptr, ptr, ptr);
   DECL("rt_coll_prepend", ptr, ptr, ptr);
+  DECL("rt_lisp_append", ptr, ptr, ptr);
   DECL("rt_coll_lazy_cons", ptr, ptr, ptr);
   DECL("rt_coll_drop", ptr, ptr, i64);
   DECL("rt_coll_count", i64, ptr);
@@ -311,6 +320,13 @@ GET_RUNTIME_FUNCTION(rt_closure_get_fn_ptr)
 GET_RUNTIME_FUNCTION(rt_list_car)
 GET_RUNTIME_FUNCTION(rt_list_cdr)
 GET_RUNTIME_FUNCTION(rt_list_cdr_value)
+GET_RUNTIME_FUNCTION(rt_value_cons)
+GET_RUNTIME_FUNCTION(rt_lisp_string_ref)
+GET_RUNTIME_FUNCTION(rt_lisp_compare)
+GET_RUNTIME_FUNCTION(rt_lisp_string_length)
+GET_RUNTIME_FUNCTION(rt_lisp_character_string)
+GET_RUNTIME_FUNCTION(rt_lisp_to_string)
+GET_RUNTIME_FUNCTION(rt_lisp_make_string)
 GET_RUNTIME_FUNCTION(rt_list_nth)
 GET_RUNTIME_FUNCTION(rt_list_length)
 GET_RUNTIME_FUNCTION(rt_list_append)
@@ -324,7 +340,21 @@ GET_RUNTIME_FUNCTION(rt_list_from_step)
 GET_RUNTIME_FUNCTION(rt_list_take)
 GET_RUNTIME_FUNCTION(rt_list_drop)
 
-GET_RUNTIME_FUNCTION(rt_equal_p)
+static LLVMValueRef equality_function(CodegenContext *ctx, const char *name) {
+  LLVMValueRef function = LLVMGetNamedFunction(ctx->module, name);
+  if (!function) {
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_INTERNAL_RUNTIME_FUNCTION_MISSING,
+                        NULL, 0, 0, 0, 0,
+                        "a required runtime equality function is not defined");
+    exit(1);
+  }
+  return function;
+}
+
+LLVMValueRef get_rt_equal_p(CodegenContext *ctx) {
+  return ctx->lisp_semantics ? equality_function(ctx, "rt_lisp_equal_p")
+                             : equality_function(ctx, "rt_equal_p");
+}
 
 GET_RUNTIME_FUNCTION(rt_unbox_int)
 GET_RUNTIME_FUNCTION(rt_unbox_float)
@@ -420,6 +450,7 @@ GET_RUNTIME_FUNCTION(rt_coll_wrap)
 GET_RUNTIME_FUNCTION(rt_coll_empty)
 GET_RUNTIME_FUNCTION(rt_coll_concat)
 GET_RUNTIME_FUNCTION(rt_coll_prepend)
+GET_RUNTIME_FUNCTION(rt_lisp_append)
 GET_RUNTIME_FUNCTION(rt_coll_lazy_cons)
 GET_RUNTIME_FUNCTION(rt_coll_drop)
 GET_RUNTIME_FUNCTION(rt_coll_count)

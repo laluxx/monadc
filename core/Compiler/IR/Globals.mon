@@ -1,0 +1,229 @@
+;;; Globals.mon --- typed and address-only global storage.
+;;; Explicit address initializers are not integer casts. Define only
+;;; scalar/packed representations already supported by both typed routes.
+;;; Storage lifetime is the entire image. Direct stores respect writability;
+;;; a raw pointer escaping from a global has the existing caller-valid
+;;; memory contract and does not carry a runtime provenance proof.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.Support.Bytes
+
+module Compiler.IR.Globals where
+
+| A pointer field is explicit, never inferred from integer bytes.
+data GlobalStorageRelocation :: Set
+  GlobalFunctionField : Nat → String → GlobalStorageRelocation
+  GlobalDataField : Nat → String → Nat → GlobalStorageRelocation
+
+data GlobalInitializer :: Set
+  GlobalBits : Nat → GlobalInitializer
+  GlobalFunctionPointer : String → GlobalInitializer
+  GlobalDataPointer : String → Nat → GlobalInitializer
+  GlobalZeroFill : GlobalInitializer
+  GlobalByteImage : ByteVector → List GlobalStorageRelocation → GlobalInitializer
+
+data GlobalDefinition :: Set
+  GlobalObject : String → ScalarType → Bool → GlobalInitializer → GlobalDefinition
+  GlobalStorage : String → Nat → Nat → Bool → GlobalInitializer → GlobalDefinition
+  GlobalTLSObject : String → ScalarType → GlobalInitializer → GlobalDefinition
+  GlobalTLSStorage : String → Nat → Nat → GlobalInitializer → GlobalDefinition
+
+global-name : GlobalDefinition → String
+global-name (GlobalObject name _ _ _) = name
+global-name (GlobalStorage name _ _ _ _) = name
+global-name (GlobalTLSObject name _ _) = name
+global-name (GlobalTLSStorage name _ _ _) = name
+
+global-type : GlobalDefinition → ScalarType
+global-type (GlobalObject _ representation _ _) = representation
+global-type (GlobalStorage _ _ _ _ _) = ScalarPtr
+global-type (GlobalTLSObject _ representation _) = representation
+global-type (GlobalTLSStorage _ _ _ _) = ScalarPtr
+
+global-writable? : GlobalDefinition → Bool
+global-writable? (GlobalObject _ _ writable _) = writable
+global-writable? (GlobalStorage _ _ _ writable _) = writable
+global-writable? (GlobalTLSObject _ _ _) = True
+global-writable? (GlobalTLSStorage _ _ _ _) = True
+
+global-size : GlobalDefinition → Nat
+global-size (GlobalObject _ representation _ _) = scalar-type-bytes representation
+global-size (GlobalStorage _ size _ _ _) = size
+global-size (GlobalTLSObject _ representation _) = scalar-type-bytes representation
+global-size (GlobalTLSStorage _ size _ _) = size
+
+global-alignment : GlobalDefinition → Nat
+global-alignment (GlobalObject _ representation _ _) = scalar-type-bytes representation
+global-alignment (GlobalStorage _ _ alignment _ _) = alignment
+global-alignment (GlobalTLSObject _ representation _) = scalar-type-bytes representation
+global-alignment (GlobalTLSStorage _ _ alignment _) = alignment
+
+global-initializer : GlobalDefinition → GlobalInitializer
+global-initializer (GlobalObject _ _ _ initializer) = initializer
+global-initializer (GlobalStorage _ _ _ _ initializer) = initializer
+global-initializer (GlobalTLSObject _ _ initializer) = initializer
+global-initializer (GlobalTLSStorage _ _ _ initializer) = initializer
+
+global-tls? : GlobalDefinition → Bool
+global-tls? (GlobalTLSObject _ _ _) = True
+global-tls? (GlobalTLSStorage _ _ _ _) = True
+global-tls? _ = False
+
+global-zero-fill? : GlobalDefinition → Bool
+global-zero-fill? definition =
+  global-initializer definition
+    | GlobalZeroFill = True
+    | _ = False
+
+global-signature : GlobalDefinition → ScalarSignature
+global-signature (GlobalObject name representation writable _) = ScalarDataContract name representation writable
+global-signature (GlobalStorage name size alignment writable _) = ScalarStorageContract name size alignment writable
+global-signature (GlobalTLSObject name representation _) = ScalarTLSContract name representation
+global-signature (GlobalTLSStorage name size alignment _) = ScalarTLSStorageContract name size alignment
+
+global-signatures : List GlobalDefinition → List ScalarSignature
+global-signatures [] = []
+global-signatures (definition ∷ rest) = global-signature definition ∷ global-signatures rest
+
+data GlobalAdmissionError :: Set
+  GlobalInitializerOverflow : String → GlobalAdmissionError
+  GlobalNonNullBits : String → GlobalAdmissionError
+  GlobalPointerTypeRequired : String → GlobalAdmissionError
+  GlobalMissingFunction : String → String → GlobalAdmissionError
+  GlobalMissingObject : String → String → GlobalAdmissionError
+  GlobalOffsetOutOfRange : String → Nat → GlobalAdmissionError
+  GlobalBadStorageShape : String → GlobalAdmissionError
+  GlobalBadStorageInitializer : String → GlobalAdmissionError
+  GlobalInvalidPointerField : String → Nat → GlobalAdmissionError
+
+global-check-function-target : String → String → List ScalarSignature → Either GlobalAdmissionError ()
+global-check-function-target owner target signatures =
+  scalar-find-signature target signatures
+    | Nothing = Left (GlobalMissingFunction owner target)
+    | Just _ = Right ()
+
+global-check-data-target : String → String → Nat → List ScalarSignature → Either GlobalAdmissionError ()
+global-check-data-target owner target offset signatures =
+  scalar-find-data target signatures
+    | Nothing = Left (GlobalMissingObject owner target)
+    | Just contract
+      | nat-less? offset (scalar-data-extent contract) -> Right ()
+      | otherwise -> Left (GlobalOffsetOutOfRange target offset)
+
+global-field-offset : GlobalStorageRelocation → Nat
+global-field-offset (GlobalFunctionField at _) = at
+global-field-offset (GlobalDataField at _ _) = at
+
+global-field-target-check : String → List ScalarSignature → GlobalStorageRelocation → Either GlobalAdmissionError ()
+global-field-target-check owner signatures (GlobalFunctionField _ target) =
+  global-check-function-target owner target signatures
+global-field-target-check owner signatures (GlobalDataField _ target addend) =
+  global-check-data-target owner target addend signatures
+
+global-field-overlap? : Nat → List GlobalStorageRelocation → Bool
+global-field-overlap? _ [] = False
+global-field-overlap? at (site ∷ rest) =
+  let other = global-field-offset site in
+  (nat-less? at (nat-add other 8) and nat-less? other (nat-add at 8)) or global-field-overlap? at rest
+
+global-field-aligned? : Nat → Bool
+global-field-aligned? at =
+  divide-positive at 8
+    | Divided _ Z = True
+    | _ = False
+
+global-field-valid? : Nat → ByteVector → GlobalStorageRelocation → List GlobalStorageRelocation → Bool
+global-field-valid? alignment bytes site rest =
+  let at = global-field-offset site in
+  nat-leq? 8 alignment and nat-leq? (nat-add at 8) (length bytes) and
+    slice-zero? at 8 bytes and not (global-field-overlap? at rest) and
+    global-field-aligned? at
+
+global-check-fields : String → List ScalarSignature → Nat → ByteVector → List GlobalStorageRelocation →
+                      Either GlobalAdmissionError ()
+global-check-fields _ _ _ _ [] = Right ()
+global-check-fields owner signatures alignment bytes (site ∷ rest)
+  | not (global-field-valid? alignment bytes site rest) -> Left (GlobalInvalidPointerField owner (global-field-offset site))
+  | otherwise ->
+      global-field-target-check owner signatures site
+        | Left err = Left err
+        | Right _ = global-check-fields owner signatures alignment bytes rest
+
+global-storage-max-fields : Nat
+global-storage-max-fields = 4096
+
+global-check-storage-init : List ScalarSignature → String → Nat → Nat → Bool → GlobalInitializer →
+                            Either GlobalAdmissionError ()
+global-check-storage-init signatures owner size alignment writable initializer
+  | not (scalar-storage-shape? size alignment) -> Left (GlobalBadStorageShape owner)
+  | otherwise ->
+      initializer
+        | GlobalZeroFill
+          | writable -> Right ()
+          | otherwise -> Left (GlobalBadStorageInitializer owner)
+        | GlobalByteImage bytes fields
+          | not (nat-equal? size (length bytes) and valid-octets? bytes and
+                 nat-leq? (length fields) global-storage-max-fields) -> Left (GlobalBadStorageInitializer owner)
+          | otherwise -> global-check-fields owner signatures alignment bytes fields
+        | _ = Left (GlobalBadStorageInitializer owner)
+
+| A byte-offset initializer must point inside the defined object.
+| Function addresses admit no offset. Pointer bit literals are null only.
+global-check-initializer : List ScalarSignature → GlobalDefinition → Either GlobalAdmissionError ()
+global-check-initializer signatures (GlobalObject name representation _ (GlobalBits bits))
+  | not (fits-unsigned? (scalar-type-bytes representation) bits) -> Left (GlobalInitializerOverflow name)
+  | scalar-type=? representation ScalarPtr and not (nat-equal? bits 0) -> Left (GlobalNonNullBits name)
+  | otherwise -> Right ()
+global-check-initializer signatures (GlobalObject name representation _ (GlobalFunctionPointer target))
+  | not (scalar-type=? representation ScalarPtr) -> Left (GlobalPointerTypeRequired name)
+  | otherwise -> global-check-function-target name target signatures
+global-check-initializer signatures (GlobalObject name representation _ (GlobalDataPointer target offset))
+  | not (scalar-type=? representation ScalarPtr) -> Left (GlobalPointerTypeRequired name)
+  | otherwise -> global-check-data-target name target offset signatures
+global-check-initializer _ (GlobalObject name _ writable GlobalZeroFill)
+  | writable -> Right ()
+  | otherwise -> Left (GlobalBadStorageInitializer name)
+global-check-initializer _ (GlobalObject name _ _ (GlobalByteImage _ _)) = Left (GlobalBadStorageInitializer name)
+global-check-initializer signatures (GlobalStorage name size alignment writable initializer) =
+  global-check-storage-init signatures name size alignment writable initializer
+
+| Reuse literal validation but keep template relocation admission
+| separate from ordinary globals. Only static bytes are cloned per thread.
+global-check-initializer signatures (GlobalTLSObject name representation (GlobalBits bits)) =
+  global-check-initializer signatures (GlobalObject name representation True (GlobalBits bits))
+global-check-initializer _ (GlobalTLSObject _ _ GlobalZeroFill) = Right ()
+global-check-initializer _ (GlobalTLSObject name _ _) = Left (GlobalBadStorageInitializer name)
+global-check-initializer signatures (GlobalTLSStorage name size alignment GlobalZeroFill) =
+  global-check-storage-init signatures name size alignment True GlobalZeroFill
+global-check-initializer signatures (GlobalTLSStorage name size alignment (GlobalByteImage bytes [])) =
+  global-check-storage-init signatures name size alignment True (GlobalByteImage bytes [])
+global-check-initializer _ (GlobalTLSStorage name _ _ _) = Left (GlobalBadStorageInitializer name)
+
+global-check-initializers : List ScalarSignature → List GlobalDefinition → Either GlobalAdmissionError ()
+global-check-initializers _ [] = Right ()
+global-check-initializers signatures (definition ∷ rest) =
+  global-check-initializer signatures definition
+    | Left err = Left err
+    | Right _ = global-check-initializers signatures rest
+
+| Materialize bytes only after source admission; address fields remain
+| zero until the ELF relocation is resolved. No absolute host address
+| is consulted during source compilation.
+global-initial-bytes : GlobalDefinition → Either ByteError ByteVector
+global-initial-bytes (GlobalObject _ representation _ (GlobalBits bits)) =
+  write-unsigned (scalar-type-bytes representation) bits
+global-initial-bytes (GlobalObject _ _ _ GlobalZeroFill) = Right []
+global-initial-bytes (GlobalStorage _ _ _ _ GlobalZeroFill) = Right []
+global-initial-bytes (GlobalStorage _ _ _ _ (GlobalByteImage bytes _)) = Right bytes
+global-initial-bytes (GlobalTLSObject _ representation (GlobalBits bits)) = write-unsigned (scalar-type-bytes representation) bits
+global-initial-bytes (GlobalTLSObject _ _ GlobalZeroFill) = Right []
+global-initial-bytes (GlobalTLSStorage _ _ _ GlobalZeroFill) = Right []
+global-initial-bytes (GlobalTLSStorage _ _ _ (GlobalByteImage bytes _)) = Right bytes
+global-initial-bytes definition = Right (zero-bytes (global-size definition))

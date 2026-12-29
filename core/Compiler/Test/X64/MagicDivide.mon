@@ -1,0 +1,169 @@
+;;; Cycle 52 native Boolean obligations. Reference tests cannot discharge.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ConstantDiv
+import Compiler.IR.Operation
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.MagicDivide
+import Compiler.Target.X64.SSE2
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Driver.ScalarFP
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Test.X64.MagicDivide where
+
+magic52-direct-law : Bool
+magic52-direct-law =
+  magic-plan 3
+    | MagicMultiply multiplier 1 = nat-equal? multiplier 12297829382473034411
+    | _ = False
+
+magic52-add-law : Bool
+magic52-add-law =
+  magic-plan 7
+    | MagicAddMultiply multiplier 2 = nat-equal? multiplier 2635249153387078803
+    | _ = False
+
+magic52-shift-law : Bool
+magic52-shift-law =
+  magic-plan magic-sign
+    | MagicShift 63 = True
+    | _ = False
+
+magic52-identity-law : Bool
+magic52-identity-law =
+  magic-plan 1
+    | MagicIdentity = True
+    | _ = False
+
+magic52-certificate-law : Bool
+magic52-certificate-law =
+  magic-plan-valid? 3 (MagicMultiply 12297829382473034411 1) and
+  magic-plan-valid? 7 (MagicAddMultiply 2635249153387078803 2) and
+  not (magic-plan-valid? 7 (MagicMultiply 1 2)) and
+  not (magic-plan-valid? 7 (MagicAddMultiply 2635249153387078803 64))
+
+magic52-model-agrees? : Nat → Nat → Bool
+magic52-model-agrees? value divisor =
+  magic-quotient-model value divisor (magic-plan divisor)
+    | Just result = nat-equal? result (quotient-of (divide-positive value divisor))
+    | Nothing = False
+
+magic52-all-ones-law : Bool
+magic52-all-ones-law =
+  magic52-model-agrees? magic-max 3 and magic52-model-agrees? magic-max 7 and
+  magic52-model-agrees? magic-max magic-max and magic52-model-agrees? magic-max magic-sign
+
+magic52-boundary-law : Bool
+magic52-boundary-law =
+  magic52-model-agrees? 6 7 and magic52-model-agrees? 7 7 and
+  magic52-model-agrees? 8 7 and magic52-model-agrees? magic-sign 3
+
+magic52-signed-law : Bool
+magic52-signed-law =
+  constant-div-model ConstantSignedQuot 18446744073709551603 3
+    | Just result = nat-equal? result 18446744073709551612
+    | Nothing = False
+
+magic52-signed-rem-law : Bool
+magic52-signed-rem-law =
+  constant-div-model ConstantSignedRem 18446744073709551603 18446744073709551613
+    | Just result = nat-equal? result magic-max
+    | Nothing = False
+
+magic52-minimum-law : Bool
+magic52-minimum-law =
+  constant-div-model ConstantSignedQuot magic-sign 2
+    | Just result = nat-equal? result 13835058055282163712
+    | Nothing = False
+
+magic52-trap-law : Bool
+magic52-trap-law =
+  constant-traps? ConstantSignedQuot magic-sign magic-max and
+  constant-traps? ConstantSignedRem magic-sign magic-max and
+  constant-traps? ConstantUnsignedQuot 42 0 and
+  not (constant-traps? ConstantUnsignedQuot magic-sign magic-max)
+
+magic52-signed-fallback-law : Bool
+magic52-signed-fallback-law =
+  constant-div-plan ConstantSignedRem magic-max
+    | MagicHardware = True
+    | _ = False
+
+magic52-identity-code-law : Bool
+magic52-identity-code-law =
+  encode-constant-division ConstantUnsignedQuot 1
+    | Right [] = True
+    | _ = False
+
+magic52-power-code-law : Bool
+magic52-power-code-law =
+  encode-constant-division ConstantUnsignedQuot 8
+    | Right bytes = byte-vector=? bytes [72,193,232,3]
+    | Left _ = False
+
+magic52-add-code-law : Bool
+magic52-add-code-law =
+  encode-constant-division ConstantUnsignedQuot 7
+    | Right bytes = byte-vector=? bytes
+      [73,137,194,73,185,147,36,73,146,36,73,146,36,73,247,225,
+       76,137,208,72,41,208,72,209,232,72,1,194,72,193,234,2,72,137,208]
+    | Left _ = False
+
+magic52-zero-code-law : Bool
+magic52-zero-code-law =
+  encode-constant-division ConstantUnsignedQuot 0
+    | Right bytes = byte-vector=? bytes [72,185,0,0,0,0,0,0,0,0,49,210,72,247,241]
+    | Left _ = False
+
+magic52-invalid-plan-law : Bool
+magic52-invalid-plan-law =
+  encode-constant-division-plan ConstantUnsignedQuot 7 (MagicMultiply 1 2)
+    | Right bytes = byte-vector=? bytes [72,185,7,0,0,0,0,0,0,0,49,210,72,247,241]
+    | Left _ = False
+
+magic52-copy-specialization-law : Bool
+magic52-copy-specialization-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 7,
+    ScalarCopy (FPLocal 0),ScalarWordBinary WordUnsignedQuot (FPParameter 0) (FPLocal 1)]
+    | [_,_,ScalarWordDivideConstant ConstantUnsignedQuot (FPParameter 0) 7] = True
+    | _ = False
+
+magic52-unknown-law : Bool
+magic52-unknown-law =
+  constant-specialize [Nothing] (ScalarWordBinary WordUnsignedRem (FPParameter 0) (FPLocal 0))
+    | ScalarWordBinary WordUnsignedRem (FPParameter 0) (FPLocal 0) = True
+    | _ = False
+
+magic52-source : ScalarFunction
+magic52-source = ScalarDefinition "main" []
+  [ScalarBits ScalarI64 100,ScalarBits ScalarI64 7,ScalarCopy (FPLocal 1),
+   ScalarWordBinary WordUnsignedQuot (FPLocal 0) (FPLocal 2)] ScalarI64 (FPLocal 3)
+
+magic52-scalar-image-law : Bool
+magic52-scalar-image-law =
+  compile-scalar-executable LegacySSE2 "main" [magic52-source]
+    | Left _ = False
+    | Right image =
+        verify-scalar-executable LegacySSE2 "main" [magic52-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False
+
+magic52-cfg-image-law : Bool
+magic52-cfg-image-law =
+  compile-cfg-executable LegacySSE2 "main" [cfg-from-scalar magic52-source]
+    | Left _ = False
+    | Right image =
+        verify-cfg-executable LegacySSE2 "main" [cfg-from-scalar magic52-source] (static-executable-bytes image)
+          | Right _ = True
+          | Left _ = False

@@ -943,13 +943,9 @@ static AST *syntax_eval_impl(AST *node) {
           "syntax-lambda expects a parameter list and a non-empty body list");
     }
 
-    int body_start = body->list.items[0]->type == AST_STRING ? 1 : 0;
-    if ((size_t)body_start == body->list.count) {
-      ast_free(parameters);
-      ast_free(body);
-      syntax_eval_error(node,
-                        "syntax-lambda body cannot contain only a docstring");
-    }
+    /* A string alone is the value, not the documentation. */
+    int body_start =
+        body->list.count > 1 && body->list.items[0]->type == AST_STRING;
     ASTParam *lambda_parameters =
         calloc(parameters->list.count ? parameters->list.count : 1,
                sizeof(*lambda_parameters));
@@ -1834,9 +1830,40 @@ static AST *try_expand(AST *node, bool *changed) {
  * May return a different pointer if the node itself was a macro call.
  * Mutates list/lambda children in place for everything else.
  */
+/* (setq a 1 b 2) -> (begin (setq a 1) (setq b 2)) */
+static AST *split_setq(AST *node) {
+  if (node->type != AST_LIST || node->list.count < 5 ||
+      node->list.count % 2 == 0 || node->list.items[0]->type != AST_SYMBOL ||
+      strcmp(node->list.items[0]->symbol, "setq") != 0)
+    return node;
+  AST *sequence = ast_new_list();
+  sequence->line = node->line;
+  sequence->column = node->column;
+  ast_list_append(sequence, ast_new_symbol("begin"));
+  for (size_t i = 1; i < node->list.count; i += 2) {
+    AST *one = ast_new_list();
+    one->line = node->list.items[i]->line;
+    one->column = node->list.items[i]->column;
+    ast_list_append(one, ast_clone(node->list.items[0]));
+    ast_list_append(one, node->list.items[i]);
+    ast_list_append(one, node->list.items[i + 1]);
+    node->list.items[i] = node->list.items[i + 1] = NULL;
+    ast_list_append(sequence, one);
+  }
+  node->list.count = 1;
+  ast_free(node);
+  return sequence;
+}
+
 static AST *expand_node(AST *node, bool *changed) {
   if (!node)
     return NULL;
+  /* What is quoted is data, even if it looks like a call. */
+  if (node->type == AST_LIST && node->list.count == 2 &&
+      node->list.items[0]->type == AST_SYMBOL &&
+      strcmp(node->list.items[0]->symbol, "quote") == 0)
+    return node;
+  node = split_setq(node);
 
   /* Try expanding this node first; if it was a macro call we get
    * a fresh node back and immediately recurse into it. */

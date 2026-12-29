@@ -30,6 +30,7 @@ import Compiler.Bootstrap.Text.Lex
 import Compiler.Bootstrap.Text.Parse
 import Compiler.Bootstrap.Text.Match
 import Compiler.Bootstrap.Text.Report
+import Compiler.Reader.Kind
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
@@ -148,7 +149,8 @@ group-rest _ left rest = Right (Grouping left rest)
 group-operator : Nat → TextExpression → Placed → List Expr → Maybe Nat →
                  Either TextFrontendError Grouped
 group-operator _ _ placed _ Nothing =
-  Left (UnresolvedTextFunction (word placed) (word placed))
+  if word? "++" placed then Left (UnsupportedForm (placed-span placed) "list append")
+  else Left (UnresolvedTextFunction (word placed) (word placed))
 group-operator power left placed rest (Just tight) =
   group-tighter power tight left placed rest
 
@@ -260,7 +262,26 @@ patterns : List TextPattern → List Expr →
 patterns done [] = Right (reverse-bootstrap-list done)
 patterns done (Atom placed ∷ rest) =
   patterns (atom-pattern (word placed) (placed-span placed) ∷ done) rest
+patterns done (Bracket open (Call (Atom con) fields ∷ []) ∷ rest) =
+  if word? "(" open and capital-name? (word con)
+  then field-patterns done con [] fields rest
+  else Left (UnsupportedForm (placed-span open) "a constructor pattern")
 patterns _ (expr ∷ _) = Left (UnsupportedForm (expr-span expr) "a name or number as a pattern")
+
+field-patterns : List TextPattern → Placed → List String → List Expr → List Expr →
+                 Either TextFrontendError (List TextPattern)
+field-patterns done con names [] rest =
+  patterns (FieldPattern (word con) (reverse-bootstrap-list names) (placed-span con) ∷ done) rest
+field-patterns done con names (Atom binder ∷ fields) rest =
+  field-binder done con names binder fields rest (placed-kind binder)
+field-patterns _ _ _ (expr ∷ _) _ = Left (UnsupportedForm (expr-span expr) "a field binding")
+
+field-binder : List TextPattern → Placed → List String → Placed → List Expr → List Expr →
+               LexemeKind → Either TextFrontendError (List TextPattern)
+field-binder done con names binder fields rest Name =
+  if capital-name? (word binder) then Left (UnsupportedForm (placed-span binder) "a field binding")
+  else field-patterns done con (word binder ∷ names) fields rest
+field-binder _ _ _ binder _ _ _ = Left (UnsupportedForm (placed-span binder) "a field binding")
 
 atom-pattern : String → TextSpan → TextPattern
 atom-pattern name span = number-pattern name span (number-of name)
@@ -302,18 +323,54 @@ matched-clause name done placed body rest (Right matched) =
     | Right value =
         clauses-of name (Clause matched value (placed-span placed) ∷ done) rest
 
-| The constructors of an enumeration; each must have the type's own name.
-constructors-of : String → List String → List Decl →
-                  Either TextFrontendError (List String)
-constructors-of _ done [] = Right (reverse-bootstrap-list done)
-constructors-of typ done (Signature (Atom placed) (Atom result) ∷ rest) =
-  if word? typ result then constructors-of typ (word placed ∷ done) rest
-  else Left (UnsupportedForm (placed-span result) typ)
-constructors-of typ _ (Signature _ result ∷ _) =
-  Left (UnsupportedForm (expr-span result) typ)
-constructors-of typ done (Note _ ∷ rest) = constructors-of typ done rest
-constructors-of typ _ _ =
+| Preserve the field types until the module scope resolves aliases.
+family-cases : String → List TextCase → List Decl → Either TextFrontendError (List TextCase)
+family-cases _ done [] = Right (reverse-bootstrap-list done)
+family-cases typ done (Note _ ∷ rest) = family-cases typ done rest
+family-cases typ done (Signature (Atom con) result ∷ rest) =
+  type-chain result
+    | Left err = Left err
+    | Right chain = family-case typ done con (reverse-bootstrap-list chain) rest
+family-cases typ _ _ =
   Left (UnsupportedForm (Between (At 0 1 1) (At 0 1 1)) (primStringAppend "only constructors in " typ))
+
+family-case : String → List TextCase → Placed → List String → List Decl →
+              Either TextFrontendError (List TextCase)
+family-case typ done con (result ∷ fields) rest =
+  if primStringEquality typ result
+  then family-cases typ (CaseFields (word con) (reverse-bootstrap-list fields) ∷ done) rest
+  else Left (UnsupportedForm (placed-span con) typ)
+family-case typ _ con [] _ = Left (UnsupportedForm (placed-span con) typ)
+
+sum-cases : String → List TextCase → List Expr → Either TextFrontendError (List TextCase)
+sum-cases _ done [] = Right (reverse-bootstrap-list done)
+sum-cases typ done (Atom con ∷ rest) = sum-case typ done con [] rest (placed-kind con)
+sum-cases typ done (Call (Atom con) fields ∷ rest) =
+  sum-case typ done con fields rest (placed-kind con)
+sum-cases typ _ (other ∷ _) = Left (UnsupportedForm (expr-span other) typ)
+
+sum-case : String → List TextCase → Placed → List Expr → List Expr → LexemeKind →
+           Either TextFrontendError (List TextCase)
+sum-case typ done con fields rest Name = sum-fields typ done con [] fields rest
+sum-case typ _ con _ _ _ = Left (UnsupportedForm (placed-span con) typ)
+
+sum-fields : String → List TextCase → Placed → List String → List Expr → List Expr →
+             Either TextFrontendError (List TextCase)
+sum-fields typ done con names [] rest =
+  sum-cases typ (CaseFields (word con) (reverse-bootstrap-list names) ∷ done) rest
+sum-fields typ done con names (Atom field ∷ fields) rest =
+  sum-fields typ done con (word field ∷ names) fields rest
+sum-fields typ _ _ _ (expr ∷ _) _ = Left (UnsupportedForm (expr-span expr) typ)
+
+all-nullary? : List TextCase → Bool
+all-nullary? [] = True
+all-nullary? (CaseFields _ [] ∷ rest) = all-nullary? rest
+all-nullary? _ = False
+
+source-data : String → List TextCase → TextSpan → TextData
+source-data typ (CaseFields con (field ∷ []) ∷ []) span = Wrapper typ con field span
+source-data typ cases span =
+  if all-nullary? cases then Data typ (case-names cases) span else Variants typ cases span
 
 
 ;;; VII. Modules
@@ -382,14 +439,21 @@ module-body source (Signature (Atom placed) typ ∷ rest) =
   type-chain typ
     | Left error = Rejected error
     | Right chain = function-body source placed chain (clauses-of (word placed) [] rest)
+module-body source (Sum (Atom placed) cases ∷ rest) =
+  data-body source placed (sum-cases (word placed) [] cases) rest
+module-body source (Family (Atom placed) (Atom kind) [] ∷ rest) =
+  module-body (with-data source (Data (word placed) [] (placed-span placed))) rest
 module-body source (Family (Atom placed) (Atom kind) constructors ∷ rest) =
-  constructors-of (word placed) [] constructors
-    | Left error = Rejected error
-    | Right names =
-        module-body (with-data source (Data (word placed) names (placed-span placed))) rest
+  data-body source placed (family-cases (word placed) [] constructors) rest
 module-body _ (Equation head _ ∷ _) =
   Rejected (UnexpectedToken (expr-span head) "a type declaration before this")
 module-body _ (decl ∷ _) = Unsupported (decl-name decl)
+
+data-body : SourceModule → Placed → Either TextFrontendError (List TextCase) → List Decl → Surfaced
+data-body _ _ (Left error) _ = Rejected error
+data-body _ placed (Right []) _ = Rejected (UnexpectedToken (placed-span placed) "a constructor")
+data-body source placed (Right cases) rest =
+  module-body (with-data source (source-data (word placed) cases (placed-span placed))) rest
 
 with-data : SourceModule → TextData → SourceModule
 with-data (Source name exports imports types functions) typ =
@@ -458,7 +522,3 @@ broken-lexeme : List Placed → Maybe Placed
 broken-lexeme [] = Nothing
 broken-lexeme (placed ∷ rest) =
   if broken-kind? (placed-kind placed) then Just placed else broken-lexeme rest
-
-broken-kind? : LexemeKind → Bool
-broken-kind? Broken = True
-broken-kind? _ = False

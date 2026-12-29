@@ -1,0 +1,176 @@
+;;; AMD64 Variant II TLS template planning, independent of PT_LOAD and
+;;; instruction-pointer-relative symbol resolution. A caller installing a
+;;; thread pointer must put the block immediately before TP and establish
+;;; FS:0 = TP. This module does not allocate or install an actual thread.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Format.ELF64.DataObject
+import Compiler.Format.ELF64.GlobalLink
+import Compiler.Target.X64.Calls.Layout
+
+module Compiler.Format.ELF64.TLSLayout where
+
+data TLSLayoutError :: Set
+  TLSNoProviders : TLSLayoutError
+  TLSTooManyProviders : Nat → TLSLayoutError
+  TLSWrongProviderRole : String → TLSLayoutError
+  TLSDuplicateProvider : String → TLSLayoutError
+  TLSProviderFailure : DataObjectError → TLSLayoutError
+  TLSPlacementFailure : GlobalLinkError → TLSLayoutError
+  TLSByteFailure : ByteError → TLSLayoutError
+  TLSInvalidLayout : TLSLayoutError
+  TLSMissingProvider : String → TLSLayoutError
+  TLSBadReference : Nat → TLSLayoutError
+
+| Template file extent and logical memory extent reside in the lane.
+| The final two fields are the power-of-two block alignment and the
+| rounded distance from the template start to TP; rounding the extent
+| does not introduce any extra file bytes.
+data TLSLayout :: Set
+  ThreadTemplate : DataLane → Nat → Nat → TLSLayout
+
+tls-lane : TLSLayout → DataLane
+tls-lane (ThreadTemplate lane _ _) = lane
+
+tls-alignment : TLSLayout → Nat
+tls-alignment (ThreadTemplate _ alignment _) = alignment
+
+tls-block-size : TLSLayout → Nat
+tls-block-size (ThreadTemplate _ _ size) = size
+
+tls-template-bytes : TLSLayout → ByteVector
+tls-template-bytes layout = global-lane-original (tls-lane layout)
+
+tls-memory-size : TLSLayout → Nat
+tls-memory-size layout = global-lane-memory-size (tls-lane layout)
+
+tls-max-alignment : List DataELF → Nat
+tls-max-alignment [] = 1
+tls-max-alignment (object ∷ rest) =
+  let other = tls-max-alignment rest in
+  if nat-less? other (data-object-alignment object)
+  then data-object-alignment object
+  else other
+
+tls-validate-providers : List DataELF → Either TLSLayoutError ()
+tls-validate-providers [] = Right ()
+tls-validate-providers (object ∷ rest)
+  | not (data-object-tls? object) -> Left (TLSWrongProviderRole (data-object-name object))
+  | otherwise ->
+      readback-data-object object
+        | Left err = Left (TLSProviderFailure err)
+        | Right _ = tls-validate-providers rest
+
+tls-placement-inventory? : List DataELF → List DataPlacement → Bool
+tls-placement-inventory? [] [] = True
+tls-placement-inventory? (object ∷ rest) (GlobalDataAt actual _ ∷ more) =
+  data-object-tls? actual and
+  name-equal? (data-object-name object) (data-object-name actual) and
+  nat-equal? (data-object-alignment object) (data-object-alignment actual) and
+  nat-equal? (data-object-size object) (data-object-size actual) and
+  byte-vector=? (data-object-content object) (data-object-content actual) and
+  byte-vector=? (data-object-file object) (data-object-file actual) and
+  tls-placement-inventory? rest more
+tls-placement-inventory? _ _ = False
+
+tls-ordered : List DataELF → List DataELF
+tls-ordered objects = global-select-zero False objects ++ global-select-zero True objects
+
+| Independent replay checks provider order and bytes, all alignment gaps,
+| the one-way initialized/zero boundary and the exact rounded TP offset.
+tls-layout-audit? : List DataELF → TLSLayout → Bool
+tls-layout-audit? objects (ThreadTemplate lane alignment block)
+  | nat-equal? (length objects) 0 -> False
+  | not (nat-equal? alignment (tls-max-alignment objects) and data-alignment? alignment) -> False
+  | not (tls-placement-inventory? (tls-ordered objects) (global-lane-units lane)) -> False
+  | not (global-lane-audit? True lane) -> False
+  | otherwise ->
+      align-offset (global-lane-memory-size lane) alignment
+        | Left _ = False
+        | Right expected = nat-equal? block expected and nat-leq? block data-max-size
+
+tls-plan : List DataELF → Either TLSLayoutError TLSLayout
+tls-plan objects
+  | nat-equal? (length objects) 0 -> Left TLSNoProviders
+  | nat-less? static-max-objects (length objects) -> Left (TLSTooManyProviders (length objects))
+  | otherwise ->
+      first-duplicate-string (global-data-names objects)
+        | Just duplicate = Left (TLSDuplicateProvider duplicate)
+        | Nothing =
+            tls-validate-providers objects
+              | Left err = Left err
+              | Right _ = tls-place-validated objects
+
+tls-place-validated : List DataELF → Either TLSLayoutError TLSLayout
+tls-place-validated objects =
+  global-place-data (global-select-zero False objects) []
+    | Left err = Left (TLSPlacementFailure err)
+    | Right initialized =
+        global-append-zero initialized (global-select-zero True objects)
+          | Left err = Left (TLSPlacementFailure err)
+          | Right lane =
+              let alignment = tls-max-alignment objects in
+              align-offset (global-lane-memory-size lane) alignment
+                | Left err = Left (TLSByteFailure err)
+                | Right block =
+                    let layout = ThreadTemplate lane alignment block in
+                    if tls-layout-audit? objects layout then Right layout else Left TLSInvalidLayout
+
+tls-find-in : String → List DataPlacement → Maybe Nat
+tls-find-in _ [] = Nothing
+tls-find-in name (GlobalDataAt object at ∷ rest)
+  | name-equal? name (data-object-name object) -> Just at
+  | otherwise -> tls-find-in name rest
+
+tls-find-offset : String → TLSLayout → Maybe Nat
+tls-find-offset name layout = tls-find-in name (global-lane-units (tls-lane layout))
+
+| Relocation formula S - TP, not S + A - P. The canonical local-exec
+| emitter only admits A = 0. No PC-relative "next instruction" enters.
+tls-offset : String → TLSLayout → Either TLSLayoutError Int
+tls-offset name layout =
+  tls-find-offset name layout
+    | Nothing = Left (TLSMissingProvider name)
+    | Just at
+      | not (nat-less? at (tls-block-size layout)) -> Left TLSInvalidLayout
+      | otherwise ->
+          let offset = signed-difference at (tls-block-size layout) in
+          if fits-signed-width? 4 offset then Right offset else Left TLSInvalidLayout
+
+tls-patch-site : TLSLayout → ExternalRelocation → ByteVector → Either TLSLayoutError ByteVector
+tls-patch-site layout (ReferenceAt at name TLSLocalOffset32 (pos 0)) bytes
+  | not (tls-prefix-valid? bytes at and slice-zero? at 4 bytes) -> Left (TLSBadReference at)
+  | otherwise ->
+      tls-offset name layout
+        | Left err = Left err
+        | Right value =
+            patch-signed32 at value bytes
+              | Left err = Left (TLSByteFailure err)
+              | Right patched = Right patched
+tls-patch-site _ (ReferenceAt at _ _ _) _ = Left (TLSBadReference at)
+
+| Read back the signed field and reconstruct the logical template offset
+| without invoking the patcher or subtracting the relocation site.
+tls-check-site? : TLSLayout → ExternalRelocation → ByteVector → Bool
+tls-check-site? layout (ReferenceAt at name TLSLocalOffset32 (pos 0)) bytes
+  | not (tls-prefix-valid? bytes at) -> False
+  | otherwise ->
+      tls-find-offset name layout
+        | Nothing = False
+        | Just logical ->
+            read-signed32-at at bytes
+              | Nothing = False
+              | Just displacement ->
+                  nat-less? logical (tls-block-size layout) and
+                    static-reaches? logical (tls-block-size layout) displacement
+tls-check-site? _ _ _ = False

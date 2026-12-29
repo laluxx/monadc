@@ -6,10 +6,9 @@
 
 ;;; Commentary:
 
-| A data type here is an enumeration: its constructors take no fields, and
-| each one is represented by its position in the declaration. The spelling
-| of the type stays on every expression, so two enumerations never mix even
-| though both travel as Signed64 words.
+| Enumerations carry the position of a constructor. A single-constructor
+| wrapper carries its one field instead. Both keep their nominal type until
+| lowering, even though the machine sees a signed word.
 |
 | Clauses are tried from the top. Each step tests one argument against the
 | value the first remaining clause demands, then continues with the clauses
@@ -37,10 +36,15 @@ module Compiler.Bootstrap.Text.Match where
 ;;; I. Constructors and the values of each type
 
 data KnownConstructor :: Set
+  WordField : String → String → KnownConstructor
   Known : String → Int → KnownConstructor
 
 known-constructor : String → List TextData → Maybe KnownConstructor
 known-constructor _ [] = Nothing
+known-constructor name (Variants _ _ _ ∷ rest) = known-constructor name rest
+known-constructor name (Wrapper typ con field _ ∷ rest) =
+  if primStringEquality name con then Just (WordField typ field)
+  else known-constructor name rest
 known-constructor name (Data typ constructors _ ∷ rest) =
   constructor-position name constructors 0
     | Just position = Just (Known typ (pos position))
@@ -62,6 +66,9 @@ type-values name types =
 
 declared-values : String → List TextData → Maybe (List Int)
 declared-values _ [] = Nothing
+declared-values name (Variants _ _ _ ∷ rest) = declared-values name rest
+declared-values name (Wrapper typ _ _ _ ∷ rest) =
+  if primStringEquality name typ then Nothing else declared-values name rest
 declared-values name (Data typ constructors _ ∷ rest) =
   (if (primStringEquality name typ)
       (Just (values-below (length constructors) 0))
@@ -117,6 +124,7 @@ resolve-constructors : List TextData → TextExpression →
                        Either TextFrontendError TextExpression
 resolve-constructors types (VariableExpression name span) =
   known-constructor name types
+    | Just (WordField _ _) = Left (InvalidSourceArity name 1 0)
     | Just (Known typ value) = Right (ConstructorExpression typ value span)
     | Nothing = Right (VariableExpression name span)
 resolve-constructors types (PrimitiveExpression operation arguments span) =
@@ -126,17 +134,40 @@ resolve-constructors types (PrimitiveExpression operation arguments span) =
 resolve-constructors types (ApplyExpression name arguments span) =
   resolve-constructor-list types arguments
     | Left err = Left err
-    | Right resolved = Right (ApplyExpression name resolved span)
+    | Right resolved =
+        known-constructor name types
+          | Just (WordField typ field) = wrap-field name typ field resolved span
+          | Just _ = Left (InvalidSourceArity name 0 (length resolved))
+          | Nothing = Right (ApplyExpression name resolved span)
 resolve-constructors types (ConditionalExpression test yes no span) =
   resolve-constructor-list types [test, yes, no]
     | Left err = Left err
     | Right (a ∷ b ∷ c ∷ []) = Right (ConditionalExpression a b c span)
     | Right _ = Left (UnexpectedToken span "a test and two arms")
+resolve-constructors types (ResultWords typ fields values span) =
+  resolve-constructor-list types values
+    | Left err = Left err
+    | Right resolved = Right (ResultWords typ fields resolved span)
+resolve-constructors types (BindWords name typ value body span) =
+  resolve-constructor-list types [value, body]
+    | Left err = Left err
+    | Right (a ∷ b ∷ []) = Right (BindWords name typ a b span)
+    | Right _ = Left (UnexpectedToken span "an aggregate and a body")
+resolve-constructors types (SlotLet name typ value body span) =
+  resolve-constructor-list types [value, body]
+    | Left err = Left err
+    | Right (a ∷ b ∷ []) = Right (SlotLet name typ a b span)
+    | Right _ = Left (UnexpectedToken span "a field and a body")
 resolve-constructors types (LetExpression name value body span) =
   known-constructor name types
     | Just _ = Left (ForbiddenSourceFeature name)
     | Nothing = resolve-let types name value body span
 resolve-constructors _ expression = Right expression
+
+wrap-field : String → String → String → List TextExpression → TextSpan →
+             Either TextFrontendError TextExpression
+wrap-field _ typ field (value ∷ []) span = Right (WrapperExpression field typ value span)
+wrap-field name _ _ args _ = Left (InvalidSourceArity name 1 (length args))
 
 resolve-let : List TextData → String → TextExpression → TextExpression →
               TextSpan → Either TextFrontendError TextExpression
@@ -175,6 +206,7 @@ data MatchRow :: Set
         MatchRow
 
 data MatchName :: Set
+  FieldName : String → String → String → String → MatchName
   Naming : String → String → MatchName
 
 data CheckedPattern :: Set
@@ -192,8 +224,18 @@ check-pattern types (Column _ typ _) (BooleanPattern True span) =
   pattern-value typ "Boolean64" (pos 1) span
 check-pattern types (Column _ typ _) (BooleanPattern False span) =
   pattern-value typ "Boolean64" (pos 0) span
+check-pattern types (Column argument typ _) (FieldPattern con (binder ∷ []) span) =
+  known-constructor con types
+    | Nothing = Left (UnknownConstructor con span)
+    | Just (Known _ _) = Left (InvalidSourceArity con 0 1)
+    | Just (WordField owner field) =
+        if not (primStringEquality owner typ) then Left (MismatchedRuntimeType span)
+        else if primStringEquality binder "_" then Right (Checked AnyCell [])
+        else Right (Checked AnyCell [FieldName binder argument owner field])
+check-pattern _ _ (FieldPattern con fields _) = Left (InvalidSourceArity con 1 (length fields))
 check-pattern types (Column argument typ _) (NamePattern name span) =
   known-constructor name types
+    | Just (WordField _ _) = Left (InvalidSourceArity name 1 0)
     | Just (Known owner value) = pattern-value typ owner value span
     | Nothing =
         if capital-name? name
@@ -363,6 +405,9 @@ rows-unequal position value (row ∷ rest) =
 | the scope rules it already has.
 name-arguments : List MatchName → TextExpression → TextSpan → TextExpression
 name-arguments [] body _ = body
+name-arguments (FieldName binder argument typ field ∷ rest) body span =
+  LetExpression binder (WrapperExpression typ field (VariableExpression argument span) span)
+    (name-arguments rest body span) span
 name-arguments (Naming name argument ∷ rest) body span =
   LetExpression name (VariableExpression argument span)
     (name-arguments rest body span) span

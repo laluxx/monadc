@@ -1,0 +1,251 @@
+;;; Cycle 67 physical GPR allocation and independent spill replay canaries.
+;;; Native Boolean evaluation remains separate from the Python CPU campaign.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.TypedWord
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.WordRegisterAudit
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Pass.TypedCFG.Emit
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Test.X64.UnifiedTypedBackend
+
+module Compiler.Test.X64.WordRegisterAllocation where
+
+word67-a : EffectiveAddress
+word67-a = word-home-address 7
+
+word67-b : EffectiveAddress
+word67-b = word-home-address 15
+
+word67-c : EffectiveAddress
+word67-c = word-home-address 23
+
+word67-residents : List WordResidence
+word67-residents = [WordInRegister 7 RBX,WordInRegister 15 R12]
+
+word67-move-law : Bool
+word67-move-law = scalar-encode-machine (ScalarMoveWord R13 RAX)
+  | Right bytes = byte-vector=? bytes [73,137,197]
+  | Left _ = False
+
+word67-high-move-law : Bool
+word67-high-move-law = scalar-encode-machine (ScalarMoveWord RAX R15)
+  | Right bytes = byte-vector=? bytes [76,137,248]
+  | Left _ = False
+
+word67-self-move-law : Bool
+word67-self-move-law = scalar-encode-machine (ScalarMoveWord R12 R12)
+  | Right [] = True
+  | _ = False
+
+word67-bank-law : Bool
+word67-bank-law = word-residences-valid? 32 word67-residents
+
+word67-bank-duplicate-law : Bool
+word67-bank-duplicate-law =
+  not (word-residences-valid? 32 [WordInRegister 7 RBX,WordInRegister 15 RBX]) and
+  not (word-residences-valid? 32 [WordInRegister 7 RBX,WordInRegister 7 R12])
+
+word67-bank-volatile-law : Bool
+word67-bank-volatile-law =
+  not (word-residences-valid? 32 [WordInRegister 7 R10]) and
+  not (word-residences-valid? 32 [WordInRegister 7 RBP])
+
+word67-bank-invalid-home-law : Bool
+word67-bank-invalid-home-law =
+  not (word-residences-valid? 32 [WordInRegister 6 RBX]) and
+  not (word-residences-valid? 32 [WordInRegister 39 RBX])
+
+word67-hot-stream : List (List ScalarMachine)
+word67-hot-stream =
+  [[ScalarEnterFrame 32,ScalarStoreWord word67-a RDI,ScalarStoreWord word67-b RSI],
+   [ScalarLoadWord RAX word67-b,ScalarLoadWord RCX word67-a,ScalarLoadWord RAX word67-a,
+    ScalarLoadWord RCX word67-b,ScalarLoadWord RAX word67-a,ScalarLoadWord RCX word67-a],
+   [ScalarLoadWord RDI word67-a,ScalarDirectCall "callee",ScalarLoadWord RAX word67-b,ScalarLeaveFrame]]
+
+word67-plan-law : Bool
+word67-plan-law = word-plan 32 word67-hot-stream
+  | Just [WordInRegister 7 RBX] = True
+  | _ = False
+
+word67-opaque-fallback-law : Bool
+word67-opaque-fallback-law =
+  word-plan 32 [[ScalarEnterFrame 32],[ScalarIndirectTarget "indirect" word67-a,ScalarLeaveFrame]]
+    | Nothing = True
+    | _ = False
+
+word67-vararg-fallback-law : Bool
+word67-vararg-fallback-law =
+  word-plan 32 [[ScalarEnterFrame 32,ScalarVASave 32],[ScalarLeaveFrame]]
+    | Nothing = True
+    | _ = False
+
+word67-invalid-frame-law : Bool
+word67-invalid-frame-law = word-plan 7 [[ScalarEnterFrame 7],[ScalarLeaveFrame]]
+  | Nothing = True
+  | _ = False
+
+word67-save-law : Bool
+word67-save-law =
+  word-verify-global-step? 32 word67-residents (ScalarEnterFrame 32)
+    [ScalarEnterFrame 48,ScalarStoreWord (word-home-address 39) RBX,
+     ScalarStoreWord (word-home-address 47) R12]
+
+word67-save-overlap-law : Bool
+word67-save-overlap-law =
+  not (word-verify-global-step? 32 word67-residents (ScalarEnterFrame 32)
+    [ScalarEnterFrame 48,ScalarStoreWord word67-a RBX,
+     ScalarStoreWord (word-home-address 47) R12])
+
+word67-restore-law : Bool
+word67-restore-law =
+  word-verify-global-step? 32 word67-residents ScalarLeaveFrame
+    [ScalarLoadWord RBX (word-home-address 39),ScalarLoadWord R12 (word-home-address 47),ScalarLeaveFrame]
+
+word67-missing-restore-law : Bool
+word67-missing-restore-law =
+  not (word-verify-global-step? 32 word67-residents ScalarLeaveFrame
+    [ScalarLoadWord RBX (word-home-address 39),ScalarLeaveFrame])
+
+word67-register-transfer-law : Bool
+word67-register-transfer-law =
+  word-verify-global-step? 32 word67-residents (ScalarLoadWord RAX word67-a) [ScalarMoveWord RAX RBX] and
+  word-verify-global-step? 32 word67-residents (ScalarStoreWord word67-b RCX) [ScalarMoveWord R12 RCX] and
+  not (word-verify-global-step? 32 word67-residents (ScalarStoreWord word67-b RCX) [ScalarMoveWord RBX RCX])
+
+word67-popcount-law : Bool
+word67-popcount-law =
+  word-verify-global-step? 32 word67-residents (ScalarPopcountHome False word67-a)
+    [ScalarMoveWord RAX RBX,ScalarWordInstruction (TypedWordUnaryOp WordPopcountLow32)]
+
+word67-call-owner-law : Bool
+word67-call-owner-law =
+  not (word-verify-global-step? 32 [] (ScalarDirectCall "first") [ScalarDirectCall "second"])
+
+word67-dirty : List WordCacheEntry
+word67-dirty = [WordCached 7 R10 True,WordCached 15 R11 False]
+
+word67-dirty-read-law : Bool
+word67-dirty-read-law =
+  word-verify-access? 32 [] (WordExpectRead 7 RAX) word67-dirty word67-dirty [ScalarMoveWord RAX R10]
+
+word67-stale-read-mutant-law : Bool
+word67-stale-read-mutant-law =
+  not (word-verify-access? 32 [] (WordExpectRead 7 RAX) word67-dirty word67-dirty
+    [ScalarLoadWord RAX word67-a])
+
+word67-evict-dirty-law : Bool
+word67-evict-dirty-law =
+  word-verify-access? 32 [] (WordExpectWrite 23 RAX) word67-dirty
+    [WordCached 23 R10 True,WordCached 15 R11 False]
+    [ScalarStoreWord word67-a R10,ScalarMoveWord R10 RAX]
+
+word67-drop-spill-mutant-law : Bool
+word67-drop-spill-mutant-law =
+  not (word-verify-access? 32 [] (WordExpectWrite 23 RAX) word67-dirty
+    [WordCached 23 R10 True,WordCached 15 R11 False] [ScalarMoveWord R10 RAX])
+
+word67-wrong-spill-mutant-law : Bool
+word67-wrong-spill-mutant-law =
+  not (word-verify-access? 32 [] (WordExpectWrite 23 RAX) word67-dirty
+    [WordCached 23 R10 True,WordCached 15 R11 False]
+    [ScalarStoreWord word67-b R10,ScalarMoveWord R10 RAX])
+
+word67-clean-fill-law : Bool
+word67-clean-fill-law =
+  word-verify-access? 32 [] (WordExpectRead 7 RAX) [] [WordCached 7 R10 False]
+    [ScalarLoadWord R10 word67-a,ScalarMoveWord RAX R10]
+
+word67-fabricated-owner-law : Bool
+word67-fabricated-owner-law =
+  not (word-verify-access? 32 [] (WordExpectRead 7 RAX) [] [WordCached 15 R10 False]
+    [ScalarLoadWord R10 word67-b,ScalarMoveWord RAX R10])
+
+word67-barrier-law : Bool
+word67-barrier-law =
+  word-verify-cache-step? 32 [] word67-dirty (ScalarDirectCall "callee")
+    (WordCacheNext [] [ScalarStoreWord word67-a R10,ScalarDirectCall "callee"])
+
+word67-dirty-call-mutant-law : Bool
+word67-dirty-call-mutant-law =
+  not (word-verify-cache-step? 32 [] word67-dirty (ScalarDirectCall "callee")
+    (WordCacheNext [] [ScalarDirectCall "callee"]))
+
+word67-cache-bank-mutant-law : Bool
+word67-cache-bank-mutant-law =
+  not (word-cache-valid? 32 [] [WordCached 7 R10 True,WordCached 15 R10 False]) and
+  not (word-cache-valid? 32 word67-residents [WordCached 7 R10 True])
+
+word67-next-use-law : Bool
+word67-next-use-law =
+  word-cache-take 23 [ScalarLoadWord RAX word67-c,ScalarLoadWord RAX word67-b] word67-dirty
+    | Just (WordCacheTaken R10 [WordCached 15 R11 False] [ScalarStoreWord address R10]) =
+        word-cache-address=? 7 address
+    | _ = False
+
+word67-bypass-law : Bool
+word67-bypass-law =
+  word-cache-take 23 [ScalarLoadWord RAX word67-a,ScalarLoadWord RAX word67-b,ScalarLoadWord RAX word67-c] word67-dirty
+    | Nothing = True
+    | _ = False
+
+word67-region-end-law : Bool
+word67-region-end-law =
+  word-audited-cache-stream 32 [] word67-dirty []
+    | Just [ScalarStoreWord address R10] = word-cache-address=? 7 address
+    | _ = False
+
+word67-program : TypedCFGFunction
+word67-program = CFGDefinition "main" [] []
+  [CFGBlock [] [CFGValue (ScalarBits ScalarI64 13), CFGValue (ScalarBits ScalarI64 7),
+    CFGValue (ScalarWordBinary Add (FPLocal 0) (FPLocal 1)),
+    CFGValue (ScalarWordBinary Add (FPLocal 2) (FPLocal 0)),
+    CFGValue (ScalarWordBinary Add (FPLocal 3) (FPLocal 0)),
+    CFGValue (ScalarWordBinary Add (FPLocal 4) (FPLocal 0)),
+    CFGValue (ScalarWordBinary Add (FPLocal 5) (FPLocal 0)),
+    CFGValue (ScalarWordBinary Add (FPLocal 6) (FPLocal 0))] (CFGReturn (FPLocal 7))] ScalarI64
+
+word67-production-law : Bool
+word67-production-law =
+  compile-cfg-executable LegacySSE2 "main" [word67-program]
+    | Left _ = False
+    | Right _ = True
+
+word67-stack-and-global-law : Bool
+word67-stack-and-global-law =
+  cfg-check-function LegacySSE2 [cfg-signature word67-program] word67-program
+    | Left _ = False
+    | Right checked =
+        let frame = cfg-build-frame checked in
+        cfg-lower-function-in-frame [cfg-signature word67-program] frame checked
+          | Left _ = False
+          | Right machine =
+              cfg-audit-checked-in-frame [cfg-signature word67-program] checked frame machine
+                | Left _ = False
+                | Right _ =
+                    cfg-emit-stack-for LegacySSE2 frame machine
+                      | Left _ = False
+                      | Right old =
+                          cfg-emit-for LegacySSE2 frame machine
+                            | Left _ = False
+                            | Right new = not (byte-vector=? (scalar-code-bytes old) (scalar-code-bytes new))

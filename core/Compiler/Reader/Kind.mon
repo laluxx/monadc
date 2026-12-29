@@ -1,0 +1,41 @@
+;;; Kind.mon --- Lexeme categories shared by scanning, layout and diagnostics
+
+module Compiler.Reader.Kind where
+
+
+data LexemeKind :: Set
+  Blank : LexemeKind
+  Newline : LexemeKind
+  Comment : LexemeKind
+  Header : LexemeKind
+  Opening : LexemeKind
+  Closing : LexemeKind
+  Mark : LexemeKind
+  Name : LexemeKind
+  Text : LexemeKind
+  Character : LexemeKind
+  Broken : LexemeKind
+
+
+| Trivia separates lexemes without being part of the program.
+trivia-kind? : LexemeKind → Bool
+trivia-kind? Blank = True
+trivia-kind? Newline = True
+trivia-kind? Comment = True
+trivia-kind? Header = True
+trivia-kind? _ = False
+
+
+opening-kind? : LexemeKind → Bool
+opening-kind? Opening = True
+opening-kind? _ = False
+
+
+closing-kind? : LexemeKind → Bool
+closing-kind? Closing = True
+closing-kind? _ = False
+
+
+broken-kind? : LexemeKind → Bool
+broken-kind? Broken = True
+broken-kind? _ = False

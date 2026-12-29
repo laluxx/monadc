@@ -65,6 +65,10 @@ void tc_registry_free(TypeClassRegistry *reg) {
   if (!reg)
     return;
 
+  for (int i = 0; i < reg->shadowed_count; i++)
+    free(reg->shadowed_methods[i]);
+  free(reg->shadowed_methods);
+
   for (int i = 0; i < reg->class_count; i++) {
     TCClass *c = &reg->classes[i];
     free(c->name);
@@ -546,6 +550,17 @@ static bool tc_has_matching_template(TypeClassRegistry *reg,
   return false;
 }
 
+void tc_shadow_method(TypeClassRegistry *reg, const char *name) {
+  if (!tc_is_method(reg, name))
+    return;
+  char **names = realloc(reg->shadowed_methods,
+                         (size_t)(reg->shadowed_count + 1) * sizeof(*names));
+  if (!names)
+    return;
+  reg->shadowed_methods = names;
+  names[reg->shadowed_count++] = strdup(name);
+}
+
 bool tc_is_method(TypeClassRegistry *reg, const char *method_name) {
   return reg && method_name && tc_method_class(reg, method_name) != NULL;
 }
@@ -553,6 +568,9 @@ bool tc_is_method(TypeClassRegistry *reg, const char *method_name) {
 const char *tc_method_class(TypeClassRegistry *reg, const char *method_name) {
   if (!reg || !method_name)
     return NULL;
+  for (int i = 0; i < reg->shadowed_count; i++)
+    if (strcmp(reg->shadowed_methods[i], method_name) == 0)
+      return NULL;
 
   for (int i = 0; i < reg->class_count; i++) {
     TCClass *c = &reg->classes[i];

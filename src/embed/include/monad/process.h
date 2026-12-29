@@ -21,6 +21,9 @@ int64_t monad_text_write_file(const char *path, const char *text);
  * existing destination. No machine-code or ELF construction occurs here. */
 int64_t monad_binary_write_hex_file(const char *path, const char *hex);
 
+/* Same publication contract for non-executable relocatable objects. */
+int64_t monad_object_write_hex_file(const char *path, const char *hex);
+
 /* Execute an explicitly supplied shell command, returning its exit status or
  * negative errno. The caller owns shell quoting and command construction. */
 int64_t monad_process_shell(const char *command);

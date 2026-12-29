@@ -1,0 +1,142 @@
+;;; Cycle 70 -- independent BMI feature/field and idiom obligations.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.BMI
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Pass.ScalarFP.LowBitSpecialize
+
+module Compiler.Test.X64.BMI where
+
+bmi70-feature-law : Bool
+bmi70-feature-law =
+  vector-bmi1? (VectorObservation 7 0 8 0) and
+  not (vector-bmi2? (VectorObservation 7 0 8 0)) and
+  vector-bmi2? (VectorObservation 7 0 256 0) and
+  not (vector-bmi1? (VectorObservation 6 0 264 0)) and
+  not (vector-bmi2? (VectorObservation 6 0 264 0)) and
+  not (vector-avx? (VectorObservation 7 0 264 0))
+
+bmi70-shlx-law : Bool
+bmi70-shlx-law =
+  bmi2-register WordShiftLeft RAX RAX RCX
+    | Right bytes = byte-vector=? bytes [196,226,241,247,192]
+    | _ = False
+
+bmi70-sarx-law : Bool
+bmi70-sarx-law =
+  bmi2-register WordShiftRightArithmetic RAX RAX RCX
+    | Right bytes = byte-vector=? bytes [196,226,242,247,192]
+    | _ = False
+
+bmi70-shrx-law : Bool
+bmi70-shrx-law =
+  bmi2-register WordShiftRightLogical RAX RAX RCX
+    | Right bytes = byte-vector=? bytes [196,226,243,247,192]
+    | _ = False
+
+bmi70-blsi-law : Bool
+bmi70-blsi-law =
+  bmi1-register WordIsolateLowBit RAX RAX
+    | Right bytes = byte-vector=? bytes [196,226,248,243,216]
+    | _ = False
+
+bmi70-blsr-law : Bool
+bmi70-blsr-law =
+  bmi1-register WordClearLowBit RAX RAX
+    | Right bytes = byte-vector=? bytes [196,226,248,243,200]
+    | _ = False
+
+bmi70-blsmsk-law : Bool
+bmi70-blsmsk-law =
+  bmi1-register WordMaskThroughLowBit RAX RAX
+    | Right bytes = byte-vector=? bytes [196,226,248,243,208]
+    | _ = False
+
+bmi70-extended-law : Bool
+bmi70-extended-law =
+  bmi2-register WordShiftLeft R15 R13 R10
+    | Right bytes = byte-vector=? bytes [196,66,169,247,253]
+    | _ = False
+
+bmi70-memory-law : Bool
+bmi70-memory-law =
+  bmi1-memory WordClearLowBit R9 (BaseAddress R13 (negsuc 7))
+    | Right bytes = byte-vector=? bytes [196,194,176,243,77,248]
+    | _ = False
+
+bmi70-legacy-law : Bool
+bmi70-legacy-law =
+  byte-vector=? (typed-word-unary-bytes WordIsolateLowBit) [72,137,193,72,247,216,72,33,200] and
+  byte-vector=? (typed-word-unary-bytes WordClearLowBit) [72,141,72,255,72,33,200] and
+  byte-vector=? (typed-word-unary-bytes WordMaskThroughLowBit) [72,141,72,255,72,49,200]
+
+bmi70-unsupported-law : Bool
+bmi70-unsupported-law =
+  bmi2-register WordRotateLeft RAX RAX RCX
+    | Left _ = True
+    | _ = False
+
+bmi70-zero-law : Bool
+bmi70-zero-law =
+  lowbit-model WordMaskThroughLowBit 0
+    | Just 18446744073709551615 = True
+    | _ = False
+
+bmi70-highbit-law : Bool
+bmi70-highbit-law =
+  lowbit-model WordIsolateLowBit 9223372036854775808
+    | Just 9223372036854775808 = True
+    | _ = False
+
+bmi70-sub-law : Bool
+bmi70-sub-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 1,
+    ScalarWordBinary Sub (FPParameter 0) (FPLocal 0),
+    ScalarWordBinary BitAnd (FPLocal 1) (FPParameter 0)]
+    | [_,_,ScalarWordUnary WordClearLowBit (FPParameter 0)] = True
+    | _ = False
+
+bmi70-xor-law : Bool
+bmi70-xor-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 1,
+    ScalarWordBinary Sub (FPParameter 0) (FPLocal 0),
+    ScalarWordBinary BitXor (FPParameter 0) (FPLocal 1)]
+    | [_,_,ScalarWordUnary WordMaskThroughLowBit (FPParameter 0)] = True
+    | _ = False
+
+bmi70-neg-law : Bool
+bmi70-neg-law =
+  constant-specialize-bindings [] [ScalarWordUnary WordNegateBits (FPParameter 0),
+    ScalarWordBinary BitAnd (FPParameter 0) (FPLocal 0)]
+    | [_,ScalarWordUnary WordIsolateLowBit (FPParameter 0)] = True
+    | _ = False
+
+bmi70-nonmatching-law : Bool
+bmi70-nonmatching-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 1,
+    ScalarWordBinary Sub (FPParameter 1) (FPLocal 0),
+    ScalarWordBinary BitAnd (FPParameter 0) (FPLocal 1)]
+    | [_,_,ScalarWordBinary BitAnd (FPParameter 0) (FPLocal 1)] = True
+    | _ = False
+
+
+bmi70-clear-isolated-law : Bool
+bmi70-clear-isolated-law =
+  constant-specialize-bindings [] [ScalarBits ScalarI64 0,ScalarWordBinary Sub (FPLocal 0) (FPParameter 0),
+    ScalarWordBinary BitAnd (FPLocal 1) (FPParameter 0),ScalarWordBinary Sub (FPParameter 0) (FPLocal 2)]
+    | [_,_,ScalarWordUnary WordIsolateLowBit (FPParameter 0),ScalarWordUnary WordClearLowBit (FPParameter 0)] = True
+    | _ = False

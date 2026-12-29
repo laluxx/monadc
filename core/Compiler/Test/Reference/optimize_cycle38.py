@@ -16,7 +16,7 @@ import random
 import shutil
 import tempfile
 
-from optimize_cycle37 import (
+from encoding_reference import (
     R64, R32, MASK64, MIN64, MAX64, MIN32, MAX32, Case, rex, modrm,
     signed, imm8, imul, address, address_asm, materialize, materialize_asm,
     shift, check_assembler, emit_byte_function, run, movzx, setcc, R8,

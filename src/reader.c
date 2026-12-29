@@ -1,3 +1,4 @@
+#include "debug_flag.h"
 #include "reader.h"
 #include "features.h"
 #include "pmatch.h"
@@ -31,6 +32,18 @@
 
 MONAD_THREAD_LOCAL jmp_buf g_reader_escape;
 MONAD_THREAD_LOCAL bool g_reader_escape_set = false;
+static MONAD_THREAD_LOCAL void (*error_recovery)(void *, const char *);
+static MONAD_THREAD_LOCAL void *error_recovery_context;
+
+void reader_set_error_recovery(void (*raise)(void *, const char *),
+                               void *context) {
+  error_recovery = raise;
+  error_recovery_context = context;
+}
+static MONAD_THREAD_LOCAL bool lisp_dialect;
+
+void reader_set_lisp_dialect(bool enabled) { lisp_dialect = enabled; }
+
 MONAD_THREAD_LOCAL char g_reader_error_msg[4096];
 static MONAD_THREAD_LOCAL MonDiagnosticPolicy g_reader_diagnostic_policy = {
     .warning_groups = MON_WARNING_GROUP_DEFAULT,
@@ -72,6 +85,7 @@ static AST *reader_synthesize_structural_method(const char *signature,
                                                 AST **pattern_match);
 
 MONAD_THREAD_LOCAL int g_quote_depth = 0;
+static MONAD_THREAD_LOCAL int data_depth; /* Inside of ' */
 MONAD_THREAD_LOCAL int g_srcmap_line_bias = 0;
 MONAD_THREAD_LOCAL int g_srcmap_col_bias = 0;
 MONAD_THREAD_LOCAL int g_srcmap_abs_line = 0;
@@ -696,6 +710,9 @@ static const FunctionArityAlias *function_alias_find(const char *name) {
 static bool reader_is_known_callable_name(const char *name) {
   if (!name)
     return false;
+  /* These take a function, which may be an operator: (apply + numbers). */
+  if (strcmp(name, "apply") == 0 || strcmp(name, "funcall") == 0)
+    return true;
   if (g_is_known_function && g_is_known_function(name))
     return true;
   return is_local_callable(name);
@@ -1000,6 +1017,7 @@ void parser_set_context(const char *filename, const char *source) {
    * `define' look like an illegal local binding. */
   g_scope_depth = 0;
   g_quote_depth = 0;
+  data_depth = 0;
   g_srcmap_line_bias = 0;
   g_srcmap_col_bias = 0;
   g_srcmap_abs_line = 0;
@@ -1656,6 +1674,8 @@ compiler_error_message(MonDiagnosticId id, int line, int column, int end_column,
     g_reader_escape_set = false;
     longjmp(g_reader_escape, 1);
   }
+  if (error_recovery)
+    error_recovery(error_recovery_context, g_reader_error_msg);
   exit(1);
 }
 
@@ -1717,6 +1737,8 @@ void reader_error_at_id(MonDiagnosticId id, int line, int column,
     g_reader_escape_set = false;
     longjmp(g_reader_escape, 1);
   }
+  if (error_recovery)
+    error_recovery(error_recovery_context, g_reader_error_msg);
   exit(1);
 }
 
@@ -4151,7 +4173,12 @@ static char *decode_string_literal(const char *start, size_t len) {
       }
       break;
     default:
-      out[w++] = esc;
+      if (lisp_dialect && strchr("fabve", esc)) {
+        static const char codes[] = {'\f', '\a', '\b', '\v', 27};
+        out[w++] = codes[strchr("fabve", esc) - "fabve"];
+      } else {
+        out[w++] = esc;
+      }
       break;
     }
   }
@@ -4171,6 +4198,26 @@ static bool is_symbol_dot_continuation(Lexer *lex) {
   unsigned char next = (unsigned char)lex->source[lex->pos + 1];
   return (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
          (next >= '0' && next <= '9') || next == '_' || next > 127;
+}
+
+/* The bytes of the character at TEXT if a delimiter follows it, else 0. */
+static size_t lisp_character_width(const char *text) {
+  size_t width = 1;
+  if (isspace((unsigned char)*text) || !*text)
+    return 0;
+  while (((unsigned char)text[width] & 0xC0) == 0x80)
+    width++;
+  unsigned char next = (unsigned char)text[width];
+  return !next || isspace(next) || strchr("()[]\"';", next) ? width : 0;
+}
+
+static unsigned lisp_character_code(const char *text, size_t width) {
+  unsigned code = (unsigned char)*text;
+  if (width > 1)
+    code &= 0x7F >> width;
+  for (size_t i = 1; i < width; i++)
+    code = code << 6 | ((unsigned char)text[i] & 0x3F);
+  return code;
 }
 
 static bool reader_elisp_source_p(const Lexer *lex) {
@@ -4501,10 +4548,29 @@ Token lexer_next_token(Lexer *lex) {
     return lexer_next_token(lex);
   }
 
+  /* The code of a character that is not ASCII, or a plain ?a. */
+  if (lisp_dialect && c == '?' && peek_ahead(lex, 1) != '\\') {
+    size_t width = lisp_character_width(lex->source + lex->pos + 1);
+    if (width) {
+      tok.value = malloc(16);
+      if (tok.value)
+        snprintf(tok.value, 16, "%u",
+                 lisp_character_code(lex->source + lex->pos + 1, width));
+      tok.type = TOK_NUMBER;
+      for (size_t i = 0; i < width + 1; i++)
+        advance(lex);
+      /* So that what follows does not look adjacent to the longer number */
+      tok.column = lex->column - (int)strlen(tok.value);
+      return tok;
+    }
+  }
+
   /* Elisp character syntax: ?a, ?\n, ?\C-a, ?\x41, and the common named
    * control escapes. The AST currently stores Char as one byte, so reject
    * code points outside that representation instead of silently truncating. */
-  if (reader_elisp_source_p(lex) && c == '?' && peek_ahead(lex, 1) != '\0' &&
+  if ((reader_elisp_source_p(lex) ||
+       (lisp_dialect && peek_ahead(lex, 1) == '\\')) &&
+      c == '?' && peek_ahead(lex, 1) != '\0' &&
       !isspace((unsigned char)peek_ahead(lex, 1)) &&
       peek_ahead(lex, 1) != ')' && peek_ahead(lex, 1) != ']' &&
       peek_ahead(lex, 1) != '}' && peek_ahead(lex, 1) != ',') {
@@ -4644,6 +4710,14 @@ Token lexer_next_token(Lexer *lex) {
     tok.value[0] = (char)value;
     tok.value[1] = '\0';
     tok.type = TOK_CHAR;
+    if (lisp_dialect) { /* Characters are numbers */
+      free(tok.value);
+      tok.value = malloc(16);
+      if (tok.value)
+        snprintf(tok.value, 16, "%u", value & 0xFF);
+      tok.type = TOK_NUMBER;
+      tok.column = lex->column - (int)strlen(tok.value);
+    }
     return tok;
   }
 
@@ -4775,6 +4849,17 @@ Token lexer_next_token(Lexer *lex) {
     tok.value = decode_string_literal(lex->source + start, lex->pos - start);
     advance(lex);
     tok.type = TOK_STRING;
+    return tok;
+  }
+
+  // The functions 1+ and 1- of Lisp
+  if (lisp_dialect && c == '1' &&
+      (peek_ahead(lex, 1) == '+' || peek_ahead(lex, 1) == '-') &&
+      (peek_ahead(lex, 2) == ' ' || peek_ahead(lex, 2) == ')')) {
+    tok.value = my_strndup(lex->source + lex->pos, 2);
+    tok.type = TOK_SYMBOL;
+    advance(lex);
+    advance(lex);
     return tok;
   }
 
@@ -5092,6 +5177,21 @@ Token lexer_next_token(Lexer *lex) {
     advance(lex);
     tok.type = TOK_SYMBOL;
     tok.value = my_strdup("and");
+    return tok;
+  }
+
+  // &optional and &rest — the markers of a Lisp lambda list
+  static const char *const lambda_markers[] = {"&optional", "&rest"};
+  for (size_t i = 0; lisp_dialect && c == '&' && i < 2; i++) {
+    const char *marker = lambda_markers[i];
+    size_t length = strlen(marker);
+    if (strncmp(lex->source + lex->pos, marker, length) != 0 ||
+        !strchr(" \t\n\r)", lex->source[lex->pos + length]))
+      continue;
+    for (size_t n = 0; n < length; n++)
+      advance(lex);
+    tok.type = TOK_SYMBOL;
+    tok.value = my_strdup(marker);
     return tok;
   }
 
@@ -9674,22 +9774,41 @@ static void data_constructor_split_signature(ASTDataConstructor *ctor) {
 
 static MONAD_THREAD_LOCAL bool g_parsing_explicit_judgment_term = false;
 
+/* (error "... %s" ARGUMENT ...) is a call.  Without a format the words after
+ * `error' are the message.  The current token is `error'. */
+static bool reader_error_has_format(const Parser *p) {
+  Lexer look = *p->lexer;
+  Token format = lexer_next_token(&look);
+  bool found = format.type == TOK_STRING && format.value &&
+               strchr(format.value, '%');
+  free(format.value);
+  if (!found)
+    return false;
+  Token next = lexer_next_token(&look);
+  found = next.type != TOK_RPAREN && next.type != TOK_EOF;
+  free(next.value);
+  return found;
+}
+
 static AST *parse_list(Parser *p) {
   int start_line = p->current.line;
   int start_column = p->current.column;
 
   AST *list = ast_new_list();
+  /* In quoted Lisp, the names of special forms are only symbols. */
+  bool data = lisp_dialect && data_depth > 0;
 
   p->current = lexer_next_token(p->lexer);
 
-  if (p->current.type == TOK_SYMBOL && p->current.value &&
-      strcmp(p->current.value, "error") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && p->current.value &&
+      strcmp(p->current.value, "error") == 0 && !lisp_dialect &&
+      !reader_error_has_format(p)) {
     ast_free(list);
     return reader_parse_error_list(p, start_line, start_column);
   }
 
   // Detect  (lambda ...)
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "lambda") == 0) {
     p->current = lexer_next_token(p->lexer);
     AST *lam = parse_lambda(p);
@@ -9746,7 +9865,7 @@ static AST *parse_list(Parser *p) {
   }
 
   // Detect (cond [clause...] ...)
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "cond") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "cond") == 0) {
     p->current = lexer_next_token(p->lexer);
     ast_free(list);
     AST *result = parse_cond(p);
@@ -9756,7 +9875,7 @@ static AST *parse_list(Parser *p) {
   }
 
   // Detect (match target with clauses...)
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "match") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "match") == 0) {
     p->current = lexer_next_token(p->lexer);
 
     AST *target = parse_expr(p);
@@ -9812,7 +9931,7 @@ static AST *parse_list(Parser *p) {
     return call;
   }
 
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       (strcmp(p->current.value, "let") == 0 ||
        strcmp(p->current.value, "let*") == 0 ||
        strcmp(p->current.value, "letrec") == 0)) {
@@ -9888,6 +10007,14 @@ static AST *parse_list(Parser *p) {
       while (p->current.type != TOK_RPAREN && p->current.type != TOK_EOF) {
         /* Accept Guile/Scheme's parenthesized binding spelling as
          * well as Monad's bracket form: (let ((x expr)) body). */
+        if (lisp_dialect && p->current.type == TOK_SYMBOL) { /* X is (X nil) */
+          register_local_func_arity(p->current.value, 0);
+          ASTParam unset = {.name = my_strdup(p->current.value)};
+          DA_PUSH(params, param_count, param_cap, unset);
+          DA_PUSH(inits, init_count, init_cap, ast_new_symbol("nil"));
+          p->current = lexer_next_token(p->lexer);
+          continue;
+        }
         ReaderTokenType binding_close = TOK_RBRACKET;
         if (p->current.type == TOK_LPAREN)
           binding_close = TOK_RPAREN;
@@ -10004,7 +10131,7 @@ static AST *parse_list(Parser *p) {
   // "define" so semantic analysis can tell mutable bindings apart
   // from immutable ones without any new AST struct fields.
   bool mutable_var_form = false;
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "var") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "var") == 0) {
     Lexer saved_lexer = *p->lexer;
     Token saved_current = p->current;
     Token after_var = lexer_next_token(p->lexer);
@@ -10131,14 +10258,14 @@ static AST *parse_list(Parser *p) {
   // `def` is the source-level definition form in both top-level and local
   // scope. Lower it to the existing `define` AST representation.
   bool _came_from_def = false;
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "def") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "def") == 0) {
     _came_from_def = true;
     p->current.value = realloc(p->current.value, 8);
     strcpy(p->current.value, "define");
   }
 
   // Detect (define (fname params...) body) - short-form function definition
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "define") == 0) {
     if (g_scope_depth > 0 && !_came_from_def) {
       /* Allow (define [name :: Type] value) inside a function body:
@@ -11022,7 +11149,7 @@ static AST *parse_list(Parser *p) {
 
   // Detect (asm mnemonic operand1 operand2 ...)
   // Flat syntax: all tokens are part of one instruction line
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "asm") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "asm") == 0) {
 
     int asm_start_line = p->current.line;
     int asm_start_column = p->current.column;
@@ -11062,7 +11189,7 @@ static AST *parse_list(Parser *p) {
   // Type alias or refinement type
   // (type Code List)                        — simple alias
   // (type Positive { x ∈ Int | (> x 0) })  — refinement type
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "type") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "type") == 0) {
 
     int tline = p->current.line, tcol = p->current.column;
     p->current = lexer_next_token(p->lexer); // consume 'type'
@@ -11834,7 +11961,7 @@ static AST *parse_list(Parser *p) {
   // (class ClassName typevar where
   //     method :: type
   //     (default x y) => body)
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "class") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "class") == 0) {
 
     int cls_line = p->current.line, cls_col = p->current.column;
     p->current = lexer_next_token(p->lexer); // consume 'class'
@@ -12798,7 +12925,7 @@ static AST *parse_list(Parser *p) {
 
   // (instance ClassName TypeName where
   //     (pattern) => body ...)
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "instance") == 0) {
 
     int ins_line = p->current.line, ins_col = p->current.column;
@@ -13295,7 +13422,7 @@ static AST *parse_list(Parser *p) {
   }
 
   // (data Name Ctor1 Type... | Ctor2 Type... deriving [show eq])
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "data") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "data") == 0) {
 
     int dat_line = p->current.line, dat_col = p->current.column;
     p->current = lexer_next_token(p->lexer); // consume 'data'
@@ -14200,13 +14327,13 @@ static AST *parse_list(Parser *p) {
    * from a TypeName.mon filename. Emits:
    * (define TypeName.name (lambda (self ...) body))
    * via g_pending_defines, same as layout where methods.              */
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "method") == 0) {
 
     int meth_line = p->current.line;
     int meth_col = p->current.column;
     p->current = lexer_next_token(p->lexer); /* consume 'method' */
-    if (getenv("MONAD_METHOD_DEBUG") && !reader_diagnostic_json_enabled()) {
+    if (MONAD_DEBUG_FLAG("MONAD_METHOD_DEBUG") && !reader_diagnostic_json_enabled()) {
       const char *method_debug_next =
           p->current.value ? p->current.value : "NULL";
       fprintf(stderr,
@@ -14848,7 +14975,7 @@ static AST *parse_list(Parser *p) {
       pmatch_rename_anon_params(pm, clause_params, clause_param_count);
       method_pattern_match = ast_clone(pm);
       body_expr = pmatch_desugar(pm, clause_params, clause_param_count);
-      if (getenv("MONAD_PMAT_DEBUG_METHOD") &&
+      if (MONAD_DEBUG_FLAG("MONAD_PMAT_DEBUG_METHOD") &&
           (!strcmp(mname, "search-derived") ||
            !strcmp(mname, "candidates-of") ||
            !strcmp(mname, "admit-diagram"))) {
@@ -14991,7 +15118,7 @@ static AST *parse_list(Parser *p) {
    * Group keywords are metadata for later. For now we flatten the exported
    * names into the old export array so the existing backend keeps working.
    */
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "module") == 0) {
     int mod_line = p->current.line;
     int mod_col = p->current.column;
@@ -15128,7 +15255,7 @@ static AST *parse_list(Parser *p) {
   }
 
   /* (include <stdio.h>) or (include "myheader.h") */
-  if (p->current.type == TOK_SYMBOL &&
+  if (!data && p->current.type == TOK_SYMBOL &&
       strcmp(p->current.value, "include") == 0) {
 
     int inc_line = p->current.line;
@@ -15211,7 +15338,7 @@ static AST *parse_list(Parser *p) {
     return result;
   }
 
-  if (p->current.type == TOK_SYMBOL && strcmp(p->current.value, "tests") == 0) {
+  if (!data && p->current.type == TOK_SYMBOL && strcmp(p->current.value, "tests") == 0) {
     p->current = lexer_next_token(p->lexer);
 
     AST *node = ast_allocate();
@@ -15521,8 +15648,10 @@ static AST *parse_list(Parser *p) {
        *   - the head `first` does NOT expect a function at the next slot
        * Chains left-to-right: (a f b g c) => (g (f a b) c)          */
       if (!(first->type == AST_SYMBOL &&
-            is_infix_operator_symbol(first->symbol)) &&
-          reader_paren_has_top_level_infix(p))
+            (is_infix_operator_symbol(first->symbol) ||
+             strcmp(first->symbol, "apply") == 0 ||
+             strcmp(first->symbol, "funcall") == 0)) &&
+          !lisp_dialect && reader_paren_has_top_level_infix(p))
         first = reader_parse_infix_operand(p, first);
 
       bool first_is_infix_operator =
@@ -15530,7 +15659,9 @@ static AST *parse_list(Parser *p) {
       bool first_is_known_callable =
           first->type == AST_SYMBOL &&
           reader_is_known_callable_name(first->symbol);
+      /* Lisp has no infix: (sort numbers <), (mapcar + numbers) */
       bool candidate_is_infix_operator =
+          !lisp_dialect &&
           p->current.type == TOK_SYMBOL &&
           is_infix_operator_symbol(p->current.value);
 
@@ -15743,7 +15874,7 @@ static AST *parse_list(Parser *p) {
        */
       if (g_quote_depth == 0 &&
           (first->type == AST_NUMBER || first->type == AST_CHAR ||
-           first->type == AST_KEYWORD)) {
+           (first->type == AST_KEYWORD && !lisp_dialect))) {
         const char *kind = first->type == AST_NUMBER ? "number"
                            : first->type == AST_CHAR ? "character"
                                                      : "keyword";
@@ -15925,7 +16056,8 @@ static AST *parse_list(Parser *p) {
      * parentheses around one expression do not change its value. Quotation
      * suppresses this rewrite, preserving code data.
      */
-    bool nested_form_list = g_quote_depth == 0 && list->list.count > 1;
+    bool nested_form_list =
+        g_quote_depth == 0 && !lisp_dialect && list->list.count > 1;
     for (size_t i = 0; nested_form_list && i < list->list.count; i++) {
       if (!list->list.items[i] || list->list.items[i]->type != AST_LIST)
         nested_form_list = false;
@@ -17305,7 +17437,9 @@ typedef struct {
 static AST *parse_quote_reader_macro(Parser *parser, Token macro_token) {
   parser->current = lexer_next_token(parser->lexer);
   g_quote_depth++;
+  data_depth++;
   AST *quoted = parse_expr(parser);
+  data_depth--;
   g_quote_depth--;
   AST *form = ast_new_list();
   ast_list_append(form, ast_new_symbol("quote"));
@@ -18553,8 +18687,8 @@ AST *parse_expr(Parser *p) {
   ///// Function-call sugars
 
   /* Postfix call: expr(args...) -> (expr args...), only when adjacent (no
-   * space) */
-  while (p->current.type == TOK_LPAREN &&
+   * space).  In Elisp a parenthesis always opens a new form. */
+  while (p->current.type == TOK_LPAREN && !reader_elisp_source_p(p->lexer) &&
          p->current.column == expr_result->end_column &&
          p->current.line == expr_result->line) {
     int call_line = p->current.line;

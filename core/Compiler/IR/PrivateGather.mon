@@ -1,0 +1,69 @@
+;;; PrivateGather.mon --- bounded slice of Nytrix GATHER_I64.
+;;; Four signed byte offsets into one initialized private 32-byte value.
+;;; An offset must be in [0,24] inclusive. Unaligned eight-byte reads are
+;;; intentional. Invalid offsets have no result and lower to a trap.
+;;; General external pointer provenance is NOT part of this contract.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.Support.Bytes
+import Compiler.IR.VectorFold
+
+module Compiler.IR.PrivateGather where
+
+private-gather-offset? : Nat → Bool
+private-gather-offset? offset = nat-leq? offset 24
+
+private-gather-table? : Nat → Bool
+private-gather-table? table = fits-unsigned? 32 table
+
+private-gather-all? : List Nat → Bool
+private-gather-all? [] = True
+private-gather-all? (offset ∷ rest) =
+  private-gather-offset? offset and private-gather-all? rest
+
+private-gather-byte-drop : Nat → Nat → Nat
+private-gather-byte-drop Z value = value
+private-gather-byte-drop (S n) value =
+  private-gather-byte-drop n (quotient-256 value)
+
+private-gather-word : Nat → Nat → Maybe Nat
+private-gather-word table offset
+  | not (private-gather-offset? offset) -> Nothing
+  | otherwise ->
+      divide-positive (private-gather-byte-drop offset table) qword-modulus
+        | Divided _ value = Just value
+
+private-gather-read-list : Nat → List Nat → Maybe (List Nat)
+private-gather-read-list _ [] = Just []
+private-gather-read-list table (offset ∷ rest) =
+  private-gather-word table offset
+    | Nothing = Nothing
+    | Just value =
+        private-gather-read-list table rest
+          | Nothing = Nothing
+          | Just values = Just (value ∷ values)
+
+private-gather-offsets : Nat → Nat → List Nat
+private-gather-offsets Z _ = []
+private-gather-offsets (S count) packed =
+  divide-positive packed qword-modulus
+    | Divided quotient offset = offset ∷ private-gather-offsets count quotient
+
+private-gather-model : Nat → Nat → Maybe Nat
+private-gather-model table offsets
+  | not (private-gather-table? table and private-gather-table? offsets) -> Nothing
+  | otherwise ->
+      let indices = private-gather-offsets 4 offsets in
+      if not (private-gather-all? indices)
+      then Nothing
+      else private-gather-pack-result table indices
+
+private-gather-pack-result : Nat → List Nat → Maybe Nat
+private-gather-pack-result table offsets =
+  private-gather-read-list table offsets
+    | Nothing = Nothing
+    | Just lanes = Just (qword-fold-pack lanes)

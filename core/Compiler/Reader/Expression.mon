@@ -23,6 +23,7 @@ import Builtin.Char
 import Builtin.List
 import Builtin.String
 import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Kind
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 
