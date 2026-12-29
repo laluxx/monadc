@@ -475,7 +475,6 @@ main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
             "bound": ("", "let Red = 1 in 2", "not allowed"),
             "clash": ("data Other :: Set\n  Red : Other\n", "1", "declared twice"),
             "empty": ("data Empty :: Set\n", "1", "Empty"),
-            "field": ("data Box :: Set\n  Boxed : Signed64 -> Box\n", "1", "expected Box"),
             "undeclared": ("f : Shade -> Signed64\nf _ = 1\n", "1", "'f'"),
         }
         with tempfile.TemporaryDirectory(prefix="monadc-owned-clauses-") as td:
@@ -483,6 +482,238 @@ main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
                 with self.subTest(name):
                     built, output = self.compile_source(
                         Path(td), f"{self.COLOURS}{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
+    CHAIN = """data Chain :: Set
+  End : Chain
+  Link : Signed64 → Chain → Chain
+upto : Signed64 → Chain
+upto 0 = End
+upto n = Link n (upto (n - 1))
+sum : Chain → Signed64
+sum End = 0
+sum (Link x rest) = x + sum rest
+"""
+
+    def test_constructors_with_fields_run_natively(self):
+        accepted = {
+            "list": (self.CHAIN, "sum (upto 8) + 6", 42),
+            "deep": (self.CHAIN, "sum (upto 5000) - 12502500 + 7", 7),
+            "shared": (self.CHAIN, "let c = upto 4 in sum (Link 1 c) + sum (Link 2 c) + sum c", 33),
+            "reverse": (self.CHAIN + "onto : Chain → Chain → Chain\nonto End done = done\n"
+                        "onto (Link x rest) done = onto rest (Link x done)\n"
+                        "digits : Chain → Signed64 → Signed64\ndigits End n = n\n"
+                        "digits (Link x rest) n = digits rest (n * 5 + x)\n",
+                        "digits (onto (upto 3) End) 0", 1 * 25 + 2 * 5 + 3),
+            # The first clause that fits decides, whichever column tells them apart.
+            "nested": (self.CHAIN + "f : Chain → Signed64\nf (Link 1 (Link 2 End)) = 1\n"
+                       "f (Link x (Link 2 _)) = 10 + x\nf (Link _ End) = 20\nf (Link x (Link y _)) = x * y\nf End = 40\n",
+                       "f (Link 1 (Link 2 End)) + f (Link 1 (Link 2 (Link 0 End))) + f (Link 1 End) + "
+                       "f (Link 3 (Link 4 End)) + f End", 1 + 11 + 20 + 12 + 40),
+            "tree": ("data Tree :: Set\n  Leaf : Tree\n  Node : Tree → Signed64 → Tree → Tree\n"
+                     "put : Signed64 → Tree → Tree\nput n Leaf = Node Leaf n Leaf\n"
+                     "put n (Node l m r) = if n < m then Node (put n l) m r else Node l m (put n r)\n"
+                     "least : Tree → Signed64\nleast Leaf = 99\nleast (Node Leaf n _) = n\nleast (Node l _ _) = least l\n"
+                     "size : Tree → Signed64\nsize Leaf = 0\nsize (Node l _ r) = size l + 1 + size r\n",
+                     "let t = put 5 (put 9 (put 3 (put 7 Leaf))) in least t * 10 + size t", 34),
+            "truths": ("data Flags :: Set\n  Both : Boolean64 → Boolean64 → Flags\n  Neither : Flags\n"
+                       "f : Flags → Signed64\nf (Both true b) = if b then 1 else 2\nf (Both b true) = if b then 4 else 8\n"
+                       "f (Both _ _) = 16\nf Neither = 32\n",
+                       "f (Both true true) + f (Both true false) + f (Both false true) + f (Both false false) + f Neither",
+                       1 + 2 + 8 + 16 + 32),
+            "colours": ("data Dot :: Set\n  At : Colour → Shape → Dot\n"
+                        "f : Dot → Signed64\nf (At Red _) = 1\nf (At c Round) = g c\nf (At _ Square) = 9\n"
+                        "g : Colour → Signed64\ng Blue = 3\ng _ = 5\n",
+                        "f (At Red Square) + f (At Blue Round) * 10 + f (At Green Round) + f (At Blue Square)", 45),
+            "negative": ("data Box :: Set\n  Boxed : Signed64 → Box\nopened : Box → Signed64\nopened (Boxed n) = n\n",
+                         "opened (Boxed (0 - 9223372036854775807)) + 9223372036854775807 + opened (Boxed 6)", 6),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-fields-") as td:
+            for name, (declarations, body, status) in accepted.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"{self.COLOURS}{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_misused_fields_are_rejected(self):
+        rejected = {
+            "few": (self.CHAIN, "sum (Link 1)", "Link"),
+            "many": (self.CHAIN, "sum (End 1)", "End"),
+            "fieldType": (self.CHAIN, "sum (Link End End)", "different type"),
+            "patternFew": (self.CHAIN + "f : Chain → Signed64\nf (Link x) = x\nf _ = 1\n", "f End", "Link"),
+            "twice": (self.CHAIN + "f : Chain → Signed64\nf (Link x (Link x _)) = x\nf _ = 1\n", "f End", "already bound"),
+            "missing": (self.CHAIN + "f : Chain → Signed64\nf End = 0\nf (Link 1 _) = 1\n", "f End", "unmatched"),
+            "missingDeep": (self.CHAIN + "f : Chain → Signed64\nf End = 0\nf (Link _ End) = 1\n", "f End", "unmatched"),
+            "covered": (self.CHAIN + "f : Chain → Signed64\nf End = 0\nf (Link _ _) = 1\nf (Link 1 End) = 2\n",
+                        "f End", "already cover"),
+            "unknownField": ("data Box :: Set\n  Boxed : Nowhere → Box\n", "1", "'Box' uses a type"),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-misuse-") as td:
+            for name, (declarations, body, reason) in rejected.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"{self.COLOURS}{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_heap_is_present_only_when_used_and_traps_when_full(self):
+        # Each call takes one cell of 88 bytes, and the calls stay shallow.
+        waste = ("data Wide :: Set\n  Wide10 : " + "Signed64 → " * 10 + "Wide\n"
+                 "first : Wide → Signed64\nfirst (Wide10 a _ _ _ _ _ _ _ _ _) = a\n"
+                 "waste : Signed64 → Signed64\nwaste 0 = 0\n"
+                 "waste n = first (Wide10 n n n n n n n n n n) + waste (n - 1) + waste (n - 1)\n")
+        heap = (1, 6, 0, 0x10000000, 0x10000000, 0, 1 << 30, 4096)
+        programs = {"none": ("", "3", False, 3), "used": (waste, "waste 3", True, 11),
+                    "full": (waste, "waste 25", True, -signal.SIGILL)}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-heap-") as td:
+            for name, (declarations, body, present, status) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Heap where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    image = output.read_bytes()
+                    count = struct.unpack_from("<H", image, 56)[0]
+                    segments = [struct.unpack_from("<IIQQQQQQ", image, 64 + 56 * at) for at in range(count)]
+                    writable = [segment for segment in segments if segment[0] == 1 and segment[1] & 2]
+                    self.assertEqual(writable, [heap] if present else [])
+                    self.assertFalse([segment for segment in segments if segment[1] & 3 == 3])
+                    self.assertEqual(subprocess.run([str(output)], timeout=30).returncode, status)
+
+    LISTS = """data List (A : Set) :: Set
+  End : List A
+  Link : A → List A → List A
+data Maybe a = Nothing | Just a
+upto : Signed64 → List Signed64
+upto 0 = End
+upto n = Link n (upto (n - 1))
+same : List A → List A
+same End = End
+same (Link x r) = Link x (same r)
+sum : List Signed64 → Signed64
+sum End = 0
+sum (Link x r) = x + sum r
+size : {A : Set} → List A → Signed64
+size End = 0
+size (Link _ r) = 1 + size r
+append : List a → List a → List a
+append End other = other
+append (Link x r) other = Link x (append r other)
+first : List a → Maybe a
+first End = Nothing
+first (Link x _) = Just x
+or-else : Maybe a → a → a
+or-else Nothing x = x
+or-else (Just x) _ = x
+"""
+
+    def test_types_with_parameters_run_natively(self):
+        programs = {
+            "sum": (self.LISTS, 'sum (append (upto 3) (same (upto 8)))', 42),
+            "nested": (self.LISTS, 'size (append (Link (upto 3) End) (Link End (Link (upto 1) End))) * 10 + sum (or-else (first (Link (upto 4) End)) End)', 40),
+            "truth": (self.LISTS, 'if or-else (first (Link true End)) false then size (Link false (Link true End)) else 9', 2),
+            "empty": (self.LISTS, 'size End + or-else Nothing 5', 5),
+            "let": (self.LISTS, 'let none = End in let one = Link 4 none in sum one + size (append none one)', 5),
+            "pair": (self.LISTS + 'data Pair (A B : Set) :: Set\n  Two : A → B → Pair A B\ndata Either e a = Left e | Right (List a)\nswap : Pair a b → Pair b a\nswap (Two x y) = Two y x\nleft : Pair a b → a\nleft (Two x _) = x\nzip : List a → List b → List (Pair a b)\nzip (Link x r) (Link y s) = Link (Two x y) (zip r s)\nzip _ _ = End\neither : Either Signed64 a → Signed64\neither (Left n) = n\neither (Right l) = size l\n', 'let z = zip (upto 9) (Link true (Link false End)) in size z + (if left (swap (left (Two (Two 1 true) 3))) then 10 else 20) + either (Right (Link 1 End))', 13),
+            "mutual": (self.LISTS + 'data Tree a = Node a (List (Tree a))\ntotal : Tree Signed64 → Signed64\ntotal (Node n kids) = n + totals kids\ntotals : List (Tree Signed64) → Signed64\ntotals End = 0\ntotals (Link t r) = total t + totals r\n', 'total (Node 1 (Link (Node 2 End) (Link (Node 3 End) End)))', 6),
+            "shadow": (self.LISTS + 'other : Signed64 → Signed64\nother size = size + 1\n', 'other (size (upto 4))', 5),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-parameters-") as td:
+            for name, (declarations, body, status) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_misused_parameters_are_rejected(self):
+        programs = {
+            "mixed": (self.LISTS, 'size (Link 1 (Link true End))', 'different type'),
+            "wrongarg": (self.LISTS, 'sum (Link true End)', 'different type'),
+            "generic": (self.LISTS + 'bad : a → b\nbad x = x\n', '1', 'different type'),
+            "genericNumber": (self.LISTS + 'bad : a → a\nbad x = 1\n', '1', 'different type'),
+            "genericUnknown": (self.LISTS + 'bad : a → a\nbad x = missing x\n', '1', "'missing'"),
+            "endless": (self.LISTS + 'grow : a → Signed64\ngrow x = grow (Link x End)\n', 'grow 1', 'endless types'),
+            "endlessType": (self.LISTS + 'data Bad a = Bad1 (Bad (List a)) | Bad2\nf : Bad Signed64 → Signed64\nf _ = 1\n', 'f Bad2', 'endless types'),
+            "count": (self.LISTS + 'f : List → Signed64\nf _ = 1\n', 'f End', 'List'),
+            "count2": (self.LISTS + 'f : List Signed64 Signed64 → Signed64\nf _ = 1\n', '1', 'List'),
+            "function": (self.LISTS + 'f : (a → b) → a → b\nf g x = g x\n', '1', 'not a function'),
+            "undeclared": ('f : Shade → Signed64\nf _ = 1\n', '1', "'f'"),
+            "result": ('data Box a :: Set\n  Boxed : a → Box Signed64\n', '1', 'Box a'),
+            "twice": (self.LISTS + 'size : Signed64 → Signed64\nsize x = x\n', '1', 'declared twice'),
+            "missing": (self.LISTS + 'f : Maybe a → Signed64\nf Nothing = 1\n', 'f (Just 1)', 'unmatched'),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-parameters-") as td:
+            for name, (declarations, body, reason) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
+    LIST_NOTATION = """data List a :: Set
+  [] : List a
+  _∷_ : a → List a → List a
+
+infixr 5 _∷_ _++_
+
+_++_ : List a → List a → List a
+[] ++ ys = ys
+(x ∷ xs) ++ ys = x ∷ (xs ++ ys)
+
+data Maybe a = Nothing | Just a
+
+sum : List Signed64 → Signed64
+sum [] = 0
+sum (x ∷ xs) = x + sum xs
+
+"""
+
+    def test_lists_matches_and_guards_run_natively(self):
+        programs = {
+            "literal": (self.LIST_NOTATION + '', 'sum [20, 20, 2]', 42),
+            "append": (self.LIST_NOTATION + '', 'sum ([1, 2] ++ [3] ++ (4 ∷ 5 ∷ []))', 15),
+            "nested": (self.LIST_NOTATION + 'f : List Signed64 → Signed64\nf (a ∷ b ∷ _) = a - b\nf [a] = a\nf [] = 7\n\n', 'f [9, 2] * 100 + f [5] * 10 + f []', 245),
+            "match": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64 → Signed64\nf m k =\n  m\n    | Nothing = k\n    | Just v = v + k\n\n', 'f (Just 30) 5 + f Nothing 7', 42),
+            "matchInMatch": (self.LIST_NOTATION + 'f : List (Maybe Signed64) → Signed64\nf xs =\n  xs\n    | [] = 1\n    | (m ∷ rest) =\n        m\n          | Nothing = 2 + f rest\n          | Just v = v + f rest\n\n', 'f [Just 10, Nothing, Just 29]', 42),
+            "guards": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x < 3 -> 10\n  | x < 6 -> 20\n  | otherwise -> 30\n\n', 'f 1 + f 4 + f 9', 60),
+            "fall": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf (Just x)\n  | x < 3 -> 10\nf _ = 5\n\n', 'f (Just 1) + f (Just 8) + f Nothing', 20),
+            "guardMatch": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just x\n        | x < 3 -> 10\n        | otherwise -> x\n    | Nothing = 1\n\n', 'f (Just 2) + f (Just 20) + f Nothing', 31),
+            "tuple": (self.LIST_NOTATION + 'swap : (a , b) → (b , a)\nswap (x , y) = (y , x)\n\nfirst : (a , b) → a\nfirst (x , _) = x\n\n', 'first (swap (true , 42))', 42),
+            "shadow": (self.LIST_NOTATION + 'f : Signed64 → Maybe Signed64 → Signed64\nf x m =\n  m\n    | Just x = x\n    | Nothing = x\n\n', 'f 40 (Just 1) + f 41 Nothing', 42),
+            "letMatch": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  let k = 40 in\n    m\n      | Just v = v + k\n      | Nothing = k\n\n', 'f (Just 2)', 42),
+            "poly": (self.LIST_NOTATION + 'or-else : Maybe a → a → a\nor-else m d =\n  m\n    | Just v = v\n    | Nothing = d\n\n', 'if or-else (Just true) false then or-else Nothing 42 else 0', 42),
+            "langList": ('total : List Signed64 → Signed64\ntotal [] = 0\ntotal [x|xs] = x + total xs\n\n', 'total [40, 2]', 42),
+            "langType": ('count : [a] → Signed64\ncount [] = 0\ncount (_ ∷ xs) = 1 + count xs\n\n', 'count [1, 2, 3] + count [true]', 4),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
+            for name, (declarations, body, status) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_misused_lists_matches_and_guards_are_rejected(self):
+        programs = {
+            "mixed": (self.LIST_NOTATION + '', 'sum [1, true]', 'different type than its context needs'),
+            "unknownOp": (self.LIST_NOTATION + '', '1 ⊕ 2', "no function is named '⊕'"),
+            "missingCase": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just v = v\n\n', 'f (Just 1)', 'leaves some arguments unmatched'),
+            "guardOpen": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x < 3 -> 10\n\n', 'f 1', "'f' leaves some arguments unmatched"),
+            "guardType": (self.LIST_NOTATION + 'f : Signed64 → Signed64\nf x\n  | x -> 10\n  | otherwise -> 1\n\n', 'f 1', 'different type than its context needs'),
+            "branchType": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | Just v = v\n    | Nothing = true\n\n', 'f (Just 1)', 'different type than its context needs'),
+            "unreached": (self.LIST_NOTATION + 'f : Maybe Signed64 → Signed64\nf m =\n  m\n    | _ = 1\n    | Nothing = 2\n\n', 'f (Just 1)', 'earlier clauses already cover this one'),
+            "precedence": ('infixl 5 _∷_\n\n', '1', 'operator precedence'),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
+            for name, (declarations, body, reason) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
                     self.assertNotEqual(built.returncode, 0)
                     self.assertIn(reason, built.stdout + built.stderr)
                     self.assertFalse(output.exists())
@@ -525,7 +756,7 @@ main = answer(31)
             "openBracket": (program("(1"), "line 3, column 8: expected a partner"),
             "wrongBracket": (program("(1]"), "line 3, column 10: expected a partner"),
             "strayBracket": (program("1)"), "line 3, column 9: expected a partner"),
-            "bracket": (program("[1]"), "expected expression"),
+            "bracket": (program("[1]"), "different type than its context needs"),
         }
         with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
             built, output = self.compile_source(Path(td), accepted, "notation")

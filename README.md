@@ -7,7 +7,7 @@
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Linux%20CMake&label=Linux" alt="Linux build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Windows%20MSYS2%20UCRT64%20CMake&label=Windows" alt="Windows build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml"><img src="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml/badge.svg?branch=main" alt="Self-hosting status"></a>
-  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20128%20modules&amp;label=native%20modules&amp;color=c8402f" alt="Compiler modules that compile natively"></a>
+  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20its%20own&amp;label=native%20modules&amp;color=c8402f" alt="Compiler modules that compile natively"></a>
   <a href="https://github.com/laluxx/monadc/releases"><img src="https://img.shields.io/github/v/release/laluxx/monadc?color=28483a" alt="Latest release"></a>
   <a href="https://github.com/laluxx/monadc/commits/main"><img src="https://img.shields.io/github/last-commit/laluxx/monadc?color=28483a" alt="Last commit"></a>
 </p>
@@ -93,19 +93,20 @@ linker. No assembler or external linker touches the program:
 ```haskell
 module Example where
 
-isEven : Signed64 → Boolean64
-isEven n = if n == 0 then true else not (isEven (n - 1))
+data Numbers :: Set
+  None : Numbers
+  More : Signed64 → Numbers → Numbers
 
-data Rounding :: Set
-  Up : Rounding
-  Down : Rounding
+countdown : Signed64 → Numbers
+countdown 0 = None
+countdown n = More n (countdown (n - 1))
 
-double : Signed64 → Rounding → Signed64
-double x Down = x * 2
-double x Up = let twice = x * 2 in if isEven x then twice + 2 else twice
+sum : Numbers → Signed64
+sum None = 0
+sum (More n rest) = n + sum rest
 
 main : Signed64
-main = double 20 Up
+main = sum (countdown 8) + 6
 ```
 
 ```sh
@@ -122,9 +123,13 @@ compiles with an empty `PATH`.
 
 **It is not self-hosting.** The backend reads all of Monad with a
 [reader written in Monad](core/Compiler/Reader), then compiles a small part of it on
-Linux x86-64: imports, functions over `Signed64`, `Boolean64`, and enumerations,
-recursion, operators, `if`, `let`, and pattern-matching clauses. Its own source
-also needs constructors with fields, type parameters, lists, and strings.
+Linux x86-64: imports, functions over `Signed64`, `Boolean64`, and data types
+whose constructors have fields, recursion, operators, `if`, `let`, and nested
+patterns, and types with parameters, compiled once for each type they are used
+at. Values with fields live on a 1 GiB heap that is never freed; a program that
+fills it traps. Lists, pairs, guards, and matches inside expressions have their
+usual notation. The compiler's own source also needs type aliases, strings, type
+classes, and functions as values.
 
 Self-hosting is counted, not claimed. CI compiles each of the compiler's own
 modules with the native backend and fails if the recorded count is wrong. The

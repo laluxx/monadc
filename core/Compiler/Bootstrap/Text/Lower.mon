@@ -27,6 +27,7 @@ import Builtin.Bool
 import Builtin.List
 import Data.Maybe
 import Builtin.String
+import Builtin.Char
 import Data.Either
 import Compiler.IR.Names
 import Compiler.IR.Operation
@@ -317,6 +318,73 @@ lower-expression caller declarations state (TestExpression name value span) =
           | Right (Built final _ wanted) =
               Right (emit-primitive final "Boolean64" Equal [subject, wanted])
 
+lower-expression caller declarations state (TagExpression name span) =
+  lower-expression caller declarations state (VariableExpression name span)
+    | Left err = Left err
+    | Right (Built ready _ subject) =
+        Right (emit-call ready "Signed64" heap-tag (subject ∷ []))
+lower-expression caller declarations state (FieldExpression name index typ span) =
+  lower-expression caller declarations state (VariableExpression name span)
+    | Left err = Left err
+    | Right (Built ready _ subject) =
+        Right (emit-call ready typ (heap-load typ) (subject ∷ (field-offset index ∷ [])))
+lower-expression caller declarations state (ConstructExpression name typ position types arguments _) =
+  lower-arguments caller declarations state types arguments
+    | Left err = Left err
+    | Right (ArgumentsBuilt ready atoms) =
+        Right (emit-cell ready typ position types atoms)
+
+
+;;; Heap cells: a word with the constructor's position, then the fields
+
+| No source name has a `$`, so no program can declare or call these.
+heap-allocate : String
+heap-allocate = "$allocate"
+
+heap-tag : String
+heap-tag = "$tag"
+
+heap-load : String → String
+heap-load typ = (if (name-equal? typ "Boolean64") "$load-truth" "$load")
+
+heap-store : String → String
+heap-store typ = (if (name-equal? typ "Boolean64") "$store-truth" "$store")
+
+field-offset : Nat → RuntimeAtom
+field-offset index = LiteralAtom (pos (nat-mul 8 (S index)))
+
+| The fields are evaluated before the cell exists, so nothing sees it early.
+emit-cell : TextEmission → String → Nat → List String → List RuntimeAtom →
+            BuiltExpression
+emit-cell state typ position types atoms =
+  emit-tag typ position types atoms
+    (emit-call state "Signed64" heap-allocate (field-offset (length atoms) ∷ []))
+
+emit-tag : String → Nat → List String → List RuntimeAtom → BuiltExpression →
+           BuiltExpression
+emit-tag typ position types atoms (Built state _ cell) =
+  emit-fields typ 0 types atoms
+    (emit-call state typ (heap-store "Signed64")
+      (cell ∷ (LiteralAtom (pos 0) ∷ (LiteralAtom (pos position) ∷ []))))
+
+emit-fields : String → Nat → List String → List RuntimeAtom → BuiltExpression →
+              BuiltExpression
+emit-fields typ index (field ∷ types) (atom ∷ atoms) (Built state _ cell) =
+  emit-fields typ (S index) types atoms
+    (emit-call state typ (heap-store field) (cell ∷ (field-offset index ∷ (atom ∷ []))))
+emit-fields _ _ _ _ built = built
+
+heap-contract : String → Maybe RuntimeForeign
+heap-contract name =
+  if name-equal? name "$allocate" then Just (ForeignWord name (Signed64 ∷ []) Signed64)
+  else if name-equal? name "$tag" then Just (ForeignWord name (Signed64 ∷ []) Signed64)
+  else if name-equal? name "$load" then Just (ForeignWord name (Signed64 ∷ (Signed64 ∷ [])) Signed64)
+  else if name-equal? name "$load-truth" then Just (ForeignWord name (Signed64 ∷ (Signed64 ∷ [])) Boolean64)
+  else if name-equal? name "$store" then Just (ForeignWord name (Signed64 ∷ (Signed64 ∷ (Signed64 ∷ []))) Signed64)
+  else if name-equal? name "$store-truth" then Just (ForeignWord name (Signed64 ∷ (Signed64 ∷ (Boolean64 ∷ []))) Signed64)
+  else Nothing
+
+
 lower-let-body : TextDefinition → List TextDefinition → String →
                  BuiltExpression → TextExpression →
                  Either TextFrontendError BuiltExpression
@@ -364,11 +432,16 @@ lower-checked-call caller declarations state target types arguments =
     | Right (ArgumentsBuilt ready atoms) =
         Right (emit-call ready (result-type types) target atoms)
 
+| Only the pattern matcher's names have a space.
+matcher-name? : List Char → Bool
+matcher-name? [] = False
+matcher-name? (c ∷ rest) = (or (nat-equal? (primCharToNat c) 32) (matcher-name? rest))
+
 | A let name obeys the parameter rules and may not shadow a visible binder.
 check-let-name : TextDefinition → TextEmission → String →
                  Either TextFrontendError ()
 check-let-name caller state name =
-  bad-parameter (name ∷ [])
+  bad-parameter (if (matcher-name? (primStringToList name)) [] (name ∷ []))
     | Just bad = Left (ForbiddenSourceFeature bad)
     | Nothing =
         lookup-held name (emission-held state)
@@ -446,7 +519,7 @@ name-in-list? name (first ∷ rest) =
 foreign-from-name : List TextDefinition → String → Maybe RuntimeForeign
 foreign-from-name definitions name =
   lookup-declaration name definitions
-    | Nothing = Nothing
+    | Nothing = heap-contract name
     | Just definition =
         Just (ForeignWord name
           (runtime-types-named

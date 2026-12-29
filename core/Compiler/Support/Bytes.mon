@@ -325,16 +325,30 @@ drop-octets Z bytes = bytes
 drop-octets (S _) [] = []
 drop-octets (S n) (_ ∷ rest) = drop-octets n rest
 
+| The list from an offset, when it reaches that far. Only the bytes before the
+| offset are walked: measuring the whole list for each read makes reading a file
+| field by field quadratic in its size.
+from-octet : Nat → ByteVector → Maybe ByteVector
+from-octet Z bytes = Just bytes
+from-octet (S _) [] = Nothing
+from-octet (S n) (_ ∷ rest) = from-octet n rest
+
+has-octets? : Nat → ByteVector → Bool
+has-octets? Z _ = True
+has-octets? (S _) [] = False
+has-octets? (S n) (_ ∷ rest) = has-octets? n rest
+
 read-range : Nat → Nat → ByteVector → Either ByteError ByteVector
 read-range offset count bytes =
-  read-range-result offset count bytes
-    (nat-less? (length bytes) (nat-add offset count))
+  from-octet offset bytes
+    | Nothing = Left (InvalidSlice offset count)
+    | Just window = read-window offset count window
 
-read-range-result : Nat → Nat → ByteVector → Bool →
-                    Either ByteError ByteVector
-read-range-result offset count _ True = Left (InvalidSlice offset count)
-read-range-result offset count bytes False =
-  Right (take-octets count (drop-octets offset bytes))
+read-window : Nat → Nat → ByteVector → Either ByteError ByteVector
+read-window offset count window =
+  (if (has-octets? count window)
+      (Right (take-octets count window))
+      (Left (InvalidSlice offset count)))
 
 patch-range : Nat → ByteVector → ByteVector → Either ByteError ByteVector
 patch-range offset payload original =

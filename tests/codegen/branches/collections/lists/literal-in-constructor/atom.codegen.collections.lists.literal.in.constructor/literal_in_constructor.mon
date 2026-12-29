@@ -1,0 +1,35 @@
+:TEST-ID tests.codegen.collections.lists.literal-in-constructor
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Elements of a list literal in a constructor argument keep their type, so an imported constructor's position is not read as a runtime tag.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/collections/lists/literal-in-constructor
+:TEST-MENU-PATH codegen/branches/collections/lists/literal-in-constructor
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 MDE1Lgo=
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.List
+import Builtin.Bool
+import Builtin.String
+import Compiler.Target.X64.SSE2
+
+
+data Kept :: Set
+  Registers : List XMM → Bool → Kept
+
+
+registers : Kept → List XMM
+registers (Registers all _) = all
+
+codes : List XMM → String
+codes [] = "."
+codes (r ∷ rest) = primStringAppend (primShowNat (xmm-code r)) (codes rest)
+
+keep : Nat → Kept
+keep _ = Registers [XMM0, XMM15] False
+
+
+show (codes (registers (keep 0)))

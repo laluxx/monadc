@@ -5,6 +5,9 @@
 import Builtin.Nat
 import Builtin.List
 import Builtin.String
+import Builtin.Bool
+import Data.Nat
+import Builtin.Char
 import Compiler.Bootstrap.Text.Syntax
 
 module Compiler.Bootstrap.Text.Report [text-error-message]
@@ -34,6 +37,22 @@ counted name wanted actual =
     [quoted name, " takes ", primShowNat wanted, " argument(s), not ", primShowNat actual]
 
 
+| `_++_` is written `++` between its arguments.
+spoken-name : String → String
+spoken-name name = spoken-chars name (primStringToList name)
+
+spoken-chars : String → List Char → String
+spoken-chars name (first ∷ (second ∷ rest)) =
+  (if (nat-equal? (primCharToNat first) 95)
+      (primStringFromList (without-last (second ∷ rest)))
+      name)
+spoken-chars name _ = name
+
+without-last : List Char → List Char
+without-last [] = []
+without-last (_ ∷ []) = []
+without-last (first ∷ rest) = (first ∷ without-last rest)
+
 text-error-message : TextFrontendError → String
 text-error-message (UnexpectedScalar place _) =
   at-position place "this character is outside the textual word subset"
@@ -60,7 +79,7 @@ text-error-message (InvalidSourceArity name wanted actual) =
 text-error-message (UnboundTextVariable owner name) =
   within owner (primStringAppend "nothing is named " (quoted name))
 text-error-message (UnresolvedTextFunction owner name) =
-  within owner (primStringAppend "no function is named " (quoted name))
+  within owner (primStringAppend "no function is named " (quoted (spoken-name name)))
 text-error-message (PrimitiveArityMismatch owner wanted actual) =
   within owner
     (join-words

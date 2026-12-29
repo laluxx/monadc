@@ -4162,6 +4162,18 @@ static bool is_at_top_level(CodegenContext *ctx) {
 }
 
 
+/* A type can be spelled with its module, as `Data.Maybe.Maybe` is behind an
+ * alias, while its constructors record only the declared name. Two spellings
+ * that both have a module must agree completely. */
+static bool same_nominal_type_name(const char *left, const char *right) {
+    if (strcmp(left, right) == 0) return true;
+    const char *left_dot = strrchr(left, '.');
+    const char *right_dot = strrchr(right, '.');
+    if ((left_dot != NULL) == (right_dot != NULL)) return false;
+    return strcmp(left_dot ? left_dot + 1 : left,
+                  right_dot ? right_dot + 1 : right) == 0;
+}
+
 static bool type_has_adt_constructors(CodegenContext *ctx, Type *type) {
     if (!ctx || !ctx->env || !type) return false;
     const char *lay_name = NULL;
@@ -4179,7 +4191,7 @@ static bool type_has_adt_constructors(CodegenContext *ctx, Type *type) {
                     e->type->kind == TYPE_LAYOUT ? e->type->layout_name :
                     e->type->kind == TYPE_APP ? e->type->app_constructor : NULL;
                 if (constructor_layout &&
-                    strcmp(constructor_layout, lay_name) == 0) {
+                    same_nominal_type_name(constructor_layout, lay_name)) {
                     return true;
                 }
             }
@@ -6515,6 +6527,12 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 to_store = LLVMBuildPtrToInt(ctx->builder, param_v, i64, "ptr_to_i64");
             } else if (type_is_integer(ft) && LLVMTypeOf(param_v) != i64) {
                 to_store = LLVMBuildSExt(ctx->builder, param_v, i64, "i_to_i64");
+            } else if (LLVMGetTypeKind(LLVMTypeOf(param_v)) ==
+                           LLVMIntegerTypeKind &&
+                       LLVMGetIntTypeWidth(LLVMTypeOf(param_v)) < 64) {
+                /* A field is read back as the whole slot. Storing one bit of
+                 * a Bool would leave the rest of it undefined. */
+                to_store = LLVMBuildZExt(ctx->builder, param_v, i64, "b_to_i64");
             } else {
                 to_store = param_v;
             }
@@ -13911,6 +13929,18 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             ast->inferred_type->kind == TYPE_ARR &&
             ast->inferred_type->arr_element_type) {
             elem_type = type_clone(ast->inferred_type->arr_element_type);
+            /* Inference may leave the element open where its value has a
+             * type. Boxing needs that type: without it a constructor's tag
+             * or a string's bytes are read as a runtime value's tag. */
+            if (ast->array.element_count > 0 &&
+                (elem_type->kind == TYPE_UNKNOWN ||
+                 elem_type->kind == TYPE_VAR)) {
+                first = codegen_expr(ctx, ast->array.elements[0]);
+                first_evaluated = true;
+                if (first.type && first.type->kind != TYPE_UNKNOWN &&
+                    first.type->kind != TYPE_VAR)
+                    elem_type = type_clone(first.type);
+            }
         } else if (ast->array.element_count > 0) {
             first = codegen_expr(ctx, ast->array.elements[0]);
             first_evaluated = true;
@@ -27734,6 +27764,23 @@ if (ast->list.count >= 5) {
                             LLVMGetTypeKind(ret_llvm) == LLVMPointerTypeKind)
                             result.value = codegen_unbox_abi_argument(
                                 ctx, result.value, instantiated_result);
+                        /* An applied ADT such as `Maybe X` is boxed like a
+                         * plain one, so it is unboxed like one too. */
+                        else if (!entry->is_ffi && entry->scheme &&
+                                 entry->scheme->quantified_count > 0 &&
+                                 (entry->module_name ||
+                                  (entry->name &&
+                                   strstr(entry->name, "__field_"))) &&
+                                 instantiated_result->kind == TYPE_APP &&
+                                 type_has_adt_constructors(
+                                     ctx, instantiated_result) &&
+                                 LLVMGetTypeKind(ret_llvm) ==
+                                     LLVMPointerTypeKind)
+                            result.value = emit_call_1(
+                                ctx, get_rt_unbox_opaque(ctx),
+                                LLVMPointerType(
+                                    LLVMInt8TypeInContext(ctx->context), 0),
+                                result.value, "unbox_poly_adt_result");
                         type_free(result.type);
                         result.type = instantiated_result;
                         instantiated_result = NULL;
