@@ -195,6 +195,27 @@ check-static-entry name inputs =
 static-startup : ByteVector
 static-startup = [232,0,0,0,0,137,199,184,60,0,0,0,15,5,15,11]
 
+| The optional startup prefix reads argc from [rsp] into RDI and
+| computes argv as rsp + 8 in RSI. Neither instruction changes RSP.
+static-entry-prefix : Nat → ByteVector
+static-entry-prefix 1 = [72,139,60,36]
+static-entry-prefix 2 = [72,139,60,36,72,141,116,36,8]
+static-entry-prefix _ = []
+
+static-entry-startup : String → List StaticInput → Either StaticLinkError ByteVector
+static-entry-startup name inputs =
+  static-find-input name inputs
+    | Nothing = Left (StaticMissingEntry name)
+    | Just input = static-startup-for-arity name (static-input-arity input)
+
+static-startup-for-arity : String → Nat → Either StaticLinkError ByteVector
+static-startup-for-arity name arity =
+  if nat-less? 2 arity then Left (StaticEntryArity name arity)
+  else Right (Builtin.List._++_ (static-entry-prefix arity) static-startup)
+
+static-entry-rel32 : StaticInput → Nat
+static-entry-rel32 input = S (length (static-entry-prefix (static-input-arity input)))
+
 static-function-alignment : Nat
 static-function-alignment = 16
 
@@ -258,18 +279,24 @@ prepare-static-layout entry inputs
       first-duplicate-string (static-input-names inputs)
         | Just duplicate = Left (StaticDuplicateOwner duplicate)
         | Nothing =
-            check-static-entry entry inputs
+            static-entry-startup entry inputs
               | Left err = Left err
-              | Right _ =
+              | Right startup =
                   check-static-objects (static-input-names inputs) inputs
                     | Left err = Left err
-                    | Right _ = static-place-many inputs static-startup
+                    | Right _ = static-place-many inputs startup
 
 static-find-offset : String → List StaticPlacement → Maybe Nat
 static-find-offset _ [] = Nothing
 static-find-offset name (unit ∷ rest)
   | name-equal? name (static-placement-name unit) -> Just (static-placement-offset unit)
   | otherwise -> static-find-offset name rest
+
+static-find-placement : String → List StaticPlacement → Maybe StaticPlacement
+static-find-placement _ [] = Nothing
+static-find-placement name (unit ∷ rest)
+  | name-equal? name (static-placement-name unit) -> Just unit
+  | otherwise -> static-find-placement name rest
 
 ;;; III. Patching with canonical S+A-P. PLT32 direct calls and PC32
 ;;; code addresses resolve to defined functions with addend -4.
@@ -317,9 +344,10 @@ static-relocate entry geometry =
   static-patch-units units units (static-layout-original geometry)
     | Left err = Left err
     | Right patched =
-        static-find-offset entry units
+        static-find-placement entry units
           | Nothing = Left (StaticMissingEntry entry)
-          | Just destination = static-patch-call entry 1 destination patched
+          | Just (StaticAt input destination) =
+              static-patch-call entry (static-entry-rel32 input) destination patched
 
 ;;; IV. Independent final-byte readback. Compute observed destination
 ;;; from signed rel32 (not by re-encoding the requested displacement).
@@ -396,10 +424,14 @@ static-mask-units (unit ∷ rest) text =
     | Right patched = static-mask-units rest patched
 
 static-unchanged-outside-calls? : StaticLayout → ByteVector → Bool
-static-unchanged-outside-calls? geometry text
+static-unchanged-outside-calls? geometry text =
+  static-unchanged-outside-calls-at? 1 geometry text
+
+static-unchanged-outside-calls-at? : Nat → StaticLayout → ByteVector → Bool
+static-unchanged-outside-calls-at? entryPlace geometry text
   | not (nat-equal? (length text) (length (static-layout-original geometry))) -> False
   | otherwise ->
-      patch-range 1 (zero-bytes 4) text
+      patch-range entryPlace (zero-bytes 4) text
         | Left _ = False
         | Right maskedEntry =
             static-mask-units (static-layout-units geometry) maskedEntry
@@ -409,16 +441,22 @@ static-unchanged-outside-calls? geometry text
 static-check-linked-text : String → StaticLayout → ByteVector → Either StaticLinkError ()
 static-check-linked-text entry geometry text =
   let units = static-layout-units geometry in
-  static-find-offset entry units
+  static-find-placement entry units
     | Nothing = Left (StaticMissingEntry entry)
-    | Just destination
-      | not (static-read-call? 1 destination text) -> Left (StaticWrongEntryTarget entry)
-      | otherwise ->
-          static-check-units units units text
-            | Left err = Left err
-            | Right _
-              | not (static-unchanged-outside-calls? geometry text) -> Left StaticOutsidePatchesChanged
-              | otherwise -> Right ()
+    | Just (StaticAt input destination) =
+        static-check-entry-call entry (static-entry-rel32 input) geometry text destination
+
+static-check-entry-call : String → Nat → StaticLayout → ByteVector → Nat →
+                         Either StaticLinkError ()
+static-check-entry-call entry place geometry text destination
+  | not (static-read-call? place destination text) -> Left (StaticWrongEntryTarget entry)
+  | otherwise ->
+      let units = static-layout-units geometry in
+      static-check-units units units text
+        | Left err = Left err
+        | Right _
+          | not (static-unchanged-outside-calls-at? place geometry text) -> Left StaticOutsidePatchesChanged
+          | otherwise -> Right ()
 
 | The readback API receives ORIGINAL inputs, not candidate placement
 | claims. Recreate inventory, aligned geometry and object contents.

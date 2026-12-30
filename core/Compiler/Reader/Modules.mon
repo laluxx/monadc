@@ -163,7 +163,7 @@ rename-types scope (typ ∷ rest) =
 
 rename-type : Scope → String → String
 rename-type scope typ =
-  if primStringEquality typ "Signed64" or primStringEquality typ "Boolean64" then typ
+  if primStringEquality typ "Signed64" or primStringEquality typ "Boolean64" or primStringEquality typ "Pointer64" then typ
   else if known-name? scope TypeName typ then meaning scope TypeName typ
   else if primStringEquality typ "Int" then "Signed64"
   else if primStringEquality typ "Bool" then "Boolean64"
@@ -267,6 +267,8 @@ rename scope bound (ConditionalExpression test yes no span) =
     (rename scope bound no) span
 rename scope bound (LetExpression name value body span) =
   rename-let scope bound name value body span
+rename scope bound (TestExpression name value span) =
+  TestExpression name (rename scope bound value) span
 rename _ _ expression = expression
 
 | The source binder is visible only in the body. Internal field binders

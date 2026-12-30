@@ -23,25 +23,24 @@ define native-argument :: I64 -foreign-> String
   index -> monad_process_argument index
 
 
-| Materialize the string once. Appending every nibble to the encoded
-| suffix copies the image quadratically, including the ELF padding.
-hex-digit : Nat → String
-hex-digit 0 = "0"
-hex-digit 1 = "1"
-hex-digit 2 = "2"
-hex-digit 3 = "3"
-hex-digit 4 = "4"
-hex-digit 5 = "5"
-hex-digit 6 = "6"
-hex-digit 7 = "7"
-hex-digit 8 = "8"
-hex-digit 9 = "9"
-hex-digit 10 = "a"
-hex-digit 11 = "b"
-hex-digit 12 = "c"
-hex-digit 13 = "d"
-hex-digit 14 = "e"
-hex-digit _ = "f"
+| Build the character list directly, then materialize the string once.
+hex-digit : Nat → Char
+hex-digit 0 = '0'
+hex-digit 1 = '1'
+hex-digit 2 = '2'
+hex-digit 3 = '3'
+hex-digit 4 = '4'
+hex-digit 5 = '5'
+hex-digit 6 = '6'
+hex-digit 7 = '7'
+hex-digit 8 = '8'
+hex-digit 9 = '9'
+hex-digit 10 = 'a'
+hex-digit 11 = 'b'
+hex-digit 12 = 'c'
+hex-digit 13 = 'd'
+hex-digit 14 = 'e'
+hex-digit _ = 'f'
 
 
 hex-chars : ByteVector → List Char
@@ -49,8 +48,7 @@ hex-chars [] = []
 hex-chars (byte ∷ rest) =
   divide-positive byte 16
     | Divided high low =
-        Builtin.List._++_ (primStringToList (hex-digit high))
-          (Builtin.List._++_ (primStringToList (hex-digit low)) (hex-chars rest))
+        (hex-digit high) ∷ ((hex-digit low) ∷ hex-chars rest)
 
 
 hex-bytes : ByteVector → String

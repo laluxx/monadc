@@ -203,7 +203,7 @@ show (text (encode 5))
 
     def test_linked_image_replay_rejects_mutations(self):
         """Check the entry, stack flags, padding, instruction bytes and file length."""
-        self.assert_program_prints('''import Builtin.Nat
+        source = '''import Builtin.Nat
 import Builtin.Bool
 import Builtin.List
 import Data.Either
@@ -248,7 +248,17 @@ check-replay =
     | Right image = check-image (static-executable-bytes image)
 
 show check-replay
-''', 'True\n')
+'''
+        for params in ("[]", "[ScalarI64]"):
+            with self.subTest(params=params):
+                program = source.replace('CFGDefinition "main" []',
+                                         f'CFGDefinition "main" {params}')
+                if params == "[ScalarI64]":
+                    program = program.replace("  reject-change bytes 4101 144 and",
+                                              "  reject-change bytes 4096 144 and\n"
+                                              "  reject-change bytes 4100 144 and\n"
+                                              "  reject-change bytes 4101 144 and")
+                self.assert_program_prints(program, 'True\n')
 
     def test_exact_large_naturals_and_structural_observation(self):
         source = '''import Builtin.Nat
@@ -367,6 +377,40 @@ class NativeX86BackendContracts(unittest.TestCase):
                 self.assertEqual(run.stdout.strip(), "0")
                 self.assertEqual(list(shared.iterdir()), [])
                 self.assertEqual(list((work / "build/native").glob("bootstrap-*")), [])
+
+    def test_cold_driver_waits_for_cache_lock(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            core = work / "core"
+            entry = core / "Compiler/Driver/NativeCli.mon"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("module Probe where\nmain : Int\nmain = 0\n")
+            (work / "make").touch()
+            env = dict(os.environ, MONAD_CORE=str(core))
+            cache = work / "build/native"
+            cache.mkdir(parents=True)
+            source = work / "Input.mon"
+            source.write_text("module Input where\n")
+            command = [str(MONAD), "--backend=x86-64", str(source),
+                       "-o", str(work / "output")]
+            with (cache / "bootstrap.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with subprocess.Popen(command, cwd=work, env=env,
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as cold:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            cold.wait(timeout=2)
+                    finally:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    stdout, stderr = cold.communicate(timeout=90)
+                    self.assertEqual(cold.returncode, 0, stdout + stderr)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                warm = subprocess.run(command, cwd=work, env=env, capture_output=True,
+                                      timeout=2)
+                self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
 
     def test_driver_cache_tracks_module_paths_and_same_size_edits(self):
         # A tiny driver returns zero so cache tests never bootstrap Core.
@@ -668,6 +712,225 @@ main = read (make 39) (Flag True)
                                                         "invalid", cwd=work)
                     self.assertNotEqual(built.returncode, 0)
                     self.assertFalse(output.exists())
+
+    def test_infix_ordering_and_inequality(self):
+        source = """module Compare where
+twice : Signed64 -> Signed64
+twice x = x * 2
+main : Signed64
+main = if {condition} then 42 else 1
+"""
+        cases = {
+            "-3 <= -3": 42,
+            "4 <= -3": 1,
+            "4 >= -3": 42,
+            "-3 >= 4": 1,
+            "twice 2 > twice (-2)": 42,
+            "4 > 4": 1,
+            "4 != -3": 42,
+            "4 != 4": 1,
+            "1 + 3 > 2 and 4 >= 4": 42,
+            ("-3 <= -3 and -3 <= 4 and 4 >= 4 and 4 >= -3 "
+             "and twice 2 > twice (-2) and 4 != -3"): 42,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            for condition, expected in cases.items():
+                with self.subTest(condition=condition):
+                    built, output = self.compile_source(
+                        work, source.format(condition=condition))
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([output], timeout=10).returncode,
+                                     expected)
+
+            compound = source[:source.index("main =")] + """main =
+  if -3 <= -3 and -3 <= 4 and 4 >= 4 and 4 >= -3 and twice 2 > twice (-2) and 4 != -3
+  then if 4 <= -3 or -3 >= 4 or 4 > 4 or 4 != 4 then 1 else 42
+  else 2
+"""
+            built, output = self.compile_source(work, compound, "compound")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+
+            unbound = source.format(condition="twice 2 > #compare-left")
+            built, output = self.compile_source(work, unbound, "unbound")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_source_entry_forwards_typed_argument_vector(self):
+        source = """module ArgSource where
+select : Bool -> Pointer64 -> Pointer64 -> Pointer64
+select flag first second = if flag then first else second
+status : Pointer64 -> Int -> Int
+status argv count = count + 39
+main : Signed64 -> Pointer64 -> Signed64
+main argc argv = status (select (argc > 1) argv argv) argc
+"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for args, expected in (([], 40), (["with spaces", ""], 42)):
+                self.assertEqual(subprocess.run([output, *args], timeout=10).returncode,
+                                 expected)
+
+            arithmetic = source.replace("status (select (argc > 1) argv argv) argc", "argv + 1")
+            redeclaration = ("module ArgSource where\ndata Pointer64 = Placeholder\n"
+                             "main : Signed64\nmain = 0\n")
+            for invalid in (arithmetic, redeclaration):
+                built, output = self.compile_source(work, invalid, "invalid")
+                self.assertNotEqual(built.returncode, 0)
+                self.assertFalse(output.exists())
+
+    def test_typed_cfg_entry_receives_linux_argument_vector(self):
+        source = '''import Builtin.Nat
+import Builtin.Int
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.PointerMemory
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Support.Bytes
+import Compiler.Driver.TypedCFG
+import Compiler.Format.ELF64.StaticLink
+module ArgVector where
+
+index-zero : TypedCFGStep
+index-zero = CFGValue (ScalarBits ScalarI64 0)
+
+slot : TypedCFGStep
+slot = CFGValue (ScalarPointerOffset PointerScale1 (pos 8) (FPParameter 1) (FPLocal 0))
+
+text-pointer : TypedCFGStep
+text-pointer = CFGValue (ScalarPointerLoad ScalarPtr (FPLocal 1))
+
+first-byte : TypedCFGStep
+first-byte = CFGValue (ScalarPointerLoadSmall PointerByte PointerZeroExtend (FPLocal 2))
+
+exit-code : TypedCFGStep
+exit-code = CFGValue (ScalarWordBinary Add (FPParameter 0) (FPLocal 3))
+
+entry : TypedCFGBlock
+entry = CFGBlock [] [index-zero, slot, text-pointer, first-byte, exit-code] (CFGReturn (FPLocal 4))
+
+program : List TypedCFGFunction
+program = [CFGDefinition "main" [ScalarI64, ScalarPtr] [] [entry] ScalarI64]
+
+render-bytes : ByteVector → String
+render-bytes [] = ""
+render-bytes (byte ∷ rest) =
+  primStringAppend (primShowNat byte) (primStringAppend " " (render-bytes rest))
+
+build-image : String
+build-image =
+  compile-cfg-executable LegacySSE2 "main" program
+    | Left _ = "build rejected"
+    | Right image =
+        verify-cfg-executable LegacySSE2 "main" program (static-executable-bytes image)
+          | Left _ = "replay rejected"
+          | Right _ = render-bytes (static-executable-bytes image)
+
+show build-image
+'''
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            path = work / "ArgVector.mon"
+            emitter = work / "emitter"
+            path.write_text(source)
+            built = subprocess.run([MONAD, "--backend=llvm", path, "-o", emitter],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            encoded = subprocess.check_output([emitter], text=True, timeout=30)
+            self.assertRegex(encoded, r"^127 69 76 70 ")
+            output = work / "argv"
+            output.write_bytes(bytes(map(int, encoded.split())))
+            output.chmod(0o755)
+            for args, expected in ((["( with spaces"], 42), (["( x", ""], 43)):
+                self.assertEqual(subprocess.run([output, *args], timeout=10).returncode,
+                                 expected)
+
+    def test_word_entry_receives_linux_argument_count(self):
+        source = """module Arguments where
+main : Signed64 -> Signed64
+main argc = argc + 39
+"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for args, expected in (([], 40), (["one argument", ""], 42)):
+                self.assertEqual(subprocess.run([output, *args], timeout=10).returncode,
+                                 expected)
+            invalid = source.replace("Signed64 ->", "Signed64 -> Signed64 ->").replace(
+                "main argc =", "main argc other =")
+            built, output = self.compile_source(work, invalid, "invalid")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_local_word_match(self):
+        source = """module LocalMatch where
+data Mode = Cold | Warm
+score : Int -> Int
+score n =
+  n + 1
+    | -1 = 7
+    | 3 = 9
+    | other = other * 2
+pick : Mode -> Int
+pick mode =
+  mode
+    | Warm = 9
+    | _ = 1
+main : Int
+main =
+  true
+    | false = 0
+    | _ = score (-2) + score 2 + score 4 + pick Warm + pick Cold + 6
+"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+
+            faulting = source.replace("  n + 1", "  div(n, 0)")
+            built, output = self.compile_source(work, faulting, "faulting")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode,
+                             -signal.SIGFPE)
+
+            for invalid in (
+                source.replace("    | _ = 1\n", ""),
+                source.replace("    | -1 = 7", "    | false = 7"),
+                source.replace("    | -1 = 7", "    | _ = 7"),
+            ):
+                built, output = self.compile_source(work, invalid, "invalid")
+                self.assertNotEqual(built.returncode, 0)
+                self.assertFalse(output.exists())
+
+    def test_typed_pure_define_clauses(self):
+        source = """module Example where
+define answer :: Signed64 -> Signed64 -> Signed64
+  0 y -> y
+  x y -> x * 2 + y
+main : Signed64
+main = answer 20 1 + answer 0 1
+"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output], timeout=10).returncode, 42)
+            equations = source.replace("define answer ::", "answer :").replace(
+                "  0 y -> y", "answer 0 y = y").replace(
+                "  x y -> x * 2 + y", "answer x y = x * 2 + y")
+            built, equivalent = self.compile_source(work, equations, "equations")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(output.read_bytes(), equivalent.read_bytes())
 
     def test_internal_aggregate_returns(self):
         source = """module Produce where

@@ -31,6 +31,7 @@
 import Builtin.Nat
 import Builtin.Bool
 import Builtin.List
+import Data.Nat
 import Data.Maybe
 import Data.Either
 import Compiler.Support.NatSet
@@ -309,13 +310,10 @@ flow-height checked =
     (nat-product (length (flow-universe checked)) (S (S Z)))
 
 nat-product : Nat → Nat → Nat
-nat-product Z _ = Z
-nat-product (S count) size =
-  nat-sum size (nat-product count size)
+nat-product left right = Data.Nat.nat-mul left right
 
 nat-sum : Nat → Nat → Nat
-nat-sum Z right = right
-nat-sum (S left) right = S (nat-sum left right)
+nat-sum left right = Data.Nat.nat-add left right
 
 | Two bitvectors (In and Out) per block ascend in the finite powerset.
 | The +1 sweep witnesses equality after the last possible insertion.

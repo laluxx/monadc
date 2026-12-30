@@ -167,7 +167,9 @@ mixed-effect (ScalarQwordConvert width _ source) =
 mixed-effect (ScalarTrigHome width _ source) =
   Just (MixedEffects [MixedRead (fp-byte-width width) source] [XMM0] False)
 mixed-effect (ScalarConstantDivision _ _) = mixed-empty
-mixed-effect (ScalarExternalMemory instruction) = Just (MixedEffects (mixed-pointer-accesses instruction) [XMM0,XMM10,XMM13,XMM15] False)
+mixed-effect (ScalarExternalMemory instruction) =
+  Just (MixedEffects (mixed-pointer-accesses instruction)
+    (XMM0 ∷ (XMM10 ∷ (XMM13 ∷ (XMM15 ∷ [])))) False)
 mixed-effect (ScalarWordInstruction instruction) =
   if typed-word-instruction-admitted? instruction then mixed-empty else Nothing
 mixed-effect (ScalarPopcountHome _ address) = Just (MixedEffects [MixedRead 8 address] [] False)

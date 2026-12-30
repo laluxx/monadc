@@ -129,6 +129,7 @@ reserved-identifier? name =
   primStringEquality name "where" or
   primStringEquality name "Signed64" or
   primStringEquality name "Boolean64" or
+  primStringEquality name "Pointer64" or
   primStringEquality name "_" or
   primStringEquality name "data" or
   primStringEquality name "import" or

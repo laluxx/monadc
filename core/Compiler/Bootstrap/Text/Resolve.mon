@@ -137,15 +137,20 @@ valid-module-segment code rest expectStart =
 all-runtime-types? : List String → List String → Bool
 all-runtime-types? _ [] = True
 all-runtime-types? declared (typ ∷ rest) =
-  (name-equal? typ "Signed64" or name-equal? typ "Boolean64" or
+  (name-equal? typ "Signed64" or name-equal? typ "Boolean64" or name-equal? typ "Pointer64" or
    in-names? typ declared) and
   all-runtime-types? declared rest
 
 | The process entry returns an exit status, not a truth value.
 entry-types? : List String → String → List String → Bool
 entry-types? declared name types =
-  (if (name-equal? name "main") (all-signed? types)
+  (if (name-equal? name "main") (main-types? types)
     (all-runtime-types? declared types))
+
+main-types? : List String → Bool
+main-types? (argc ∷ (argv ∷ (result ∷ []))) =
+  name-equal? argc "Signed64" and name-equal? argv "Pointer64" and name-equal? result "Signed64"
+main-types? types = all-signed? types
 
 all-signed? : List String → Bool
 all-signed? [] = True

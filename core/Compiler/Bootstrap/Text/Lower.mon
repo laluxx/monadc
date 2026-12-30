@@ -52,7 +52,9 @@ signed64-literal? value = fits-signed-width? 8 value
 | remaining ones, enumerations, travel as Signed64 constructor positions.
 runtime-type-named : String → RuntimeType
 runtime-type-named name =
-  (if (name-equal? name "Boolean64") Boolean64 Signed64)
+  if name-equal? name "Pointer64" then Pointer64
+  else if name-equal? name "Boolean64" then Boolean64
+  else Signed64
 
 | A declaration's type chain is its parameter types, then its result.
 argument-types : List String → List String
@@ -310,13 +312,16 @@ lower-expression caller declarations state (SlotLet name typ value body span) =
   lower-typed caller declarations state typ value
     | Left err = Left err
     | Right bound = lower-let-body caller declarations name bound body
-lower-expression caller declarations state (LetExpression name value body _) =
-  check-let-name caller state name
-    | Left err = Left err
-    | Right _ =
-        lower-expression caller declarations state value
-          | Left err = Left err
-          | Right bound = lower-let-body caller declarations name bound body
+lower-expression caller declarations state (LetExpression name value body span)
+  | primStringEquality name "#comparison left" or primStringEquality name "#match subject" =
+      lower-expression caller declarations state (InlineLet name value body span)
+  | otherwise =
+      check-let-name caller state name
+        | Left err = Left err
+        | Right _ =
+            lower-expression caller declarations state value
+              | Left err = Left err
+              | Right bound = lower-let-body caller declarations name bound body
 
 | Wrappers travel as Signed64. Normalize a Boolean field to zero or one
 | at construction and recover a typed predicate when binding the field.

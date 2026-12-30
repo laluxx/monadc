@@ -115,6 +115,10 @@ binding-power "-" = Just 6
 binding-power "==" = Just 4
 binding-power "=" = Just 4
 binding-power "<" = Just 4
+binding-power ">" = Just 4
+binding-power "<=" = Just 4
+binding-power ">=" = Just 4
+binding-power "!=" = Just 4
 binding-power "and" = Just 3
 binding-power "or" = Just 2
 binding-power _ = Nothing
@@ -165,7 +169,29 @@ group-right : Nat → TextExpression → Placed → Either TextFrontendError Gro
 group-right _ _ _ (Left error) = Left error
 group-right power left placed (Right (Grouping right remaining)) =
   group-joined power remaining
-    (classify-text-application (operation-name (word placed)) (left ∷ (right ∷ [])) (placed-span placed))
+    (surface-infix (word placed) left right (placed-span placed))
+
+surface-infix : String → TextExpression → TextExpression → TextSpan →
+                Either TextFrontendError TextExpression
+surface-infix name left right span =
+  if primStringEquality name ">" then Right (reverse-less left right span)
+  else if primStringEquality name "<=" then
+    negate-comparison (reverse-less left right span) span
+  else if primStringEquality name ">=" then
+    negate-comparison (PrimitiveExpression Less [left, right] span) span
+  else if primStringEquality name "!=" then
+    negate-comparison (PrimitiveExpression Equal [left, right] span) span
+  else classify-text-application (operation-name name) [left, right] span
+
+negate-comparison : TextExpression → TextSpan → Either TextFrontendError TextExpression
+negate-comparison value span = connective-expression Negation [value] span
+
+| Even with reversed comparison operands, evaluate the source left first.
+| The generated local is outside the source identifier namespace.
+reverse-less : TextExpression → TextExpression → TextSpan → TextExpression
+reverse-less left right span =
+  LetExpression "#comparison left" left
+    (PrimitiveExpression Less [right, VariableExpression "#comparison left" span] span) span
 
 group-joined : Nat → List Expr → Either TextFrontendError TextExpression →
                Either TextFrontendError Grouped
@@ -199,8 +225,49 @@ surface (Binding (Atom placed) value body) =
           | Left error = Left error
           | Right result =
               Right (LetExpression (word placed) bound result (placed-span placed))
+surface (Match subject alternatives) =
+  surface subject
+    | Left err = Left err
+    | Right value =
+        surface-alternatives "#match subject" (expr-span subject) alternatives
+          | Left err = Left err
+          | Right result = Right (LetExpression "#match subject" value result (expr-span subject))
 surface (Wrong message trees) = Left (UnexpectedToken (expr-span (Wrong message trees)) message)
 surface expr = Left (UnsupportedForm (expr-span expr) "expression")
+
+surface-alternatives : String → TextSpan → List Expr → Either TextFrontendError TextExpression
+surface-alternatives _ span [] = Left (UnsupportedForm span "a match without a final catch-all")
+surface-alternatives name span (Alternative (Atom pattern) value ∷ rest) =
+  surface value
+    | Left err = Left err
+    | Right body = surface-arm name span body rest (atom-pattern (word pattern) (placed-span pattern))
+surface-alternatives _ _ (other ∷ _) =
+  Left (UnsupportedForm (expr-span other) "a local match field pattern")
+
+surface-arm : String → TextSpan → TextExpression → List Expr → TextPattern →
+              Either TextFrontendError TextExpression
+surface-arm name span body rest (NumberPattern number patternSpan) =
+  surface-tested-arm name span body rest (NumberExpression number patternSpan)
+surface-arm name span body rest (BooleanPattern value patternSpan) =
+  surface-tested-arm name span body rest (BooleanExpression value patternSpan)
+surface-arm name span body rest (NamePattern binder patternSpan) =
+  if capital-name? binder then
+    surface-tested-arm name span body rest (VariableExpression binder patternSpan)
+  else surface-catch-all rest (LetExpression binder (VariableExpression name span) body patternSpan)
+surface-arm _ _ body rest (WildcardPattern _) = surface-catch-all rest body
+surface-arm _ span _ _ _ = Left (UnsupportedForm span "a local match field pattern")
+
+surface-catch-all : List Expr → TextExpression → Either TextFrontendError TextExpression
+surface-catch-all [] body = Right body
+surface-catch-all (next ∷ _) _ = Left (UnsupportedForm (expr-span next) "a clause after a catch-all")
+
+surface-tested-arm : String → TextSpan → TextExpression → List Expr → TextExpression →
+                     Either TextFrontendError TextExpression
+surface-tested-arm name span body rest expected =
+  surface-alternatives name span rest
+    | Left err = Left err
+    | Right fallback =
+        Right (ConditionalExpression (TestExpression name expected span) body fallback span)
 
 bracket-expression : Placed → Expr → Either TextFrontendError TextExpression
 bracket-expression placed only =
@@ -323,6 +390,17 @@ matched-clause name done placed body rest (Right matched) =
     | Right value =
         clauses-of name (Clause matched value (placed-span placed) ∷ done) rest
 
+| In a typed define, the declaration owns the name and each equation
+| starts with its patterns. Attach the name before using ordinary clauses.
+named-procedure-clauses : Placed → List Decl → List Decl
+named-procedure-clauses name (Equation Empty body ∷ rest) =
+  Equation (Atom name) body ∷ named-procedure-clauses name rest
+named-procedure-clauses name (Equation (Call first args) body ∷ rest) =
+  Equation (Call (Atom name) (first ∷ args)) body ∷ named-procedure-clauses name rest
+named-procedure-clauses name (Equation pattern body ∷ rest) =
+  Equation (Call (Atom name) (pattern ∷ [])) body ∷ named-procedure-clauses name rest
+named-procedure-clauses _ rest = rest
+
 | Preserve the field types until the module scope resolves aliases.
 family-cases : String → List TextCase → List Decl → Either TextFrontendError (List TextCase)
 family-cases _ done [] = Right (reverse-bootstrap-list done)
@@ -439,6 +517,12 @@ module-body source (Signature (Atom placed) typ ∷ rest) =
   type-chain typ
     | Left error = Rejected error
     | Right chain = function-body source placed chain (clauses-of (word placed) [] rest)
+module-body source (Procedure (Atom placed) typ clauses ∷ rest) =
+  type-chain typ
+    | Left error = Rejected error
+    | Right chain =
+        procedure-body source placed chain rest
+          (clauses-of (word placed) [] (named-procedure-clauses placed clauses))
 module-body source (Sum (Atom placed) cases ∷ rest) =
   data-body source placed (sum-cases (word placed) [] cases) rest
 module-body source (Family (Atom placed) (Atom kind) [] ∷ rest) =
@@ -471,6 +555,14 @@ function-body _ placed _ (Right (ClausesOf [] _)) =
 function-body source placed chain (Right (ClausesOf clauses rest)) =
   module-body
     (with-function source (Function (word placed) chain clauses (placed-span placed))) rest
+
+procedure-body : SourceModule → Placed → List String → List Decl →
+                 Either TextFrontendError Clauses → Surfaced
+procedure-body source placed chain rest (Right (ClausesOf clauses [])) =
+  function-body source placed chain (Right (ClausesOf clauses rest))
+procedure-body _ _ _ _ (Right (ClausesOf _ (decl ∷ _))) =
+  Unsupported (decl-name decl)
+procedure-body _ _ _ _ (Left error) = Rejected error
 
 decl-name : Decl → String
 decl-name (Import _) = "an import after a declaration"

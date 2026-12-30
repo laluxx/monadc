@@ -162,6 +162,10 @@ resolve-constructors types (LetExpression name value body span) =
   known-constructor name types
     | Just _ = Left (ForbiddenSourceFeature name)
     | Nothing = resolve-let types name value body span
+resolve-constructors types (TestExpression name value span) =
+  resolve-constructors types value
+    | Left err = Left err
+    | Right resolved = Right (TestExpression name resolved span)
 resolve-constructors _ expression = Right expression
 
 wrap-field : String → String → String → List TextExpression → TextSpan →

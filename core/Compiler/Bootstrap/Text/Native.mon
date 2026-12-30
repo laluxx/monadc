@@ -50,7 +50,7 @@ native-text-functions (source ∷ rest) =
         verify-runtime-lowering 65536 source erased
           | Left _ = Left "native: independent RuntimeHIR replay rejected the program"
           | Right _ =
-              bridge-effect-function 65536 (runtime-owner source) erased
+              bridge-runtime-function 65536 source erased
                 | Left _ = Left "native: effect-to-typed-CFG bridge rejected the program"
                 | Right typed =
                     native-text-functions rest

@@ -26,7 +26,8 @@
 import Builtin.Nat
 import Builtin.Bool
 import Builtin.List
-import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
 import Data.Either
 import Compiler.Support.NatSet
 import Compiler.Analysis.Dataflow.Graph
@@ -212,8 +213,7 @@ phi-no-fake-join-uses =
 
 duplicate-edge-rejected : Bool
 duplicate-edge-rejected =
-  check-flow-graph (FiniteGraph [Node 0 [] [] [1], Node 1 [] [] []]
-    [Edge 0 1 [] [], Edge 0 1 [] []])
+  check-flow-graph (FiniteGraph [Node 0 [] [] [1], Node 1 [] [] []] [Edge 0 1 [] [], Edge 0 1 [] []])
       | Left (RepeatedFlowEdge 0 1) = True
       | _ = False
 
@@ -225,8 +225,7 @@ missing-edge-rejected =
 
 undeclared-edge-rejected : Bool
 undeclared-edge-rejected =
-  check-flow-graph (FiniteGraph [Node 0 [] [] [], Node 1 [] [] []]
-    [Edge 0 1 [] []])
+  check-flow-graph (FiniteGraph [Node 0 [] [] [], Node 1 [] [] []] [Edge 0 1 [] []])
       | Left (UndeclaredFlowEdge 0 1) = True
       | _ = False
 
@@ -275,7 +274,7 @@ program-point-graph = plain-flow-graph
 
 program-point-source : BlockProgram
 program-point-source = ProgramSteps 12 []
-  [Step [1] [2] , Step [2] [3]] [3]
+  ((make-step-fact [1] [2]) ∷ ((make-step-fact [2] [3]) ∷ [])) [3]
 
 program-point-law : Bool
 program-point-law =
@@ -289,8 +288,7 @@ program-point-law =
                 | Left _ = False
                 | Right accepted =
                     block-point-sequence (accepted-block-points accepted)
-                      | [PointAt 12 0 before0 after0,
-                         PointAt 12 1 before1 after1] =
+                      | ((PointAt 12 0 before0 after0) ∷ ((PointAt 12 1 before1 after1) ∷ [])) =
                             set=? before0 [1] and
                             set=? after0 [2] and
                             set=? before1 [2] and
@@ -304,7 +302,7 @@ read-write-graph : FlowGraph
 read-write-graph = plain-flow-graph [Node 5 [1] [1] []]
 
 read-write-program : BlockProgram
-read-write-program = ProgramSteps 5 [] [Step [1] [1]] [1]
+read-write-program = ProgramSteps 5 [] ((make-step-fact [1] [1]) ∷ []) [1]
 
 read-write-law : Bool
 read-write-law =
@@ -318,7 +316,7 @@ read-write-law =
                 | Left _ = False
                 | Right accepted =
                     block-point-sequence (accepted-block-points accepted)
-                      | [PointAt 5 0 before after] =
+                      | ((PointAt 5 0 before after) ∷ []) =
                           set=? before [1] and set=? after [1]
                       | _ = False
 
@@ -348,7 +346,7 @@ forged-step-facts-rejected =
           | Left _ = False
           | Right certified =
               analyze-block-points certified
-                (ProgramSteps 12 [] [Step [99] [2] , Step [2] [3]] [3])
+                (ProgramSteps 12 [] ((make-step-fact [99] [2]) ∷ ((make-step-fact [2] [3]) ∷ [])) [3])
                   | Left (PointUsesMismatch 12) = True
                   | _ = False
 
@@ -404,7 +402,7 @@ empty-loop-does-not-invent-liveness =
                     verified-out 100 certified
                       | Nothing = False
                       | Just outside =
-                          (flow-complete-budget checked == 1) and
+                          (nat-equal? (flow-complete-budget checked) 1) and
                           set=? inside [] and set=? outside []
 
 
@@ -412,8 +410,7 @@ empty-loop-does-not-invent-liveness =
 
 nominal-blocks-are-not-indices : Bool
 nominal-blocks-are-not-indices =
-  check-flow-graph (plain-flow-graph
-    [Node 900 [8] [] [1000], Node 1000 [9] [] []])
+  check-flow-graph (plain-flow-graph [Node 900 [8] [] [1000], Node 1000 [9] [] []])
       | Left _ = False
       | Right checked =
           analyze-flow-complete checked
@@ -423,14 +420,14 @@ nominal-blocks-are-not-indices =
                   | Nothing = False
                   | Just inside =
                       set=? inside [8 , 9] and
-                      not (900 ∈? inside) and
-                      not (1000 ∈? inside)
+                      not (_∈?_ 900 inside) and
+                      not (_∈?_ 1000 inside)
 
 
 ;;; XIV. A terminal read after a prior write is not a block-entry use
 
 terminal-after-write : BlockProgram
-terminal-after-write = ProgramSteps 5 [] [Step [] [1]] [1]
+terminal-after-write = ProgramSteps 5 [] ((make-step-fact [] [1]) ∷ []) [1]
 
 terminal-after-write-program : FlowGraph
 terminal-after-write-program = plain-flow-graph
@@ -448,7 +445,7 @@ terminal-after-write-law =
                 | Left _ = False
                 | Right accepted =
                     block-point-sequence (accepted-block-points accepted)
-                      | [PointAt 5 0 before after] =
+                      | ((PointAt 5 0 before after) ∷ []) =
                           set=? before [] and set=? after [1]
                       | _ = False
 
@@ -485,3 +482,10 @@ cycle8-point-laws =
 cycle8-all-laws : Bool
 cycle8-all-laws = cycle8-graph-laws and cycle8-rejection-laws and
                   cycle8-point-laws
+
+
+tests
+  assert-eq cycle8-graph-laws True "finite dataflow graph and fixed-point laws"
+  assert-eq cycle8-rejection-laws True "dataflow replay rejects malformed graphs and certificates"
+  assert-eq cycle8-point-laws True "instruction-boundary liveness agrees with the verified block"
+  assert-eq (nat-equal? (nat-product 100000 100000) 10000000000) True "dataflow budgets preserve exact large products"

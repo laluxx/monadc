@@ -16,6 +16,7 @@ import Compiler.IR.Names
 import Compiler.IR.Operation
 import Compiler.IR.CFG
 import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
 import Compiler.IR.ScalarFP
 import Compiler.IR.TypedWord
 import Compiler.IR.TypedCFG
@@ -42,6 +43,52 @@ data EffectBridgeError :: Set
 bridge-words : List Nat → List ScalarType
 bridge-words [] = []
 bridge-words (_ ∷ rest) = ScalarI64 ∷ bridge-words rest
+
+| The erasure replay preserves nominal parameter and local identities.
+| Keep the verified pointer representation for those identities while
+| retaining the existing word representation for other erased values.
+data BridgeTypes :: Set
+  BridgeSignature : List ScalarType → List ValueId → ScalarType → BridgeTypes
+
+bridge-runtime-type : RuntimeType → ScalarType
+bridge-runtime-type Pointer64 = ScalarPtr
+bridge-runtime-type _ = ScalarI64
+
+bridge-runtime-params : List RuntimeParameter → List ScalarType
+bridge-runtime-params [] = []
+bridge-runtime-params (RuntimeParam _ typ ∷ rest) =
+  bridge-runtime-type typ ∷ bridge-runtime-params rest
+
+bridge-pointer-binder : RuntimeBinder → List ValueId → List ValueId
+bridge-pointer-binder (RuntimeBind name Pointer64) rest = name ∷ rest
+bridge-pointer-binder _ rest = rest
+
+bridge-pointer-params : List RuntimeBinder → List ValueId → List ValueId
+bridge-pointer-params [] rest = rest
+bridge-pointer-params (binder ∷ binders) rest =
+  bridge-pointer-binder binder (bridge-pointer-params binders rest)
+
+bridge-pointer-instructions : List RuntimeInstruction → List ValueId → List ValueId
+bridge-pointer-instructions [] rest = rest
+bridge-pointer-instructions (HPrimitive binder _ _ ∷ steps) rest =
+  bridge-pointer-binder binder (bridge-pointer-instructions steps rest)
+bridge-pointer-instructions (HCall binder _ _ ∷ steps) rest =
+  bridge-pointer-binder binder (bridge-pointer-instructions steps rest)
+
+bridge-pointer-blocks : List RuntimeBlock → List ValueId
+bridge-pointer-blocks [] = []
+bridge-pointer-blocks (HBlock _ params instructions _ ∷ rest) =
+  bridge-pointer-params params
+    (bridge-pointer-instructions instructions (bridge-pointer-blocks rest))
+
+bridge-payload-types : List ValueId → List ValueId → List ScalarType
+bridge-payload-types _ [] = []
+bridge-payload-types pointers (name ∷ rest) =
+  bridge-payload-type (bridge-index name 0 pointers) ∷ bridge-payload-types pointers rest
+
+bridge-payload-type : Maybe Nat → ScalarType
+bridge-payload-type Nothing = ScalarI64
+bridge-payload-type (Just _) = ScalarPtr
 
 bridge-index : Nat → Nat → List Nat → Maybe Nat
 bridge-index _ _ [] = Nothing
@@ -265,45 +312,58 @@ bridge-terminal params all from state (SSABranch condition yes no) =
 bridge-terminal _ _ _ state (SSATrap _) = Right (BridgeEnd CFGTrap state)
 bridge-terminal _ _ from _ (SSASwitch _ _ _) = Left (BridgeSwitch from)
 
-bridge-block : List ParamId → List BridgeBlock → BridgeBlock → Either EffectBridgeError TypedCFGBlock
-bridge-block params all (BridgeBlockAt _ block through) =
-  bridge-block-with-payload params all block
+bridge-block : List ValueId → List ParamId → List BridgeBlock → BridgeBlock → Either EffectBridgeError TypedCFGBlock
+bridge-block pointers params all (BridgeBlockAt _ block through) =
+  bridge-block-with-payload pointers params all block
     (bridge-append-values (bridge-phi-names (effect-phis block)) through)
 
-bridge-block-with-payload : List ParamId → List BridgeBlock → EffectBlock → List ValueId →
+bridge-block-with-payload : List ValueId → List ParamId → List BridgeBlock → EffectBlock → List ValueId →
                             Either EffectBridgeError TypedCFGBlock
-bridge-block-with-payload params all block payload =
+bridge-block-with-payload pointers params all block payload =
   bridge-instructions params (BridgeBuilding 0 (bridge-bind-payload (length params) payload) [])
     (effect-instructions block)
     | Left err = Left err
     | Right body =
         bridge-terminal params all (effect-name block) body (effect-terminal block)
           | Left err = Left err
-          | Right (BridgeEnd term final) = Right (CFGBlock (bridge-words payload) (bridge-body final) term)
+          | Right (BridgeEnd term final) = Right (CFGBlock (bridge-payload-types pointers payload) (bridge-body final) term)
 
-bridge-blocks : List ParamId → List BridgeBlock → List BridgeBlock → Either EffectBridgeError (List TypedCFGBlock)
-bridge-blocks _ _ [] = Right []
-bridge-blocks params all (block ∷ rest) =
-  bridge-block params all block
+bridge-blocks : List ValueId → List ParamId → List BridgeBlock → List BridgeBlock → Either EffectBridgeError (List TypedCFGBlock)
+bridge-blocks _ _ _ [] = Right []
+bridge-blocks pointers params all (block ∷ rest) =
+  bridge-block pointers params all block
     | Left err = Left err
     | Right lowered =
-        bridge-blocks params all rest
+        bridge-blocks pointers params all rest
           | Left err = Left err
           | Right later = Right (lowered ∷ later)
 
-bridge-build : String → EffectCFG → List BridgeBlock → Either EffectBridgeError TypedCFGFunction
-bridge-build owner source [] = Left (BridgeMissingBlock (effect-entry source))
-bridge-build owner source (first ∷ rest)
+bridge-build : BridgeTypes → String → EffectCFG → List BridgeBlock → Either EffectBridgeError TypedCFGFunction
+bridge-build _ owner source [] = Left (BridgeMissingBlock (effect-entry source))
+bridge-build (BridgeSignature params pointers result) owner source (first ∷ rest)
   | not (nat-equal? 0 (length (bridge-block-payload first))) -> Left (BridgeEntryPayload (effect-entry source))
   | otherwise ->
-      bridge-blocks (effect-parameters source) (first ∷ rest) (first ∷ rest)
+      bridge-blocks pointers (effect-parameters source) (first ∷ rest) (first ∷ rest)
         | Left err = Left err
-        | Right blocks = Right (CFGDefinition owner (bridge-words (effect-parameters source)) [] blocks ScalarI64)
+        | Right blocks = Right (CFGDefinition owner params [] blocks result)
 
 | Recheck both the original word SSA and its liveness certificate. An
 | untrusted caller cannot pass an arbitrary AcceptedEffects witness.
 bridge-effect-function : Nat → String → EffectCFG → Either EffectBridgeError TypedCFGFunction
 bridge-effect-function fuel owner source =
+  bridge-effect-with-types fuel owner source
+    (BridgeSignature (bridge-words (effect-parameters source)) [] ScalarI64)
+
+| Use after the independent replay has verified this effect graph against HIR.
+bridge-runtime-function : Nat → RuntimeFunction → EffectCFG → Either EffectBridgeError TypedCFGFunction
+bridge-runtime-function fuel runtime source =
+  bridge-effect-with-types fuel (runtime-owner runtime) source
+    (BridgeSignature (bridge-runtime-params (runtime-parameters runtime))
+      (bridge-pointer-blocks (runtime-blocks runtime))
+      (bridge-runtime-type (runtime-result runtime)))
+
+bridge-effect-with-types : Nat → String → EffectCFG → BridgeTypes → Either EffectBridgeError TypedCFGFunction
+bridge-effect-with-types fuel owner source types =
   verify-effect-ssa fuel source
     | Left err = Left (BridgeEffectRejected err)
     | Right verified =
@@ -316,4 +376,4 @@ bridge-effect-function fuel owner source =
                     bridge-layouts 0 (entry ∷ bridge-other-blocks (effect-entry source) (effect-blocks source))
                       (verified-live-blocks live)
                       | Left err = Left err
-                      | Right places = bridge-build owner source places
+                      | Right places = bridge-build types owner source places

@@ -7,6 +7,7 @@ import Builtin.String
 import Builtin.Bool
 import Data.Nat
 import Data.Either
+import Data.Maybe
 import Compiler.IR.ScalarFP
 import Compiler.IR.TypedCFG
 import Compiler.Target.X64.SSE2
@@ -99,9 +100,16 @@ cfg-emit-inputs feature signatures (checked ∷ rest) =
                 | Left err = Left err
                 | Right inputs = Right (input ∷ inputs)
 
+cfg-check-process-entry : String → List ScalarSignature → Either ScalarCompileError ()
+cfg-check-process-entry entry signatures =
+  scalar-find-signature entry signatures
+    | Just (ScalarContract _ (ScalarI64 ∷ []) ScalarI64) = Right ()
+    | Just (ScalarContract _ (ScalarI64 ∷ (ScalarPtr ∷ [])) ScalarI64) = Right ()
+    | _ = scalar-check-entry entry signatures
+
 compile-cfg-executable : FPFeature → String → List TypedCFGFunction → Either CFGCompileError StaticExecutable
 compile-cfg-executable feature entry sources =
-  scalar-check-entry entry (cfg-signatures sources)
+  cfg-check-process-entry entry (cfg-signatures sources)
     | Left err = Left (CFGCompileEntry err)
     | Right _ =
         cfg-link-inputs feature sources
@@ -113,7 +121,7 @@ compile-cfg-executable feature entry sources =
 
 verify-cfg-executable : FPFeature → String → List TypedCFGFunction → ByteVector → Either CFGCompileError ()
 verify-cfg-executable feature entry sources bytes =
-  scalar-check-entry entry (cfg-signatures sources)
+  cfg-check-process-entry entry (cfg-signatures sources)
     | Left err = Left (CFGCompileEntry err)
     | Right _ =
         cfg-link-inputs feature sources

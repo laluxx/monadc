@@ -118,9 +118,16 @@ selects the owned driver automatically for ordinary
 executable builds and runs. Use `--backend=llvm` to select LLVM explicitly.
 A `Boolean64` entry is diagnosed by the owned resolver because the process
 entry must return a signed word. Other entry types default to LLVM.
+With explicit `--backend=x86-64`, `main : Signed64 -> Signed64` receives
+Linux's argument count, including the executable name.
+An entry of type `Signed64 -> Pointer64 -> Signed64` also receives the
+initial argument vector as a pointer that can be forwarded to other functions.
 With `--backend=x86-64`, unshadowed `Int` and `Bool` in function signatures
 denote signed machine words and booleans. Declared constructors take
-precedence over the built-in `True` and `False` spellings.
+precedence over the built-in `True` and `False` spellings. Pure word functions can
+also use typed `define` with indented pattern clauses. Word comparisons
+include `<`, `<=`, `>`, `>=`, `==`, and `!=`. Local matches over words, booleans, and
+nullary constructors use ordered clauses and require a final catch-all.
 
 A type with one constructor can wrap a single signed word or boolean.
 The wrapper keeps its own type and uses one machine word without a tag.
@@ -168,8 +175,9 @@ the existing argument limit and does not define a C struct ABI. A
 non-recursive function can also return one of these aggregates; recursive
 aggregate results and nested aggregates remain unsupported.
 
-The first run builds the driver with LLVM and caches it. After that, the backend
-compiles with an empty `PATH`.
+The first run builds the driver with LLVM and caches it. Cold bootstraps
+sharing a cache run one at a time to avoid duplicate builds and memory spikes.
+Cache hits compile with an empty `PATH` and can run concurrently.
 
 <p align="center">
   <img src=".github/assets/bootstrap.svg" width="100%" alt="Bootstrap progress: driver, runnable ELF, and toolchain-free recompilation are done; self-hosting is not">

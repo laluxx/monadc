@@ -8,6 +8,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -7481,6 +7485,26 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
   snprintf(leaf, sizeof(leaf), "monadc-x86-64-%016llx", (unsigned long long)fingerprint);
   char *compiler = path_join_dup(cache, leaf);
   int status = 1;
+  int bootstrap_lock = -1;
+  if (!file_exists(compiler)) {
+    /* Serialize cold builds in this cache, including across fingerprints.
+     * LLVM bootstrap can use several GiB even with a single invocation. */
+    char *lock_path = path_join_dup(cache, "bootstrap.lock");
+    if (lock_path)
+      bootstrap_lock = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    free(lock_path);
+    int locked = -1;
+    if (bootstrap_lock >= 0) {
+      do {
+        locked = flock(bootstrap_lock, LOCK_EX);
+      } while (locked < 0 && errno == EINTR);
+    }
+    if (locked < 0) {
+      emit_driver_error(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, flags->input_file,
+                        NULL, "cannot lock the native compiler cache");
+      goto done;
+    }
+  }
   if (!file_exists(compiler)) {
     char temporary_leaf[112];
     snprintf(temporary_leaf, sizeof(temporary_leaf), "%s-%ld", leaf, (long)getpid());
@@ -7520,6 +7544,10 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     }
     free(temporary);
   }
+  if (bootstrap_lock >= 0) {
+    close(bootstrap_lock);
+    bootstrap_lock = -1;
+  }
   {
     char *arguments[] = {compiler, flags->input_file, flags->emit_obj ? "-c" : "-o",
                          output, core, NULL};
@@ -7533,6 +7561,7 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
       status = cmd_run_executable_with_policy(output, &flags->diagnostic_policy);
   }
 done:
+  if (bootstrap_lock >= 0) close(bootstrap_lock);
   free(compiler); free(cache); free(parent); free(output); free(entry); free(core);
   return status;
 #endif
