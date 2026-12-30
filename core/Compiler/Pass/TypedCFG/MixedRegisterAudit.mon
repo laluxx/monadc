@@ -68,7 +68,8 @@ data MixedPiece :: Set
   MixedTransition : List ScalarMachine → List ScalarMachine → List ScalarMachine → MixedPiece
 
 mixed-piece-code : MixedPiece → List ScalarMachine
-mixed-piece-code (MixedTransition before body after) = before ++ body ++ after
+mixed-piece-code (MixedTransition before body after) =
+  Builtin.List._++_ before (Builtin.List._++_ body after)
 
 mixed-produce : Nat → MixedPlan → ScalarMachine → Maybe MixedPiece
 mixed-produce frame plan (ScalarEnterFrame bytes) =
@@ -212,10 +213,14 @@ mixed-audited-stream feature frame plan (original ∷ rest) =
   mixed-produce frame plan original
     | Nothing = Nothing
     | Just piece =
-        if not (mixed-piece-valid? feature frame plan original piece) then Nothing else
-          mixed-audited-stream feature frame plan rest
-            | Nothing = Nothing
-            | Just tail = Just (mixed-piece-code piece ++ tail)
+        (if (mixed-piece-valid? feature frame plan original piece)
+            (mixed-prepend-audited piece (mixed-audited-stream feature frame plan rest))
+            Nothing)
+
+mixed-prepend-audited : MixedPiece → Maybe (List ScalarMachine) → Maybe (List ScalarMachine)
+mixed-prepend-audited _ Nothing = Nothing
+mixed-prepend-audited piece (Just tail) =
+  Just (Builtin.List._++_ (mixed-piece-code piece) tail)
 
 ;;; Cache only certified word homes in mixed code. All foreign instructions,
 ;;; synchronization, non-home addresses and control transfers end the run.

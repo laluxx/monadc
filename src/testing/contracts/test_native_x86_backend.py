@@ -319,13 +319,13 @@ show (nat-less? 8191 big)
                      platform.machine().lower() in {"x86_64", "amd64"},
                      "the source-owned backend targets Linux x86-64")
 class NativeX86BackendContracts(unittest.TestCase):
-    def compile_source(self, work, source, name="program", env=None, extra=(), cwd=ROOT):
+    def compile_source(self, work, source, name="program", env=None, extra=(), cwd=ROOT, timeout=600):
         path = work / (name + ".mon")
         output = work / name
         path.write_text(source)
         built = subprocess.run([str(MONAD), "--backend=x86-64", str(path),
                                 "-o", str(output), *extra], cwd=cwd,
-                               env=env, capture_output=True, text=True, timeout=600)
+                               env=env, capture_output=True, text=True, timeout=timeout)
         return built, output
 
     @unittest.skipUnless(shutil.which("cc"), "C link and calling convention probe")
@@ -773,6 +773,16 @@ main argc argv = status (select (argc > 1) argv argv) argc
             for args, expected in (([], 40), (["with spaces", ""], 42)):
                 self.assertEqual(subprocess.run([output, *args], timeout=10).returncode,
                                  expected)
+
+            across_branch = source.replace(
+                "main argc argv = status (select (argc > 1) argv argv) argc",
+                "main argc argv =\n"
+                "  let chosen = select (argc > 1) argv argv in\n"
+                "  if argc > 1 then status chosen argc else status chosen 1")
+            built, output = self.compile_source(work, across_branch, "branch", timeout=15)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([output, "one", "two"], timeout=10).returncode,
+                             42)
 
             arithmetic = source.replace("status (select (argc > 1) argv argv) argc", "argv + 1")
             redeclaration = ("module ArgSource where\ndata Pointer64 = Placeholder\n"
